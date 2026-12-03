@@ -2,5 +2,6 @@
 pytest==9.2.0; python_version >= "3.9"
 pytest==8.3.5; python_version < "3.9"
 # tests/test_skill_front_matter.py parses SKILL.md front matter with a real YAML parser.
-# 6.0.3 ships wheels for every Python in the CI matrix (3.8 to 3.14).
-PyYAML==6.0.4
+# PyYAML 6.0.4 requires Python 3.10+ (no 3.8 or 3.9 release); 6.0.3 still serves the 3.8 job.
+PyYAML==6.0.4; python_version >= "3.10"
+PyYAML==6.0.3; python_version < "3.10"
