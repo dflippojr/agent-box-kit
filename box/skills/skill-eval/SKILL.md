@@ -113,7 +113,9 @@ python scripts/skill_eval.py run --tasks <task set> --a <folder of A> --b <folde
 - Both are installed under the skill's name, so a session cannot tell which it has.
 - Prefer a judge model other than the session model, and keep both fixed across runs you compare.
 - Exit 0: all ran. Exit 1: some sessions or judge calls failed; the report lists them (see
-  Failures below). Exit 3: the cost cap stopped the run; the report covers what ran and says so.
+  Failures below). Exit 3: the run stopped early (the cost cap, a session that lowered a hard
+  resource limit of the harness's, or a record that could not be written); the report covers
+  what ran and says why.
 - Budgets are whole cents of at least 0.01 USD; anything else (NaN, infinity, zero, 0.026) is
   refused. The amount reserved against `--max-cost-usd` is the amount the CLI is given.
 - `python scripts/skill_eval.py report <out>` rebuilds the report from the records.
@@ -137,11 +139,12 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
   version: not completed, failing every check, and its pair's judge outcome goes to the side
   that completed (two failures tie). The harness cannot tell a skill that hangs the agent from
   an outage, so an outage can make a version read worse; rerun after one.
-- A session the harness could not start (agent command not found, workspace error), or whose
-  workspace it ran out of file handles or memory (EMFILE, ENFILE, ENOMEM) grading or taking the
-  snapshot of afterwards, says nothing about the skill. It and its partner are left out and
-  listed, as is an unreadable judge reply. Any other error grading or taking the snapshot is the
-  version's: the check fails with `grading error: <type>`, or a failed check `snapshot` is added
+- A session the harness could not start (agent command not found, workspace error, an OSError
+  starting the agent), or whose workspace it ran out of file handles or memory (EMFILE, ENFILE,
+  ENOMEM) grading or taking the snapshot of afterwards, says nothing about the skill. It and its
+  partner are left out and listed, as is an unreadable judge reply. An OSError reading the
+  agent's output counts against its version. Any other error grading or taking the snapshot is
+  the version's: the check fails with `grading error: <type>`, or a failed check `snapshot` is added
   with `snapshot error: <type>`. The snapshot reads only regular files: a link or special file
   the session left is listed by name as not read. So does the fixture diff. A skill folder
   holding a link whose target is outside it, is absolute, or climbs above the folder is not
@@ -164,6 +167,13 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
   not run), and the record names the folder. Where the platform has no folder handles (Windows),
   or the file system reports inode 0 so folders cannot be told apart, the record is "workspace
   not checked", infra, never graded passed.
+- The agent runs as the harness's user, so it can lower the harness's own resource limits and
+  make it run out. The harness reads its RLIMIT_NOFILE, RLIMIT_AS, RLIMIT_DATA and RLIMIT_NPROC
+  before the agent starts, again once the session's process group is stopped, and again after
+  grading and the snapshot, before an error there is taken as infra. A limit lower than before
+  fails the session, which counts against its version: every check fails and the record names
+  the limit. A lowered soft limit is put back; a lowered hard limit cannot be, so the run stops
+  (exit 3) and the report says why. None of this exists on Windows.
 - The isolation is not a filesystem sandbox. A process that leaves the session's process group
   (with `setsid`, say) and changes another run's folder is out of scope: the other run may be
   graded on files it changed, or failed as if it had replaced its own folder.

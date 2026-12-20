@@ -10,7 +10,7 @@ Task sessions are compared in pairs: the A and B sessions of one task and repeat
   - A session the harness could not start (infra: command not found, workspace error), or whose
     workspace the harness ran out of file handles or memory (EMFILE, ENFILE, ENOMEM) grading or
     taking the snapshot of after a session that otherwise finished, says nothing about the
-    skill. It and its partner are left out and listed. Any other error grading or taking the
+    skill, unless the session lowered the harness's resource limits: then it failed. It and its partner are left out and listed. Any other error grading or taking the
     snapshot is a failed check: it counts against the version.
   - A judge reply that could not be read is left out and listed.
 
@@ -64,7 +64,8 @@ def failed(record):
 
 def infra(record):
     """A failure of the harness, not the version's: before the agent started, or no file handle
-    or memory left grading or taking the snapshot after it finished."""
+    or memory left grading or taking the snapshot after it finished, with the harness's limits
+    as they were before it (runner.py)."""
     return failed(record) and bool(record.get("infra"))
 
 
