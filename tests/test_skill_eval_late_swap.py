@@ -124,3 +124,78 @@ def test_a_file_system_reporting_inode_0_leaves_the_workspace_not_checked(env, m
 
     monkeypatch.setattr(runner.os, "lstat", lstat)
     not_checked(session(env, env["a"], CHECKABLE))
+
+
+@needs_handles
+def test_inode_0_at_a_path_after_the_session_is_a_replaced_folder(tmp_path, monkeypatch):
+    """Before the session inode 0 means the file system cannot tell folders apart (infra).
+    After it, the handle's inode is known, so inode 0 at the path is a different folder: a
+    session cannot turn its own failure into infra by leaving one."""
+    root = tmp_path / "run"
+    (root / "work").mkdir(parents=True)
+    pin = runner.open_folder(str(root))
+    work_fd = runner.open_folder("work", pin)
+    try:
+        ids = runner.identity(pin), runner.identity(work_fd)
+        assert runner.no_inode(root, root / "work", ids) is None
+        real = os.lstat
+
+        class NoInode:
+            st_ino = 0
+
+            def __init__(self, st):
+                self._st = st
+
+            def __getattr__(self, key):
+                return getattr(self._st, key)
+
+        monkeypatch.setattr(runner.os, "lstat", lambda p, *a, **k: NoInode(real(p, *a, **k))
+                            if os.path.basename(str(p)) == "work" else real(p, *a, **k))
+        assert runner.folder_state(root, root / "work", ids) == (
+            "the workspace folder was replaced: work", False)
+    finally:
+        os.close(work_fd)
+        os.close(pin)
+
+
+# --- the readers go through the handle, whatever is at the path ----------------------------
+
+@needs_handles
+@pytest.mark.parametrize("level", ["work", "run"])
+def test_the_readers_and_exit_zero_use_the_handle_not_the_path(tmp_path, level):
+    """No timing and no guard: the workspace handle is opened, then the workspace (or the run
+    folder above it) is renamed and a link to an outside tree left in its place. Every reader
+    and exit_zero still reach the folder the handle holds."""
+    run, outside_dir = tmp_path / "run", tmp_path / "outside"
+    write(run, "work/README.md", "a repo\n")
+    inner = outside_dir / "work" if level == "run" else outside_dir
+    write(inner, "README.md", "%s readme\n" % MARKER)
+    write(inner, "id_key", "%s key\n" % MARKER)
+    fd = runner.open_folder(str(run / "work"))
+    try:
+        moved = tmp_path / "moved"
+        try:
+            if level == "work":
+                os.rename(str(run / "work"), str(moved))
+                os.symlink(str(outside_dir), str(run / "work"))
+            else:
+                os.rename(str(run), str(moved))
+                os.symlink(str(outside_dir), str(run))
+        except (OSError, NotImplementedError):
+            pytest.skip("no symlinks without privilege on this platform")
+        real_work = moved if level == "work" else moved / "work"
+        fixtures = {"README.md": "a repo\n"}
+        checks = [{"type": "file_contains", "path": "id_key", "pattern": MARKER},
+                  {"type": "file_contains", "path": "README.md", "pattern": MARKER},
+                  {"type": "exit_zero",
+                   "command": ["{python}", "-c", "open(%r, 'w').close()" % SENTINEL]}]
+        got = runner.grade(checks, fd, "", [], files=fixtures)
+        shown = runner.snapshot(fd, fixtures)
+        deleted, diffs = runner.deletions(fd, fixtures)
+    finally:
+        os.close(fd)
+    assert [g["pass"] for g in got] == [False, False, True]
+    assert MARKER not in json.dumps([got, shown, deleted, diffs])
+    assert shown == {SENTINEL: ""} and deleted == [] and diffs == {}
+    assert (real_work / SENTINEL).exists() and not (inner / SENTINEL).exists()
+    assert sorted(p.name for p in inner.iterdir()) == ["README.md", "id_key"]

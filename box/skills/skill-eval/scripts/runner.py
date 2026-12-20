@@ -470,19 +470,24 @@ def same_folder(path, before):
             and (st.st_dev, st.st_ino) == before)
 
 
-def folder_state(root, work, ids):
-    """(why, infra) when the run or workspace folder at its path is no longer the one held open
-    before the session, else None. A session can rename either and leave a link or another
-    folder in its place: (the folder was replaced, False), its own doing. A file system that
-    reports inode 0 cannot tell folders apart: (workspace not checked, True)."""
+def no_inode(root, work, ids):
+    """Before the session: why the folders cannot be told apart (a file system that reports
+    inode 0 for a handle or a path), or None. Afterwards inode 0 at a path is only a mismatch."""
     for path in (root, work):
         try:
             if os.lstat(str(path)).st_ino == 0:
-                return NOT_CHECKED % (work.name, NO_INODE), True
+                return NOT_CHECKED % (work.name, NO_INODE)
         except OSError:
             pass
     if 0 in (ids[0][1], ids[1][1]):
-        return NOT_CHECKED % (work.name, NO_INODE), True
+        return NOT_CHECKED % (work.name, NO_INODE)
+    return None
+
+
+def folder_state(root, work, ids):
+    """(why, False) when the run or workspace folder at its path is no longer the one held open
+    since before the session, else None. A session can rename either and leave a link or
+    another folder in its place: the folder was replaced, its own doing."""
     if not same_folder(root, ids[0]):
         return "the run folder was replaced: <run>", False
     if not same_folder(work, ids[1]):
@@ -841,9 +846,9 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
             pin = open_folder(str(root))
             work_fd = open_folder("work", pin)
             ids = identity(pin), identity(work_fd)  # compared with the paths after the session
-            state = folder_state(root, work, ids)
-            if state:
-                return folders_failed(record, checks, state[0], True)
+            why = no_inode(root, work, ids) or (folder_state(root, work, ids) or (None,))[0]
+            if why:
+                return folders_failed(record, checks, why, True)
         except (OSError, ValueError) as e:
             record.update(error="could not start: %s: %s" % (type(e).__name__, e), infra=True)
             return record
