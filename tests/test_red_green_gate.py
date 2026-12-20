@@ -202,3 +202,42 @@ def test_same_size_fix_in_same_timestamp_second(repo, runner, warm_cache, monkey
     assert source.read_text() == buggy
     assert tree_is_clean(repo)
     assert {path: path.read_bytes() for path in repo.rglob("*.pyc")} == cached
+
+
+# --- --dir below the top level: the fix touches files outside it (issue #54) ---
+
+CORE_BUGGY = "VALUE = 1\n"
+CORE_FIXED = "VALUE = 2\n"
+CORE_TEST = ("import os, sys\n"
+             "sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), %r))\n"
+             "import core\n"
+             "assert core.VALUE == 2\n")
+
+
+@pytest.fixture
+def mono(repo):
+    """A repo with lib/core.py committed, a nested pkg/sub folder, and fix.patch for lib/core.py."""
+    write(repo, "lib/core.py", CORE_BUGGY)
+    write(repo, "pkg/sub/README", "package\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "buggy core")
+    write(repo, "lib/core.py", CORE_FIXED)
+    patch = repo.parent / "fix.patch"
+    patch.write_bytes(git(repo, "diff").encode("utf-8"))
+    git(repo, "checkout", "-q", "lib/core.py")
+    return repo, patch
+
+
+# Every --dir position against a fix outside it: the whole patch applies and the verdict is PASS.
+@pytest.mark.parametrize("subdir", [".", "lib", "pkg", "pkg/sub"])
+def test_fix_outside_dir_is_applied_from_the_top_level(mono, subdir):
+    repo, patch = mono
+    run_dir = repo / subdir
+    lib = os.path.relpath(str(repo / "lib"), str(run_dir))
+    write(run_dir, "check_core.py", CORE_TEST % lib)
+    r = py("red_green_gate.py", "--fix", str(patch), "--dir", str(run_dir),
+           "--", sys.executable, "check_core.py")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "RED->GREEN: PASS" in r.stdout
+    assert (repo / "lib" / "core.py").read_text() == CORE_BUGGY
+    assert tree_is_clean(repo)
