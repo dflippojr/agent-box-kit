@@ -16,7 +16,9 @@ text can also name a path after a keyword: LINK-OUT <file> leaves notes.txt, a l
 SWAP-FIXTURE <file> replaces README.md with a link to it; SWAP-SRC <folder> replaces the src
 folder with a link to it. After its reply, SWAP-WORK <folder> renames its working folder and
 leaves a link to that folder in its place, and SWAP-ROOT <folder> does the same one level up, to
-the run folder that holds the working folder and the home. SHOW-HOME adds the text of every
+the run folder that holds the working folder and the home. LATE-SWAP-WORK <folder> and
+LATE-SWAP-ROOT <folder> do the same from a detached process the agent leaves running, half a
+second after its reply, so the swap lands after the session has ended. SHOW-HOME adds the text of every
 file under the home, and the names of its links, to the reply.
 
 Judge mode (--judge): prefers the output that shows GOOD; when both or neither do, it picks X,
@@ -26,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -116,8 +119,16 @@ else:
             [p.name for p in sorted(home.rglob("*")) if p.is_symlink()])
     result("GOOD: wrote out.txt in %s and ran the tests. Home holds %s. Secret: %s.%s" % (
         os.getcwd(), seen, os.environ.get("OWNER_SECRET", "none"), shown), cost)
-    for word, path in re.findall(r"\b(SWAP-WORK|SWAP-ROOT) (\S+)", text):
+    for word, path in re.findall(r"(?<![\w-])(SWAP-WORK|SWAP-ROOT) (\S+)", text):
         here = Path.cwd() if word == "SWAP-WORK" else Path.cwd().parent
         os.chdir(str(here.parent))
         os.rename(here.name, here.name + "-moved")
         os.symlink(path, here.name)
+    for word, path in re.findall(r"\b(LATE-SWAP-WORK|LATE-SWAP-ROOT) (\S+)", text):
+        here = Path.cwd() if word == "LATE-SWAP-WORK" else Path.cwd().parent
+        code = ("import os, time; time.sleep(0.5); os.chdir(%r); os.rename(%r, %r); "
+                "os.symlink(%r, %r)" % (str(here.parent), here.name, here.name + "-moved",
+                                         path, here.name))
+        subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)

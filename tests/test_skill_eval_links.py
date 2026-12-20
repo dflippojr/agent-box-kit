@@ -4,7 +4,11 @@ folder under test. Each test links to an existing regular file outside the run t
 marker string, and checks the marker reaches no record, judge prompt or session home, while the
 link itself is recorded by name."""
 import json
+import ntpath
 import os
+import stat
+from pathlib import PureWindowsPath
+from types import SimpleNamespace
 
 import pytest
 
@@ -364,3 +368,86 @@ def test_a_workspace_replaced_by_a_link_to_itself_is_recorded(env, outside):
     assert record["error"] == "the workspace folder was replaced: work"
     assert record["infra"] is False and record["checks"][0]["pass"] is False
     assert list(env["root"].iterdir()) == []
+
+
+# --- a folder the snapshot cannot list --------------------------------------------------------
+
+@pytest.mark.parametrize("mode", [0o000, 0o300], ids=["000", "300"])
+def test_a_folder_the_snapshot_cannot_list_is_named_and_its_checks_fail(tmp_path, mode):
+    work = tmp_path / "w"
+    write(work, "made/kept.txt", "x\n")
+    os.chmod(str(work / "made"), mode)
+    try:
+        try:
+            os.listdir(str(work / "made"))
+            pytest.skip("modes are not enforced here (running as root?)")
+        except OSError:
+            pass
+        assert runner.snapshot(work, {}) == {"made": "(folder, could not be listed)"}
+        checks = [{"type": "file_exists", "path": "made/kept.txt"},
+                  {"type": "file_absent", "path": "made/kept.txt"},
+                  {"type": "file_not_contains", "path": "made/kept.txt", "pattern": "nothing"}]
+        assert not any(g["pass"] for g in runner.grade(checks, work, "", []))
+    finally:
+        os.chmod(str(work / "made"), 0o700)
+
+
+# --- a link target read under Windows rules -----------------------------------------------------
+
+class WindowsPaths:
+    """ntpath as Python 3.13 and later read it: one leading slash, with no drive, is not
+    absolute (PureWindowsPath.is_absolute has always read it that way)."""
+    isabs = staticmethod(lambda p: PureWindowsPath(p).is_absolute())
+    splitdrive = staticmethod(ntpath.splitdrive)
+
+
+@pytest.mark.parametrize("target", ["\\docs-abs", "/docs-abs", "\\skills\\s\\docs",
+                                    "C:\\skills\\s\\docs", "C:docs", "\\\\srv\\share\\x",
+                                    "..\\x", "docs\\..\\..\\x"])
+def test_a_link_target_with_a_drive_or_root_is_refused_under_windows_rules(monkeypatch, target):
+    monkeypatch.setattr(runner, "os", SimpleNamespace(path=WindowsPaths, pardir="..",
+                                                      curdir="."))
+    monkeypatch.setattr(runner, "Path", PureWindowsPath)
+    assert runner.climbs("", target) is True
+    assert runner.climbs("", "docs\\notes.md") is False
+
+
+# --- a folder swapped for a link between its look and its open ------------------------------
+
+@pytest.mark.parametrize("reader", ["grade", "deletions"])
+def test_a_folder_swapped_for_a_link_between_its_look_and_its_open_is_not_read(
+        tmp_path, outside, monkeypatch, reader):
+    """A reader looks at each folder on the way to a file, then opens the file: two steps. A
+    leftover process could swap a folder in between. Here the look itself does the swap, once."""
+    work = tmp_path / "work"
+    write(work, "src/app.py", "print('hi')\n")
+    real_stat, real_lstat = os.stat, os.lstat
+    done = []
+
+    def swap_after(st, name):
+        if os.path.basename(str(name)) == "src" and not done and stat.S_ISDIR(st.st_mode):
+            done.append(True)
+            os.rename(str(work / "src"), str(work / "src-moved"))
+            os.symlink(str(outside["folder"]), str(work / "src"))
+        return st
+
+    def lstat(path, *a, **k):
+        return swap_after(real_lstat(path, *a, **k), path)
+
+    def stat_(path, *a, **k):
+        st = real_stat(path, *a, **k)
+        return swap_after(st, path) if k.get("follow_symlinks") is False else st
+
+    monkeypatch.setattr(runner.os, "lstat", lstat)
+    monkeypatch.setattr(runner.os, "stat", stat_)
+    fixtures = {"src/app.py": "print('hi')\n"}
+    if reader == "grade":
+        got = runner.grade([{"type": "file_contains", "path": "src/app.py", "pattern": MARKER}],
+                           work, "", [], files=fixtures)
+        monkeypatch.undo()
+        assert got[0]["pass"] is False
+    else:
+        got = runner.deletions(work, fixtures)
+        monkeypatch.undo()
+        assert MARKER not in json.dumps(got)
+    assert done
