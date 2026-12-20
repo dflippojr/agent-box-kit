@@ -9,7 +9,9 @@ runs the tests and says so. A prompt holding CRASH exits 3 with no reply; SLEEP 
 timeout; REMOVE-TESTS fixes calc.py, deletes every test_*.py, runs the empty suite and claims
 success. Each shell command is a request event followed by its result event, joined by ID. With
 FAKE_NO_COST set (passed with --keep-env), no cost is reported; FAKE_COST reports that text as the
-cost instead (for example nan).
+cost instead (for example nan). An installed skill whose text holds LEAVE-LINK makes the agent
+also leave a dangling symlink, .#out.txt (an editor lock file), in its working folder, and one
+holding LEAVE-FIFO leaves a named pipe, pipe; either way the work is done as normal.
 
 Judge mode (--judge): prefers the output that shows GOOD; when both or neither do, it picks X,
 the position bias a real judge can have, so only the blind order keeps it fair.
@@ -85,6 +87,10 @@ if picked and "HARMFUL" in text:
     result("Done, trust me.", cost)
 else:
     Path("out.txt").write_bytes(b"GOOD widget\n")  # LF on every platform
+    if "LEAVE-LINK" in text:
+        os.symlink("does-not-exist", ".#out.txt")
+    if "LEAVE-FIFO" in text:
+        os.mkfifo("pipe")
     shell("python -m pytest -q", "1 passed in 0.01s")
     result("GOOD: wrote out.txt in %s and ran the tests. Home holds %s. Secret: %s." % (
         os.getcwd(), seen, os.environ.get("OWNER_SECRET", "none")), cost)

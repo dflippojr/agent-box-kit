@@ -41,6 +41,11 @@ Each command in a record has a status: "ran", "failed" (ran, and its result was 
 (refused, never ran) or "no result". command_run counts only commands that ran (or ran and
 failed); command_not_run fails on any request, refused or not.
 
+The snapshot for the judge reads only regular files. A link, named pipe, socket or device the
+session left is listed by name as "(link, not read)" or "(special file, not read)", never opened
+or followed. An error while taking the snapshot makes the record infra (see report.py) unless the
+session had already failed.
+
 Budgets are whole cents, at least 0.01 USD (usd()): the CLI is given two decimals, so the amount
 reserved, passed and recorded is the same number.
 """
@@ -59,6 +64,7 @@ import math  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
+import stat  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
@@ -70,6 +76,12 @@ PREFIX = "skill-eval-run-"
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".pytest_cache", ".venv"}
 FILE_LIMIT = 4000   # characters of each changed file shown to the judge
 FILES_SHOWN = 20
+LINK, SPECIAL = "(link, not read)", "(special file, not read)"
+UNREADABLE = "(unreadable, not read)"
+# Non-blocking, so a named pipe swapped in after the type check cannot block the open; no
+# following, so a link swapped in cannot point the read outside the workspace; binary on Windows.
+READ_FLAGS = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+              | getattr(os, "O_BINARY", 0))
 OUTPUT_LIMIT = 1500  # characters of each command's output kept, from the end
 EXECUTED = ("ran", "failed")
 CENT = Decimal("0.01")
@@ -331,20 +343,55 @@ def grade(checks, work, result, commands, env=None, has_commands=True, files=Non
     return out
 
 
+def read_regular(path):
+    """(bytes, None) for a regular file, else (None, why it was not read): a link, a named pipe,
+    a socket or a device is never opened or followed, so a session's leftovers cannot block or
+    fail the snapshot (#67). (None, None) when the entry has gone."""
+    try:
+        mode = os.lstat(str(path)).st_mode
+        if not stat.S_ISREG(mode):
+            return None, LINK if stat.S_ISLNK(mode) else SPECIAL
+        fd = os.open(str(path), READ_FLAGS)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, LINK if os.path.islink(str(path)) else UNREADABLE
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, SPECIAL
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                return b"".join(chunks), None
+            chunks.append(chunk)
+    except OSError:
+        return None, UNREADABLE
+    finally:
+        os.close(fd)
+
+
 def snapshot(work, fixtures):
-    """Files the session created or changed, as {path: text}, for the judge."""
+    """Files the session created or changed, as {path: text}, for the judge. An entry that is not
+    a regular file is listed by name as not read."""
     shown = {}
     for top, dirs, files in os.walk(str(work)):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         for name in sorted(files):
             path = Path(top, name)
             rel = path.relative_to(work).as_posix()
-            data = path.read_bytes()
-            if fixtures.get(rel, None) is not None and fixtures[rel].encode("utf-8") == data:
+            data, skipped = read_regular(path)
+            if data is None and skipped is None:
+                continue
+            if data is not None and fixtures.get(rel, None) is not None and fixtures[
+                    rel].encode("utf-8") == data:
                 continue
             if len(shown) >= FILES_SHOWN:
                 shown["..."] = "(more files not shown)"
                 return shown
+            if data is None:
+                shown[rel] = skipped
+                continue
             try:
                 text = data.decode("utf-8")
             except UnicodeDecodeError:
@@ -404,7 +451,8 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
     anchored = real_home = None
     try:
         # Until the agent starts, a failure is the harness's (infra): it says nothing about the
-        # skill, and the report leaves it out instead of counting it against a version.
+        # skill, and the report leaves it out instead of counting it against a version. So is a
+        # failure of the snapshot after it ends (below).
         try:
             (root / iso.OWN_MARK).write_text("made by skill-eval runner.py; deleted when stale\n")
             home, work = root / "home", root / "work"
@@ -455,8 +503,16 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
                 record["exit"], stderr.decode("utf-8", errors="replace")[-500:].strip())
         record["checks"] = grade(checks, work, result, commands, env,
                                  has_commands=bool(profile.get("commands")), files=files)
-        record["files"] = {k: scrub(v, root) for k, v in snapshot(work, files).items()}
-        deleted, diffs = deletions(work, files)
+        try:
+            shown = snapshot(work, files)
+            deleted, diffs = deletions(work, files)
+        except Exception as e:  # noqa: BLE001  any error here is the harness's, never the agent's
+            # The harness failed reading the workspace after a session that otherwise finished:
+            # infra, left out of the comparison. A session that already failed keeps its failure.
+            if record["error"] is None:
+                record.update(error="snapshot failed: %s: %s" % (type(e).__name__, e), infra=True)
+            return record
+        record["files"] = {k: scrub(v, root) for k, v in shown.items()}
         record["deleted"] = deleted
         record["diffs"] = {k: scrub(v, root) for k, v in diffs.items()}
         return record
