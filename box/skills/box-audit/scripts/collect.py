@@ -268,8 +268,16 @@ class Host:
             MAX_PAGES, "" if MAX_PAGES == 1 else "s", len(entries), total)
 
 
+# The host must be exactly github.com: an https, ssh or git URL (with an optional user and
+# port) or an scp-like `user@github.com:owner/name`. A look-alike host, or github.com in the path
+# of another host, is no match.
+GITHUB_REMOTE = re.compile(
+    r"^(?:(?:https?|ssh|git)://(?:[^@/]+@)?|[^@/]+@)github\.com(?::\d+)?[:/]+"
+    r"([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
+
+
 def github_slug(url):
-    m = re.search(r"github\.com[:/]+([\w.-]+)/([\w.-]+?)(\.git)?/?$", url or "")
+    m = GITHUB_REMOTE.search(url or "")
     return "%s/%s" % (m.group(1), m.group(2)) if m else None
 
 
