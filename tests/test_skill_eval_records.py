@@ -484,3 +484,19 @@ def test_an_out_folder_holding_a_run_file_is_refused(env, capsys, name):
     assert "already holds a run" in capsys.readouterr().err
     assert (out / name).read_text(encoding="utf-8") == "kept\n"
     assert sorted(p.name for p in out.iterdir()) == [name]
+
+
+@needs_handles
+def test_report_keeps_a_file_it_cannot_open(env, capsys):
+    code, out = run_to(env, env["a"], "out-keep", "--no-judge")
+    assert code == 0
+    before = (out / "report.md").read_bytes()
+    os.chmod(str(out / "report.md"), 0o444)
+    try:
+        if os.access(str(out / "report.md"), os.W_OK):
+            pytest.skip("a read-only file is still writable here (running as root?)")
+        assert skill_eval.main(["report", str(out)]) == 3
+        assert "could not write report.md" in capsys.readouterr().err
+        assert (out / "report.md").read_bytes() == before  # not removed, not changed
+    finally:
+        os.chmod(str(out / "report.md"), 0o644)
