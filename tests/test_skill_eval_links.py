@@ -273,7 +273,10 @@ def test_a_replaced_workspace_or_run_folder_is_not_read(env, outside, word, name
 def test_a_replaced_workspace_reaches_no_record_or_judge_prompt(env, outside, word):
     folder, _inner = outside_tree(env, word)
     b = variant(env, word.lower(), GOOD_SKILL + "\n%s %s\n" % (word, folder))
-    code, out, runs, prompts = judged_end_to_end(env, b)
+    code, out = run_eval(env, b, *JUDGED)
+    runs = (out / "runs.jsonl").read_text(encoding="utf-8")
+    prompts = [p.read_text(encoding="utf-8") for p in sorted(out.rglob("prompt.md"))]
+    # A failed session is not judged: its pair's outcome goes to the side that completed.
     assert MARKER not in runs and not any(MARKER in p for p in prompts)
     for r in rows(out, "B"):
         assert "was replaced: " in r["error"] and r["infra"] is False

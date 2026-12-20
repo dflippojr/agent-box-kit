@@ -48,8 +48,14 @@ or followed; so is a link to a folder. An error while taking the snapshot makes 
 the same way: a fixture path that is, or sits under, a link is not read (the snapshot names the
 link), and a file check on it fails with "is a symlink".
 
-The skill folder under test is copied with its links kept as links. A link whose target lies
-outside the folder stops the session before it starts, as infra, naming the link.
+The skill folder under test is copied with its links kept as links. A link whose copy would not
+stay inside the copy (an absolute target, a relative one that climbs above the folder, or one
+that resolves outside it) stops the session before it starts, as infra, naming the link.
+
+A session that renames its workspace folder, or the run folder above it, and leaves something
+else in its place is caught by comparing each folder's device and inode with the ones taken
+before it started. Nothing in that place is read, exit_zero does not run, every check fails, and
+the record's error names the folder: the session failed, so it counts against its version.
 
 Budgets are whole cents, at least 0.01 USD (usd()): the CLI is given two decimals, so the amount
 reserved, passed and recorded is the same number.
@@ -88,7 +94,8 @@ FOLDER, UNSEEN = "(folder, not read)", "(could not be checked, not read)"
 WHY = {LINK: "is a symlink", SPECIAL: "is not a regular file", UNREADABLE: "could not be read",
        UNSEEN: "could not be checked"}
 # Non-blocking, so a named pipe swapped in after the type check cannot block the open; no
-# following, so a link swapped in cannot point the read outside the workspace; binary on Windows.
+# following at the last component, where the platform has O_NOFOLLOW (Windows has not: there only
+# the lstat check before the open refuses a link); binary on Windows.
 READ_FLAGS = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
               | getattr(os, "O_BINARY", 0))
 OUTPUT_LIMIT = 1500  # characters of each command's output kept, from the end
@@ -358,10 +365,56 @@ def grade(checks, work, result, commands, env=None, has_commands=True, files=Non
                 ok, detail = p.returncode == 0, "exit %d" % p.returncode
             except (OSError, subprocess.TimeoutExpired) as e:
                 ok, detail = False, type(e).__name__
-        out.append({"check": c.get("name") or "%s %s" % (kind, c.get("path") or c.get("pattern")
-                                                          or " ".join(c.get("command", []))),
-                    "pass": ok, "detail": detail})
+        out.append({"check": check_name(c), "pass": ok, "detail": detail})
     return out
+
+
+def check_name(c):
+    return c.get("name") or "%s %s" % (c["type"], c.get("path") or c.get("pattern")
+                                       or " ".join(c.get("command", [])))
+
+
+def identity(path):
+    """(device, inode) of the folder at path itself, not of a link's target."""
+    st = os.lstat(str(path))
+    return st.st_dev, st.st_ino
+
+
+def same_folder(path, before):
+    try:
+        st = os.lstat(str(path))
+    except OSError:
+        return False
+    return (not paths.is_link_stat(st) and stat.S_ISDIR(st.st_mode)
+            and (st.st_dev, st.st_ino) == before)
+
+
+def replaced(root, work, ids):
+    """Why the run or workspace folder is no longer the one made before the session, or None.
+    A session can rename either and leave a link or another folder in its place; nothing in that
+    place is the session's workspace, so nothing in it is read."""
+    if not same_folder(root, ids[0]):
+        return "the run folder was replaced: %s" % root.name
+    if not same_folder(work, ids[1]):
+        return "the workspace folder was replaced: %s" % work.name
+    return None
+
+
+def remove_run(root, work_root, ids, pin):
+    """Delete the run folder, also when the session renamed it within work_root and left a link
+    or another entry under its name. `pin` holds the folder open, so its inode is not reused."""
+    if ids is not None and not same_folder(root, ids[0]):
+        try:
+            if paths.is_link(root) or root.is_file():
+                os.unlink(str(root))
+            for entry in os.listdir(str(work_root)):
+                if same_folder(Path(work_root, entry), ids[0]):
+                    shutil.rmtree(str(Path(work_root, entry)), ignore_errors=True)
+        except OSError:
+            pass
+    shutil.rmtree(str(root), ignore_errors=True)
+    if pin is not None:
+        os.close(pin)
 
 
 def read_regular(path):
@@ -369,9 +422,11 @@ def read_regular(path):
     a socket or a device is never opened or followed, so a session's leftovers cannot block or
     fail the snapshot (#67). (None, None) when the entry has gone."""
     try:
-        mode = os.lstat(str(path)).st_mode
-        if not stat.S_ISREG(mode):
-            return None, LINK if stat.S_ISLNK(mode) else SPECIAL
+        st = os.lstat(str(path))
+        if paths.is_link_stat(st):  # a symlink, or on Windows any reparse point (a junction)
+            return None, LINK
+        if not stat.S_ISREG(st.st_mode):
+            return None, SPECIAL
         fd = os.open(str(path), READ_FLAGS)
     except FileNotFoundError:
         return None, None
@@ -419,20 +474,37 @@ def read_under(work, rel):
 
 
 def links_leaving(folder):
-    """Relative paths of the links in `folder` (to files or folders, at any depth) whose target
-    resolves outside it. An entry that cannot be checked counts as one."""
+    """Relative paths of the links in `folder` (to files or folders, at any depth) whose copy
+    would not stay inside the copy: an absolute target, a relative one that climbs above the
+    folder on the way, or one that resolves outside it. An entry that cannot be checked counts
+    as one."""
     root = Path(folder).resolve()
     out = []
     for top, dirs, files in os.walk(str(root)):
         for name in dirs + files:
             path = Path(top, name)
             try:
-                leaves = paths.is_link(path) and not paths.inside(path, root)
+                leaves = paths.is_link(path) and (
+                    climbs(path.parent.relative_to(root), os.readlink(str(path)))
+                    or not paths.inside(path, root))
             except (OSError, RuntimeError):  # RuntimeError: a link loop, on older Pythons
                 leaves = True
             if leaves:
                 out.append(path.relative_to(root).as_posix())
     return sorted(out)
+
+
+def climbs(where, target):
+    """A link at folder `where` (relative to the skill folder) with this target is absolute, or
+    climbs above the skill folder at some step."""
+    if os.path.isabs(target) or os.path.splitdrive(target)[0]:
+        return True
+    depth = len(Path(where).parts)
+    for part in Path(target).parts:
+        depth += -1 if part == os.pardir else 0 if part == os.curdir else 1
+        if depth < 0:
+            return True
+    return False
 
 
 def snapshot(work, fixtures):
@@ -441,8 +513,9 @@ def snapshot(work, fixtures):
     shown = {}
     for top, dirs, files in os.walk(str(work)):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        # os.walk lists a link to a folder among dirs and does not descend it: name it here.
-        links = [d for d in dirs if os.path.islink(os.path.join(top, d))]
+        # A link to a folder is listed among dirs: name it here and do not descend it. os.walk
+        # would descend a Windows junction, which os.path.islink does not report.
+        links = [d for d in dirs if paths.is_link(os.path.join(top, d))]
         dirs[:] = [d for d in dirs if d not in links]
         for name in sorted(files + links):
             path = Path(top, name)
@@ -522,7 +595,7 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
     except OSError as e:
         record.update(error="could not start: %s: %s" % (type(e).__name__, e), infra=True)
         return record
-    anchored = real_home = None
+    anchored = real_home = ids = pin = None
     try:
         # Until the agent starts, a failure is the harness's (infra): it says nothing about the
         # skill, and the report leaves it out instead of counting it against a version. So is a
@@ -547,6 +620,11 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
                 env, copied = iso.isolated_env(home, keep), []
             else:
                 env, copied = iso.copy_home(anchored, copy, keep, real_home)
+            try:
+                pin = os.open(str(root), os.O_RDONLY)
+            except OSError:
+                pin = None  # Windows opens no folder this way; the identity check still holds
+            ids = identity(root), identity(work)  # compared after the session
             argv = argv_for(profile, model, budget, allow)
             exe = shutil.which(argv[0], path=env.get("PATH"))
             if not exe:
@@ -570,6 +648,7 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
             record["seconds"] = round(time.monotonic() - start, 1)
             for original, dst, before in copied:
                 iso.write_back(original, dst, before, anchored, real_home)
+        swapped = replaced(root, work, ids)
         text = stdout.decode("utf-8", errors="replace")
         result, cost, commands, used = read_session(text, profile, skill or "")
         record.update(result=scrub(result, root), cost_usd=cost, skill_used=used,
@@ -580,6 +659,13 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
         elif result is None:
             record["error"] = "exit %s and no reply: %s" % (
                 record["exit"], stderr.decode("utf-8", errors="replace")[-500:].strip())
+        if swapped:
+            # The session's own doing, so it counts against its version: no check passes, none
+            # runs (exit_zero would run in the replacement), and nothing in it is read.
+            record["error"] = swapped
+            record["checks"] = [{"check": check_name(c), "pass": False, "detail": swapped}
+                                for c in checks]
+            return record
         record["checks"] = grade(checks, work, result, commands, env,
                                  has_commands=bool(profile.get("commands")), files=files)
         try:
@@ -597,4 +683,4 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
         return record
     finally:
         iso.close(anchored, real_home)
-        shutil.rmtree(str(root), ignore_errors=True)
+        remove_run(root, work_root, ids, pin)

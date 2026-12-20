@@ -139,8 +139,12 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
   workspace it failed to snapshot afterwards, says nothing about the skill. It and its partner
   are left out and listed, as is an unreadable judge reply. The snapshot reads only regular files:
   a link or special file the session left is listed by name as not read. So does the fixture
-  diff. A skill folder holding a link whose target is outside it is not started; each session
-  records the link's name as infra. Links that stay inside are copied as links.
+  diff. A skill folder holding a link whose target is outside it, is absolute, or climbs above
+  the folder is not started; each session records the link's name as infra. Relative links that
+  stay inside are copied as links.
+- A session that replaced its workspace folder, or the run folder above it, with a link or
+  another folder counts against its version: nothing in the replacement is read, no check runs
+  or passes, and the record names the folder.
 
 The verdict is **worse** if any signal is worse. Otherwise it is **inconclusive** when completion
 is insufficient (fewer than 80% of the planned pairs completed on both sides) or asymmetric (A and
