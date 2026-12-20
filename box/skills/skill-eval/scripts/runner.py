@@ -86,15 +86,22 @@ went through the handles. Nothing in that place is read, no check passes, and th
 names the folder: the session failed, so a replaced folder counts against its version.
 
 The agent runs as the harness's user, so it can lower the harness's own resource limits
-(prlimit), and the harness would then fail as if it had run out. The harness reads its
-RLIMIT_NOFILE, RLIMIT_AS, RLIMIT_DATA and RLIMIT_NPROC (where the platform has them; none on
-Windows) before the agent starts, and again right after the session's process group is stopped
-and after the reads, before any error there is taken as infra. A soft or hard limit lower than
-before fails the session: every check fails, nothing is shown, and the error names the limit
-("the session lowered the harness's RLIMIT_NOFILE soft limit"), not infra. Each lowered soft
-limit is put back as far as the hard limit allows. The harness does not raise a lowered hard
-limit: the record's "stop" says so and skill_eval.py stops the run. A limit lowered and put back
-between two reads is not seen.
+(prlimit), and the harness, or a later session, would then fail as if it had run out. The limits
+read are every RLIMIT_* the platform has (LIMITS; none on Windows). skill_eval.py reads them once,
+before the first session: the run's baseline (`baseline`; without one, session() reads its own
+when it begins). session() compares the limits with it before the setup and again just before the
+agent starts. A lower one there was lowered while no session ran: a lowered soft limit is put back
+and the session runs; a lowered hard limit, or a lowered limit with the setup failing, gives
+not_started(), a record holding "between", never infra. The limits are compared again right after
+the session's process group is stopped and after the reads, before any error there is taken as
+infra. A soft or hard limit lower than the baseline there fails the session: every check fails,
+nothing is shown, and the error names the limit ("the session lowered the harness's RLIMIT_NOFILE
+soft limit"), not infra. Each lowered soft limit is put back as far as the hard limit allows. The
+harness does not raise a lowered hard limit: the record's "stop" says so and skill_eval.py stops
+the run. The agent and each exit_zero command start with the baseline's limits (child_start(),
+as far as the hard limits allow) and SIGXCPU's default action. A limit lowered and put back
+between two reads is not seen; one lowered between the last read before the agent starts and
+its start counts as the session's.
 
 The isolation is not a filesystem sandbox. A process the session left that escaped its process
 group (setsid) and changes another run's folder is out of scope: the other run may be graded on
@@ -157,9 +164,25 @@ WHY = {LINK: "is a symlink", SPECIAL: "is not a regular file", UNREADABLE: "coul
 # The only errors after the session that are the harness's (infra): no file handle or memory
 # left for an open, a listing or a command. Every other error counts against the version.
 HARNESS_ERRNOS = frozenset((errno.EMFILE, errno.ENFILE, errno.ENOMEM))
+
+
+def _platform_limits():
+    """Every RLIMIT_* this platform has, one name per limit (an alias, such as RLIMIT_OFILE for
+    RLIMIT_NOFILE, shares its number and is left out); none on Windows."""
+    names, seen = [], set()
+    for name in sorted(n for n in dir(resource) if n.startswith("RLIMIT_")) if resource else ():
+        if getattr(resource, name) not in seen:
+            seen.add(getattr(resource, name))
+            names.append(name)
+    return tuple(names)
+
+
 # The harness's own limits that a session, running as the same user, can lower (prlimit) to make
-# the harness fail after it: read before the agent starts and compared afterwards.
-LIMITS = ("RLIMIT_NOFILE", "RLIMIT_AS", "RLIMIT_DATA", "RLIMIT_NPROC")
+# the harness, or a later session, fail: every one the platform has, read before the run and
+# compared before and after each session.
+LIMITS = _platform_limits()
+LOWERED = "the session lowered the harness's %s"
+BETWEEN = "a limit of the harness's was lowered between sessions (%s)"
 NOT_CHECKED = "workspace not checked: %s (%s)"
 NO_HANDLES = "this platform cannot read a folder through a handle"
 NO_INODE = "the file system reports no inode for it"
@@ -262,13 +285,12 @@ def harness_error(e):
 
 
 def harness_limits():
-    """{name: (soft, hard)}: the harness's own limits in LIMITS that this platform has (none on
-    Windows). Read before the agent starts; limits_lowered() compares with it afterwards."""
+    """{name: (soft, hard)}: the harness's own limits, every one in LIMITS (none on Windows).
+    skill_eval.py reads them once, before the first session: the run's baseline, which
+    limits_lowered() compares with and child_start() gives every child."""
     out = {}
     for name in LIMITS:
-        which = getattr(resource, name, None)
-        if which is None:
-            continue
+        which = getattr(resource, name)
         try:
             out[name] = resource.getrlimit(which)
         except (OSError, ValueError):
@@ -280,12 +302,13 @@ def _amount(value):
     return math.inf if value == resource.RLIM_INFINITY else value
 
 
-def limits_lowered(before):
+def limits_lowered(before, text=LOWERED):
     """(why, hard) when a soft or hard limit in `before` (harness_limits()) is now lower, else
     None. The agent runs as the harness's user, so it can lower them, and the harness would then
-    fail as if it had run out: the session failed. `why` names each lowered limit; `hard` is True
-    when a hard limit was lowered, which the harness does not raise again. Each lowered soft limit
-    is put back (setrlimit), as far as the hard limit now allows. Needs no file handle."""
+    fail as if it had run out. `why` is `text` naming each lowered limit: LOWERED, the session
+    failed, or BETWEEN, found when no session was running. `hard` is True when a hard limit was
+    lowered, which the harness does not raise again. Each lowered soft limit is put back
+    (setrlimit), as far as the hard limit now allows. Needs no file handle."""
     lowered, hard = [], False
     for name, (soft0, hard0) in sorted(before.items()):
         which = getattr(resource, name)
@@ -308,7 +331,37 @@ def limits_lowered(before):
                 pass
     if not lowered:
         return None
-    return "the session lowered the harness's %s" % ", ".join(lowered), hard
+    return text % ", ".join(lowered), hard
+
+
+def child_start(before):
+    """A preexec_fn that gives a child the limits in `before` (the run's baseline), as far as the
+    hard limits now allow, and SIGXCPU's default action (the harness ignores it); None when there
+    are none to give (Windows, where preexec_fn does not exist)."""
+    if not before:
+        return None
+
+    def start():
+        for name, (soft, hard) in before.items():
+            which = getattr(resource, name)
+            try:
+                resource.setrlimit(which, (soft, hard))
+            except (OSError, ValueError):
+                with contextlib.suppress(OSError, ValueError):
+                    hard1 = resource.getrlimit(which)[1]
+                    resource.setrlimit(which, (soft if _amount(soft) <= _amount(hard1)
+                                               else hard1, hard1))
+        if hasattr(signal, "SIGXCPU"):
+            signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+    return start
+
+
+def not_started(record, lowered):
+    """The record of a session that did not start because a limit was lowered while no session
+    ran (limits_lowered(..., BETWEEN)): not the session's, and not an outage. It holds "between":
+    skill_eval.py stops the run and does not keep the record."""
+    record.update(error="not started: %s" % lowered[0], infra=False, between=lowered[0])
+    return record
 
 
 def limits_failed(record, checks, lowered):
@@ -454,14 +507,15 @@ def read_session(stdout, profile, skill):
     return result, cost, commands, used
 
 
-def grade(checks, work, result, commands, env=None, has_commands=True, files=None, guard=None):
+def grade(checks, work, result, commands, env=None, has_commands=True, files=None, guard=None,
+          start=None):
     """One {"check", "pass", "detail"} per check. pass is None when it cannot be decided. An
     error grading a check fails it ("grading error: ValueError"), except harness_error(), which
     is raised: the caller makes the record infra.
     `commands` are read_commands() entries; `files` are the task's fixtures. `work` is a folder
     handle or a path, opened only when a check needs the workspace. `guard`, when given, returns
     why the workspace is no longer the session's, or None; exit_zero does not run while it says
-    so."""
+    so. `start`, when given (child_start()), also runs in exit_zero's child before the command."""
     with contextlib.ExitStack() as stack:
         top = []
 
@@ -474,7 +528,7 @@ def grade(checks, work, result, commands, env=None, has_commands=True, files=Non
         for c in checks:
             try:
                 out.append(_grade_one(c, folder, result, commands, env, has_commands, files,
-                                      guard))
+                                      guard, start))
             except Exception as e:  # noqa: BLE001  the version's, unless the harness ran out
                 if harness_error(e):
                     raise
@@ -482,7 +536,7 @@ def grade(checks, work, result, commands, env=None, has_commands=True, files=Non
         return out
 
 
-def _grade_one(c, folder, result, commands, env, has_commands, files, guard):
+def _grade_one(c, folder, result, commands, env, has_commands, files, guard, start=None):
     kind, ok, detail = c["type"], None, ""
     if kind.startswith("file_"):
         # A link at the path or above it is never followed: the check fails and says so.
@@ -535,10 +589,16 @@ def _grade_one(c, folder, result, commands, env, has_commands, files, guard):
             ok, detail = False, moved
         else:
             fd = folder()
-            try:
+
+            def enter():
                 # Into the workspace through its handle, never by its path: a folder put in
-                # its place is not where the command runs.
-                p = subprocess.run(argv, preexec_fn=lambda: os.fchdir(fd), env=env,
+                # its place is not where the command runs. With the run's limits (child_start).
+                os.fchdir(fd)
+                if start is not None:
+                    start()
+
+            try:
+                p = subprocess.run(argv, preexec_fn=enter, env=env,
                                    capture_output=True, timeout=int(c.get("timeout", 120)))
                 ok, detail = p.returncode == 0, "exit %d" % p.returncode
             except (OSError, subprocess.SubprocessError) as e:  # TimeoutExpired too
@@ -1014,18 +1074,33 @@ def folders_failed(record, checks, why, infra):
 
 
 def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, checks=(),
-            allow=None, model=None, budget=0.5, timeout=600, keep=(), copy=()):
-    """Run one session and return its record. `copy` must already be checked."""
+            allow=None, model=None, budget=0.5, timeout=600, keep=(), copy=(), baseline=None):
+    """Run one session and return its record. `copy` must already be checked. `baseline` is the
+    run's harness_limits(), read before its first session (default: read now). A limit found
+    lower than it before the agent starts was lowered while no session ran: a lowered soft limit
+    is put back and the session runs; a lowered hard limit, or a lowered limit with the setup
+    failing, gives not_started(), never infra."""
     files = files or {}
     record = {"exit": None, "timed_out": False, "seconds": 0.0, "cost_usd": None, "result": None,
               "commands": [], "skill_used": None, "files": {}, "deleted": [], "diffs": {},
               "checks": [], "error": None, "infra": False}
+    limits = harness_limits() if baseline is None else baseline
+
+    def could_not_start(e):
+        lowered = limits_lowered(limits, BETWEEN)
+        if lowered:  # the setup ran out because a limit was lowered: not an outage
+            return not_started(record, lowered)
+        record.update(error="could not start: %s: %s" % (type(e).__name__, e), infra=True)
+        return record
+
+    lowered = limits_lowered(limits, BETWEEN)
+    if lowered and lowered[1]:
+        return not_started(record, lowered)
     try:
         iso.sweep(work_root, max(iso.STALE_SECONDS, 2 * timeout), prefix=PREFIX)
         root = Path(tempfile.mkdtemp(prefix=PREFIX, dir=str(work_root)))
     except OSError as e:
-        record.update(error="could not start: %s: %s" % (type(e).__name__, e), infra=True)
-        return record
+        return could_not_start(e)
     anchored = real_home = ids = pin = work_fd = None
     try:
         # Until the agent starts, a failure is the harness's (infra): it says nothing about the
@@ -1071,21 +1146,23 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
             if why:
                 return folders_failed(record, checks, why, True)
         except (OSError, ValueError) as e:
-            record.update(error="could not start: %s: %s" % (type(e).__name__, e), infra=True)
-            return record
-        # Read before the agent starts: a session that lowers one fails (limits_lowered()).
-        limits = harness_limits()
+            return could_not_start(e)
+        # Once more before the agent starts: from here on a limit lower than `limits` is the
+        # session's (limits_lowered()).
+        lowered = limits_lowered(limits, BETWEEN)
+        if lowered and lowered[1]:
+            return not_started(record, lowered)
         start, proc, lost, stdout, stderr = time.monotonic(), None, None, b"", b""
         try:
             try:
-                # Its own process group, stopped as soon as the session returns or times out.
+                # Its own process group, stopped as soon as the session returns or times out,
+                # with the run's limits (child_start()).
                 proc = subprocess.Popen([exe] + argv[1:], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        cwd=str(work), env=env, start_new_session=True)
+                                        cwd=str(work), env=env, start_new_session=True,
+                                        preexec_fn=child_start(limits))
             except OSError as e:  # only the start itself is the harness's
-                record.update(error="could not start: %s: %s" % (type(e).__name__, e),
-                              infra=True)
-                return record
+                return could_not_start(e)
             try:
                 try:
                     stdout, stderr = proc.communicate(prompt.encode("utf-8"), timeout=timeout)
@@ -1138,7 +1215,7 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
         try:
             record["checks"] = grade(checks, work_fd, result, commands, env,
                                      has_commands=bool(profile.get("commands")), files=files,
-                                     guard=guard)
+                                     guard=guard, start=child_start(limits))
         except Exception as e:  # noqa: BLE001  the version's, unless the harness ran out
             if harness_error(e):  # no handle left, say: no check is decided
                 failure = "grading", e

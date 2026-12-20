@@ -1,13 +1,16 @@
 """The agent runs as the harness's user, so it can lower the harness's own resource limits
 (prlimit on its parent) and make the harness fail after the session: no file handle left while
 grading, or poll() refusing to wait on the session's output. That is the session's doing. The
-harness reads its RLIMIT_NOFILE, RLIMIT_AS, RLIMIT_DATA and RLIMIT_NPROC before the agent starts
-and again afterwards; a lower limit fails the session, named in the record, never infra. A
-lowered soft limit is put back; a lowered hard limit is not raised, so the run stops.
+harness reads every RLIMIT_* the platform has before the agent starts and again afterwards; a
+lower limit fails the session, named in the record, never infra. A lowered soft limit is put
+back; a lowered hard limit is not raised, so the run stops. A limit lowered while no session
+runs is put back, or stops the run, and is never infra; the agent, exit_zero and the judge start
+with the limits the run started with.
 
 Every session that lowers a limit runs in a child Python of its own (the harness), so no limit
 ever touches pytest or the shell: the stand-in agent lowers only the limits of the process named
-by FAKE_HARNESS_PID, and only when that is its parent."""
+by FAKE_HARNESS_PID, and only when that is its parent, and the child's own hooks lower only its
+own."""
 import errno
 import json
 import os
@@ -358,21 +361,20 @@ def test_the_judge_and_every_agent_begin_with_the_limits_the_run_started_with(en
     show.mkdir()
     soft = resource.getrlimit(resource.RLIMIT_STACK)[0]
     lowered = FAR if soft == resource.RLIM_INFINITY else soft - 4096
-    b = variant(env, "b", GOOD_SKILL + "\nLOWER-LIMIT STACK %d\n" % lowered)
+    # Only B's first session lowers it: the other four pairs are judged.
+    b = variant(env, "b", GOOD_SKILL + "\nNTH 1 %s\nLOWER-LIMIT STACK %d\n" % (
+        env["tmp"] / "b-sessions", lowered))
     out_dir = env["tmp"] / "out-judge"
     out = harness(env, argv=run_argv(env, b, out_dir, "--repeats", "1", "--no-trigger"),
                   FAKE_SHOW_LIMITS=str(show),
                   lower_before_judge=[["RLIMIT_STACK", lowered], ["RLIMIT_CPU", 1 << 30]])
-    assert out["code"] == 1, out["stderr"][-2000:]  # every B session failed, by name
+    assert out["code"] == 1, out["stderr"][-2000:]  # B's first session failed, by name
     rows = skill_eval.read_rows(out_dir / "runs.jsonl")
     assert len(rows) == 10 and not any(r["infra"] for r in rows)
-    for r in rows:
-        if r["version"] == "B":
-            assert r["error"].startswith("the session lowered the harness's RLIMIT_STACK "), r
-        else:
-            assert r["error"] is None, r
+    assert [r["error"] is None for r in rows] == [True, False] + [True] * 8, rows
+    assert rows[1]["error"].startswith("the session lowered the harness's RLIMIT_STACK ")
     agents, judges = shown(show, "agent"), shown(show, "judge")
-    assert len(agents) == 10 and len(judges) == 5
+    assert len(agents) == 10 and len(judges) == 4
     for limits in agents + judges:
         assert_started_with(limits, out["start"])
 

@@ -14,6 +14,10 @@ Task sessions are compared in pairs: the A and B sessions of one task and repeat
     resource limits failed instead (runner.py). Any other error grading or taking the snapshot
     is a failed check: it counts against the version.
   - A judge reply that could not be read is left out and listed.
+  - A failed session the run stopped at counts against its version even when its partner never
+    ran: it lowered a hard limit of the harness's (the record's "stop"), or its record could
+    not be written (meta.json's lost_rows, which with_lost() adds as if they were in runs.jsonl).
+    It is added to its version's completion and checks counts, with no judged pair.
 
 Four signals compare version B (the change) with version A (the current skill):
   completion  share of task sessions that completed, B minus A, with a Newcombe hybrid score
@@ -70,6 +74,19 @@ def infra(record):
     return failed(record) and bool(record.get("infra"))
 
 
+def ended_run(record):
+    """True for a failed session the run stopped at: one that lowered a hard limit of the
+    harness's ("stop"), or whose record could not be written ("lost", from meta.json). It counts
+    against its version even when its partner never ran."""
+    return failed(record) and not infra(record) and bool(record.get("stop") or record.get("lost"))
+
+
+def with_lost(meta, records):
+    """`records` and the rows meta.json keeps as lost_rows (their record could not be written to
+    runs.jsonl), each counted as if it were there."""
+    return list(records) + [dict(r, lost=True) for r in meta.get("lost_rows") or []]
+
+
 def passed(record):
     """True when the session completed and every check passed; False otherwise."""
     return not failed(record) and all(c["pass"] is True for c in record.get("checks", []))
@@ -88,7 +105,10 @@ def tally(records, judgments, dimensions, planned=None, judged=None):
                                             for v in "AB")]
     paired = {(t, i, v): task[(t, i, v)] for t, i in pairs for v in "AB"}
     unpaired = [r for k, r in sorted(task.items()) if k not in paired and not infra(r)]
-    out = {"tasks": {}, "signals": {}, "unpaired": unpaired,
+    # A failed session the run stopped at counts against its version with no partner.
+    alone = [r for r in unpaired if ended_run(r)]
+    unpaired = [r for r in unpaired if not ended_run(r)]
+    out = {"tasks": {}, "signals": {}, "unpaired": unpaired, "alone": alone,
            "infra": [r for r in records if infra(r)],
            "failed": [r for r in records if failed(r) and not infra(r)]}
     judged = bool(judgments) if judged is None else judged
@@ -110,7 +130,8 @@ def tally(records, judgments, dimensions, planned=None, judged=None):
     for t in sorted({t for t, _ in keys}):
         row = {}
         for v in ("A", "B"):
-            row[v] = count([paired[(t, i, v)] for tt, i in pairs if tt == t], passed)
+            row[v] = count([paired[(t, i, v)] for tt, i in pairs if tt == t]
+                           + [r for r in alone if r["task"] == t and r["version"] == v], passed)
         mine = [w for (tt, _), w in outcomes.items() if tt == t and w]
         row["judge"] = [mine.count(w) for w in ("B", "tie", "A")]
         js = [j for j in verdicts if j["task"] == t]
@@ -119,7 +140,8 @@ def tally(records, judgments, dimensions, planned=None, judged=None):
         out["tasks"][t] = row
 
     for name, test in (("completion", lambda r: not failed(r)), ("checks", passed)):
-        (k_a, n_a), (k_b, n_b) = (count([paired[(t, i, v)] for t, i in pairs], test)
+        (k_a, n_a), (k_b, n_b) = (count([paired[(t, i, v)] for t, i in pairs]
+                                        + [r for r in alone if r["version"] == v], test)
                                   for v in "AB")
         out[name] = {"A": (k_a, n_a), "B": (k_b, n_b)}
         if n_a and n_b:
@@ -222,16 +244,26 @@ VERDICT_TEXT = {
                     "completed on both sides, or A and B completed different numbers of "
                     "sessions, to call it better or no different. See Completion; fix any "
                     "outage and run again.",
+    "stopped by a session": "**Verdict: inconclusive.** Nothing read worse, but %s stopped the "
+                            "run (see above), so too few task pairs completed on both sides, or "
+                            "A and B completed different numbers of sessions, to call it better "
+                            "or no different. That session counts against its version.",
 }
 
 
-def render(meta, records, judgments):
+def render(meta, records, judgments, notes=()):
+    """(report text, tally). `records` already hold the lost rows (with_lost); `notes` name what
+    in the record files could not be read."""
     dims = list(meta["dimensions"])
     t = tally(records, judgments, dims, planned=meta["n_tasks"] * meta["repeats"],
               judged=meta.get("judged"))
     verdict = VERDICT_TEXT[t["verdict"]]
+    by = meta.get("stopped_by")
     if t["verdict"] == "no detectable difference":
         verdict %= meta["repeats"]
+    elif t["verdict"] == "inconclusive" and by:
+        verdict = VERDICT_TEXT["stopped by a session"] % (
+            "%s %s repeat %d, %s" % (by["kind"], by["task"], by["repeat"] + 1, by["version"]))
     lines = ["# skill-eval: %s, A vs B" % meta["skill"], "",
              "- A (current): `%s`, SKILL.md sha256 %s" % (meta["a"]["name"], meta["a"]["sha"]),
              "- B (change): `%s`, SKILL.md sha256 %s" % (meta["b"]["name"], meta["b"]["sha"]),
@@ -247,6 +279,11 @@ def render(meta, records, judgments):
     if meta.get("stopped"):
         lines += ["**Partial run: %s.** The numbers below cover only what ran." % meta["stopped"],
                   ""]
+        if not meta.get("judged") and not meta.get("no_judge"):
+            lines += ["The judge did not run: the run stopped first, so pairs with a failed "
+                      "session are not scored by rule either.", ""]
+    if notes:
+        lines += ["Not read from the record files:", ""] + ["- %s." % n for n in notes] + [""]
     lines += [verdict, ""]
     reasons = ["%s %s" % (name, s["reading"]) for name, s in sorted(t["signals"].items())]
     lines += ["Signals: %s." % (", ".join(reasons) or "none had data"), ""]
@@ -328,7 +365,9 @@ def render(meta, records, judgments):
     if t["failed"]:
         lines += ["## Failed sessions", "", "Counted above as not completed and failing every "
                   "check; a failed task session loses its judged pair.", ""]
-        lines += [item(r, r["error"]) for r in t["failed"]] + [""]
+        lines += [item(r, r["error"] + (" (its record could not be written: %s)"
+                                        % r.get("write_error") if r.get("lost") else ""))
+                  for r in t["failed"]] + [""]
     problems = [item(r, "infrastructure: %s" % r["error"]) for r in t["infra"]]
     problems += [item(r, "its partner did not run or could not start") for r in t["unpaired"]]
     problems += ["- judge %s repeat %d: %s" % (j["task"], j["repeat"] + 1, j.get("error")
