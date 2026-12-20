@@ -10,7 +10,7 @@ import pytest
 
 from conftest import write
 from test_skill_eval import (GOOD_SKILL, env, fake_profile, report, run_eval, runner,  # noqa: F401
-                             variant)
+                             skill_eval, variant)
 
 MARKER = "OUTSIDE-MARKER-7f3a"
 LINK = "(link, not read)"
@@ -216,3 +216,15 @@ def test_a_skill_folder_entry_that_cannot_be_checked_counts_as_leaving(tmp_path,
 
     monkeypatch.setattr(runner.paths, "is_link", broken)
     assert runner.links_leaving(tmp_path) == ["SKILL.md", "inner"]
+
+
+def test_a_linked_skill_md_is_not_read_for_its_name_and_hash(env, outside, capsys):
+    target = write(env["tmp"], "elsewhere-skill.md", GOOD_SKILL + "\n%s\n" % MARKER)
+    linked = env["tmp"] / "linked-skill" / "widget-maker"
+    linked.mkdir(parents=True)
+    os.symlink(str(target), str(linked / "SKILL.md"))
+    with pytest.raises(ValueError, match=r"SKILL\.md is a link; not read"):
+        skill_eval.skill_meta(linked)
+    code, _out = run_eval(env, linked)
+    assert code == 2 and "SKILL.md is a link; not read" in capsys.readouterr().err
+    assert skill_eval.skill_meta(env["a"])[0] == "widget-maker"  # a plain SKILL.md still reads
