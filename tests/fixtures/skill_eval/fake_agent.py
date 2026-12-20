@@ -32,7 +32,15 @@ for RLIMIT_NOFILE), and LOWER-HARD <name> <n> sets its hard value to n (and the 
 if higher). RESTORE-LIMITS-ON <marker> first starts a detached helper that waits until the folder
 <marker> exists, puts back every limit as it was before the agent lowered it, and then makes the
 folder <marker>.done; if the folder does not appear within 10 seconds, it exits and changes
-nothing.
+nothing. CAP-RECORDS <soft|hard> <n> sets the harness's RLIMIT_FSIZE (soft, or soft and hard) to
+the size of $FAKE_OUT/runs.jsonl plus n bytes. FAKE_OUT (passed with --keep-env) is the run's
+--out folder: LOCK-RECORDS makes its runs.jsonl read-only, and MOVE-RECORDS renames it to
+runs.jsonl.moved and leaves an empty runs.jsonl in its place. NTH <n> <file> makes every keyword
+in this paragraph act only in the n-th session that picks the skill, counted in <file>.
+
+FAKE_SHOW_LIMITS (passed with --keep-env) names a folder: in either mode the stand-in first writes
+its own resource limits there, and whether SIGXCPU has its default action, as
+<agent|judge>-<n>.json, n counting up from 1.
 
 Judge mode (--judge): prefers the output that shows GOOD; when both or neither do, it picks X,
 the position bias a real judge can have, so only the blind order keeps it fair.
@@ -51,6 +59,22 @@ prompt = sys.stdin.read()
 cost = None if os.environ.get("FAKE_NO_COST") else 0.02
 if os.environ.get("FAKE_COST"):
     cost = float(os.environ["FAKE_COST"])
+
+
+def show_limits(mode):
+    folder = os.environ.get("FAKE_SHOW_LIMITS")
+    if not folder:
+        return
+    import resource
+    import signal
+    shown = {n: resource.getrlimit(getattr(resource, n)) for n in dir(resource)
+             if n.startswith("RLIMIT_")}
+    shown["sigxcpu_default"] = signal.getsignal(signal.SIGXCPU) == signal.SIG_DFL
+    n = len(list(Path(folder).glob(mode + "-*.json"))) + 1
+    Path(folder, "%s-%d.json" % (mode, n)).write_text(json.dumps(shown), encoding="utf-8")
+
+
+show_limits("judge" if "--judge" in args else "agent")
 
 
 def emit(**event):
@@ -142,8 +166,41 @@ def lower_limits(text):
             resource.prlimit(pid, which, (n if unlimited or soft > n else soft, n))
 
 
-if picked and re.search(r"\bLOWER-(LIMIT|HARD) ", text):
+def this_session(text):
+    """False when NTH <n> <file> names another session than this one; see the header."""
+    m = re.search(r"\bNTH (\d+) (\S+)", text)
+    if not m:
+        return True
+    counter = Path(m.group(2))
+    n = int(counter.read_text()) + 1 if counter.is_file() else 1
+    counter.write_text(str(n))
+    return n == int(m.group(1))
+
+
+def touch_records(text):
+    """CAP-RECORDS, LOCK-RECORDS and MOVE-RECORDS; see the header."""
+    out = Path(os.environ["FAKE_OUT"])
+    runs = out / "runs.jsonl"
+    for kind, extra in re.findall(r"\bCAP-RECORDS (soft|hard) (\d+)", text):
+        import resource
+        pid = int(os.environ["FAKE_HARNESS_PID"])
+        if pid != os.getppid():
+            sys.exit("fake agent: FAKE_HARNESS_PID %d is not this agent's parent" % pid)
+        cap = runs.stat().st_size + int(extra)
+        hard = resource.prlimit(pid, resource.RLIMIT_FSIZE)[1]
+        resource.prlimit(pid, resource.RLIMIT_FSIZE, (cap, cap if kind == "hard" else hard))
+    if "LOCK-RECORDS" in text:
+        os.chmod(str(runs), 0o444)
+    if "MOVE-RECORDS" in text and runs.exists():
+        os.rename(str(runs), str(out / "runs.jsonl.moved"))
+        runs.write_bytes(b"")
+
+
+active = picked and this_session(text)
+if active and re.search(r"\bLOWER-(LIMIT|HARD) ", text):
     lower_limits(text)
+if active and re.search(r"\b(CAP|LOCK|MOVE)-RECORDS\b", text):
+    touch_records(text)
 if picked and "HARMFUL" in text:
     result("Done, trust me.", cost)
 else:
