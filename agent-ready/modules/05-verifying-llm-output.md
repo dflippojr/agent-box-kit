@@ -29,7 +29,9 @@ It requires no tracked changes (an untracked new test file is fine), checks the 
 runs the command on the buggy tree (must fail), applies the patch, runs it again (must pass), and
 always reverts and verifies the tree. Exit 0 = red then green, 1 = the test does not reproduce the
 bug, 2 = the harness itself failed (missing command, timeout, unappliable patch). It never treats a
-broken harness as red. Use `--red-pattern` to require that the red failure is the *expected*
+broken harness as red. `--dir` picks the folder the command runs in; the patch is always applied
+from the repository's top level, and a patch git skips or leaves only partly applied is exit 2,
+never a verdict. Use `--red-pattern` to require that the red failure is the *expected*
 failure, since a test can also be red because of a typo.
 
 A real trial: run against seven small historical bug-fix commits from one project (test
