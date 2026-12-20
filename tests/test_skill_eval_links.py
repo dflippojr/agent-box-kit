@@ -228,3 +228,105 @@ def test_a_linked_skill_md_is_not_read_for_its_name_and_hash(env, outside, capsy
     code, _out = run_eval(env, linked)
     assert code == 2 and "SKILL.md is a link; not read" in capsys.readouterr().err
     assert skill_eval.skill_meta(env["a"])[0] == "widget-maker"  # a plain SKILL.md still reads
+
+
+# --- a workspace or run folder the session replaced with a link -------------------------------
+
+SENTINEL = "exit-zero-ran.txt"
+
+
+def outside_tree(env, word):
+    """A folder outside the run, shaped like what SWAP-WORK or SWAP-ROOT replaces: a README.md
+    (a fixture name) and one other file, each holding the marker."""
+    folder = env["tmp"] / ("outside-" + word.lower())
+    inner = folder / "work" if word == "SWAP-ROOT" else folder
+    write(inner, "README.md", "%s readme\n" % MARKER)
+    write(inner, "id_key", "%s key\n" % MARKER)
+    return folder, inner
+
+
+@pytest.mark.parametrize("word, name", [("SWAP-WORK", "the workspace folder"),
+                                        ("SWAP-ROOT", "the run folder")])
+def test_a_replaced_workspace_or_run_folder_is_not_read(env, outside, word, name):
+    folder, inner = outside_tree(env, word)
+    skill = variant(env, word.lower(), GOOD_SKILL + "\n%s %s\n" % (word, folder))
+    profile, problems = runner.load_profile(fake_profile(env["tmp"]))
+    assert problems == []
+    checks = [{"type": "file_contains", "path": "id_key", "pattern": MARKER},
+              {"type": "file_exists", "path": "README.md"},
+              {"type": "output_contains", "pattern": "GOOD"},
+              {"type": "exit_zero", "command": [
+                  "{python}", "-c", "open(%r, 'w').close()" % SENTINEL]}]
+    record = runner.session(profile, "Make widget number 1.", env["root"], "widget-maker",
+                            skill, {"README.md": "a repo\n"}, checks, timeout=20)
+    assert MARKER not in json.dumps(record)
+    assert record["error"].startswith("%s was replaced: " % name)
+    assert record["infra"] is False and not report.infra(record) and report.failed(record)
+    assert [c["pass"] for c in record["checks"]] == [False] * 4
+    assert record["files"] == {} and record["diffs"] == {} and record["deleted"] == []
+    assert not (inner / SENTINEL).exists()  # exit_zero did not run in the outside folder
+    assert sorted(p.name for p in inner.iterdir()) == ["README.md", "id_key"]
+    assert list(env["root"].iterdir()) == []  # the run and its renamed copy are both gone
+
+
+@pytest.mark.parametrize("word", ["SWAP-WORK", "SWAP-ROOT"])
+def test_a_replaced_workspace_reaches_no_record_or_judge_prompt(env, outside, word):
+    folder, _inner = outside_tree(env, word)
+    b = variant(env, word.lower(), GOOD_SKILL + "\n%s %s\n" % (word, folder))
+    code, out, runs, prompts = judged_end_to_end(env, b)
+    assert MARKER not in runs and not any(MARKER in p for p in prompts)
+    for r in rows(out, "B"):
+        assert "was replaced: " in r["error"] and r["infra"] is False
+        assert not any(c["pass"] for c in r["checks"])
+    results = json.loads((out / "results.json").read_text())
+    assert results["checks"]["B"][0] == 0
+
+
+# --- Windows junctions -------------------------------------------------------------------------
+
+def test_the_snapshot_treats_a_reparse_point_folder_as_a_link(tmp_path, monkeypatch):
+    """A junction on Windows: a folder whose lstat carries the reparse point attribute, which
+    os.path.islink does not report. Simulated here by adding the attribute to one folder."""
+    write(tmp_path, "junction/id_key", "%s\n" % MARKER)
+    write(tmp_path, "junction.txt", "%s\n" % MARKER)
+    real_lstat = os.lstat
+
+    class Reparse:
+        def __init__(self, st):
+            self._st, self.st_file_attributes = st, runner.paths.REPARSE_POINT
+
+        def __getattr__(self, key):
+            return getattr(self._st, key)
+
+    def lstat(path, *a, **k):
+        st = real_lstat(path, *a, **k)
+        return Reparse(st) if str(path).endswith(("junction", "junction.txt")) else st
+
+    monkeypatch.setattr(runner.os, "lstat", lstat)
+    assert runner.snapshot(tmp_path, {}) == {"junction": LINK, "junction.txt": LINK}
+    assert runner.read_regular(tmp_path / "junction.txt") == (None, LINK)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are a Windows feature")
+def test_the_snapshot_names_a_real_junction_and_reads_nothing_under_it(tmp_path, outside):
+    import _winapi
+    work = tmp_path / "work"
+    work.mkdir()
+    _winapi.CreateJunction(str(outside["folder"]), str(work / "junction"))
+    assert runner.snapshot(work, {}) == {"junction": LINK}
+    assert runner.read_under(work, "junction/app.py") == (None, LINK)
+
+
+# --- an absolute link inside the skill folder --------------------------------------------------
+
+def test_a_skill_folder_holding_an_absolute_link_to_itself_is_refused(env, outside):
+    skill = variant(env, "skill-abs", GOOD_SKILL + "\nSHOW-HOME\n")
+    write(skill, "docs/notes.md", "inner notes\n")
+    os.symlink(str((skill / "docs").resolve()), str(skill / "ref"))
+    before = sorted(p.relative_to(skill).as_posix() for p in skill.rglob("*"))
+    record = skill_session(env, skill)
+    assert record["infra"] is True and report.infra(record)
+    assert record["error"] == ("could not start: ValueError: the skill folder holds a link that "
+                               "leaves it: ref")
+    assert sorted(p.relative_to(skill).as_posix() for p in skill.rglob("*")) == before
+    assert list(env["root"].iterdir()) == []

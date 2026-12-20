@@ -14,8 +14,10 @@ also leave a dangling symlink, .#out.txt (an editor lock file), in its working f
 holding LEAVE-FIFO leaves a named pipe, pipe; either way the work is done as normal. The skill
 text can also name a path after a keyword: LINK-OUT <file> leaves notes.txt, a link to that file;
 SWAP-FIXTURE <file> replaces README.md with a link to it; SWAP-SRC <folder> replaces the src
-folder with a link to it. SHOW-HOME adds the text of every file under the home, and the names of
-its links, to the reply.
+folder with a link to it. After its reply, SWAP-WORK <folder> renames its working folder and
+leaves a link to that folder in its place, and SWAP-ROOT <folder> does the same one level up, to
+the run folder that holds the working folder and the home. SHOW-HOME adds the text of every
+file under the home, and the names of its links, to the reply.
 
 Judge mode (--judge): prefers the output that shows GOOD; when both or neither do, it picks X,
 the position bias a real judge can have, so only the blind order keeps it fair.
@@ -114,3 +116,8 @@ else:
             [p.name for p in sorted(home.rglob("*")) if p.is_symlink()])
     result("GOOD: wrote out.txt in %s and ran the tests. Home holds %s. Secret: %s.%s" % (
         os.getcwd(), seen, os.environ.get("OWNER_SECRET", "none"), shown), cost)
+    for word, path in re.findall(r"\b(SWAP-WORK|SWAP-ROOT) (\S+)", text):
+        here = Path.cwd() if word == "SWAP-WORK" else Path.cwd().parent
+        os.chdir(str(here.parent))
+        os.rename(here.name, here.name + "-moved")
+        os.symlink(path, here.name)
