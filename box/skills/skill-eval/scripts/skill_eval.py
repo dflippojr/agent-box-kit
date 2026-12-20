@@ -40,17 +40,28 @@ Usage:
               --copy-home is refused on Windows, as there.
   --no-judge, --no-trigger   Skip the judge, or the near-miss sessions.
 
-Records: runs.jsonl and judgments.jsonl are created in --out before the first session and held
-open. Every row is written with one os.write and read back through that handle, so a session
-that makes either file read-only, or renames it, changes neither what is recorded nor the report
-(which then says the file was replaced; `report` reads by name, so after a rename it rebuilds
-from whatever file now has the name, and says so too). A row written in part is cut back off. A runs.jsonl row
-that still cannot be written is kept in meta.json (lost_rows) and counted as if it were in
-runs.jsonl. A last line with no newline, or a line that is not a record, is named in the report
-and not read. The harness's resource limits are read once, before the first session (runner.py),
-and again before each record is written and before meta.json and the report are written. The
-harness ignores SIGXCPU while it runs; the agent, exit_zero and the judge start with SIGXCPU's
-default action and those limits.
+Records: --out must hold none of RUN_FILES. runs.jsonl, judgments.jsonl, meta.json, report.md and
+results.json are created in it before the first session (O_EXCL, no link followed) and held
+open. Every records row is written with one os.write and read back through its handle, so a
+session that makes either file read-only, or renames it, changes neither what is recorded nor the
+report (which then says the file was replaced; `report` reads by name, so after a rename it
+rebuilds from whatever file now has the name, and says so too). A row written in part is cut back
+off. A runs.jsonl row that still cannot be written is kept in meta.json (lost_rows) and counted as
+if it were in runs.jsonl. A last line with no newline, or a line that is not a record, is named in
+the report and not read. meta.json, report.md and results.json stay empty until the run ends and
+are then written whole through their handles; one that its name no longer names is said on
+stderr. `report` refuses a meta.json that is not a JSON object holding META_KEYS (exit 2).
+Each judge call runs in a folder of its own under --work-root (JUDGE_PREFIX), removed after it;
+its reply is read there, only when the judge exited 0, and the prompt and reply are then copied
+to DIR/judge/<task>-<repeat> through the --out handle, no link followed. A judge folder that
+cannot be written or read stops the run, naming the pair, unless the error is EMFILE, ENFILE or
+ENOMEM and no limit was lowered: then that judgment is left out (or only its copy is missing),
+said on stderr. The harness's resource limits are read once, before the first session
+(runner.py), and again before each record is written and before meta.json and the report are
+written. The harness catches SIGXCPU with a handler that does nothing while it runs, so the
+agent, exit_zero and the judge start with its default action; the agent and the judge start with
+the harness's limits just after they were compared with the baseline, and exit_zero with the
+baseline's.
 
 Exit codes: 0 report written and every session and judge call worked (check: the task set is
 valid); 1 report written but some sessions or judge calls failed (the report lists them: a
@@ -58,11 +69,13 @@ session that failed after the agent started counts against its version, as does 
 the run stopped at whose partner never ran; one the harness could not start, and an unreadable
 judge reply, are left out); 2 usage error (bad task set, profile, skill folder, budget, unsafe
 --work-root or --copy-home, --out inside a skill folder, records that cannot be created in
---out); 3 the run stopped early: the cost cap left too little for the next session, a session
+--out, an --out that already holds a run's file; for `report`, a meta.json without the run's
+keys); 3 the run stopped early: the cost cap left too little for the next session, a session
 lowered a hard resource limit of the harness's, a limit of the harness's was lowered between
-sessions, or a record could not be written to runs.jsonl or judgments.jsonl. Exit 3 also means
-meta.json, report.md or results.json could not be written (for `report`, report.md or
-results.json). Each is said on stderr, naming the session or pair where there is one, and a file
+sessions, a record could not be written to runs.jsonl or judgments.jsonl, or a judge folder
+could not be written or read. Exit 3 also means meta.json, report.md or results.json could not
+be written or was replaced during the run (for `report`, report.md or results.json could not be
+written). Each is said on stderr, naming the session or pair where there is one, and a file
 written in part is removed. The report and meta.json, where they could be written, cover what ran
 and say why it stopped. The verdict is in the report, not the exit code.
 """
@@ -84,6 +97,7 @@ import hashlib  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
+import shutil  # noqa: E402
 import signal  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
@@ -225,33 +239,66 @@ class Budget:
 
 # One os.write per record, named here so a test can stand in for it.
 _write = os.write
-FILE_FLAGS = paths.NOFOLLOW | paths.BINARY | getattr(os, "O_CLOEXEC", 0)
+CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+FILE_FLAGS = paths.NOFOLLOW | paths.BINARY | CLOEXEC
+# Every file of a run's folder: run() refuses a --out that holds any of them.
+RUN_FILES = ("runs.jsonl", "judgments.jsonl", "meta.json", "report.md", "results.json")
+END_FILES = RUN_FILES[2:]  # written whole once the run ends
+# What render() reads from meta.json: `report` refuses one without them.
+META_KEYS = ("skill", "a", "b", "tasks_file", "tasks_sha", "n_tasks", "n_near_miss",
+             "dimensions", "profile", "repeats", "seed", "run_budget", "judge_budget",
+             "trigger_budget", "max_cost", "date")
+JUDGE_PREFIX = "skill-eval-judge-"
 
 
-class Log:
-    """Append-only JSON lines, safe from several threads; a killed run keeps what finished.
-    skill_eval.run creates the file with open() before the first session and holds it: every row
-    is written and read back through that handle, so a session that makes the file read-only or
-    renames it changes neither. Each row is one os.write; a row written in part is cut back off,
-    so the file never ends in half a row."""
+class Held:
+    """A file of the run's folder that skill_eval.run creates before the first session and
+    holds open: it is written through that handle, so a session that makes the file, or --out,
+    read-only, or renames the file, does not change what the harness writes to it."""
+    FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | FILE_FLAGS
 
     def __init__(self, path):
-        self.path, self.lock, self.error, self.fd = Path(path), threading.Lock(), None, None
+        self.path, self.fd = Path(path), None
 
     def open(self, dir_fd=None):
         """Create the file, which must not exist yet, and hold it open (relative to the folder
         handle `dir_fd`, when given). Raises OSError."""
-        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL | FILE_FLAGS
         if dir_fd is None:
-            self.fd = os.open(str(self.path), flags, 0o644)
+            self.fd = os.open(str(self.path), self.FLAGS, 0o644)
         else:
-            self.fd = os.open(self.path.name, flags, 0o644, dir_fd=dir_fd)
+            self.fd = os.open(self.path.name, self.FLAGS, 0o644, dir_fd=dir_fd)
 
     def close(self):
         if self.fd is not None:
             with contextlib.suppress(OSError):
                 os.close(self.fd)
             self.fd = None
+
+    def replaced(self, dir_fd=None):
+        """True when the path no longer names the file held open."""
+        if self.fd is None:
+            return False
+        try:
+            if dir_fd is None:
+                now = os.stat(str(self.path), follow_symlinks=False)
+            else:
+                now = os.stat(self.path.name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            return True
+        held = os.fstat(self.fd)
+        return (now.st_dev, now.st_ino) != (held.st_dev, held.st_ino)
+
+
+class Log(Held):
+    """Append-only JSON lines, safe from several threads; a killed run keeps what finished.
+    Held: every row is written and read back through the handle, so a session that makes the
+    file read-only or renames it changes neither. Each row is one os.write; a row written in part
+    is cut back off, so the file never ends in half a row."""
+    FLAGS = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL | FILE_FLAGS
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.lock, self.error = threading.Lock(), None
 
     def _held(self):
         if self.fd is None:  # not opened by run(): open it now, by its path
@@ -296,20 +343,6 @@ class Log:
                 chunks.append(chunk)
         return parse_rows(b"".join(chunks), self.path.name, notes)
 
-    def replaced(self, dir_fd=None):
-        """True when the path no longer names the file this log holds open."""
-        if self.fd is None:
-            return False
-        try:
-            if dir_fd is None:
-                now = os.stat(str(self.path), follow_symlinks=False)
-            else:
-                now = os.stat(self.path.name, dir_fd=dir_fd, follow_symlinks=False)
-        except OSError:
-            return True
-        held = os.fstat(self.fd)
-        return (now.st_dev, now.st_ino) != (held.st_dev, held.st_ino)
-
 
 def parse_rows(data, name, notes=None):
     """The JSON object on each line of `data`. A final line with no newline (a row written in
@@ -341,35 +374,115 @@ def read_rows(path, notes=None):
     return parse_rows(path.read_bytes(), path.name, notes)
 
 
-def put(out, out_fd, name, text):
-    """Write one file of the run's folder whole, through the folder handle when there is one.
-    True when written; otherwise the error is said on stderr and a file written in part is
-    removed, so `report` never reads half of one."""
+def write_all(fd, text):
+    """Write `text` to `fd` whole. Raises OSError."""
     data = memoryview(text.encode("utf-8"))
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | FILE_FLAGS
+    while data:
+        n = os.write(fd, data)
+        if n <= 0:
+            raise OSError("wrote no bytes")
+        data = data[n:]
+
+
+def write_at(dir_fd, name, text):
+    """Write the file `name` in the folder handle `dir_fd` whole, never through a link at that
+    name. Raises OSError."""
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | FILE_FLAGS, 0o644, dir_fd=dir_fd)
+    try:
+        write_all(fd, text)
+    finally:
+        os.close(fd)
+
+
+def put(out, out_fd, name, text, held=None):
+    """Write one file of the run's folder whole: through `held` (a Held) when the run holds it,
+    else by name, through the folder handle when there is one. True when written; otherwise the
+    error is said on stderr and a file written in part is removed, so `report` never reads half
+    of one. A held file that the name no longer names (the session replaced it) is said on
+    stderr too, and is False: what the name holds is not what the harness wrote."""
     at = {} if out_fd is None else {"dir_fd": out_fd}
     where = name if out_fd is not None else str(Path(out) / name)
+    fd = None
     try:
-        fd = os.open(where, flags, 0o644, **at)
+        if held is not None and held.fd is not None:
+            os.ftruncate(held.fd, 0)
+            os.lseek(held.fd, 0, os.SEEK_SET)
+            write_all(held.fd, text)
+        else:
+            fd = os.open(where, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | FILE_FLAGS, 0o644, **at)
+            write_all(fd, text)
     except OSError as e:
         print("skill-eval: could not write %s: %s: %s" % (name, type(e).__name__, e),
               file=sys.stderr)
+        if fd is not None:
+            os.close(fd)
+        if held is None or held.fd is None or not held.replaced(out_fd):
+            with contextlib.suppress(OSError):
+                os.unlink(where, **at)
         return False
-    try:
-        while data:
-            n = os.write(fd, data)
-            if n <= 0:
-                raise OSError("wrote no bytes")
-            data = data[n:]
-    except OSError as e:
-        print("skill-eval: could not write %s: %s: %s" % (name, type(e).__name__, e),
-              file=sys.stderr)
+    if fd is not None:
         os.close(fd)
-        with contextlib.suppress(OSError):
-            os.unlink(where, **at)
+    if held is not None and held.replaced(out_fd):
+        print("skill-eval: %s was replaced during the run: the file under that name is not the "
+              "one the harness wrote" % name, file=sys.stderr)
         return False
-    os.close(fd)
     return True
+
+
+def keep_bundle(out, out_fd, name, prompt, reply):
+    """Copy one judge call's prompt.md and, when the judge gave one, reply.txt into
+    --out/judge/<name>: through the --out folder handle, where there is one, and never through a
+    link. A reply.txt already there is removed when the judge gave none. Raises OSError."""
+    if out_fd is None:
+        folder = Path(out) / "judge" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "prompt.md").write_text(prompt, encoding="utf-8")
+        if reply is None:
+            with contextlib.suppress(FileNotFoundError):
+                (folder / "reply.txt").unlink()
+        else:
+            (folder / "reply.txt").write_text(reply, encoding="utf-8")
+        return
+    fds = []
+    try:
+        parent = out_fd
+        for part in ("judge", name):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o755, dir_fd=parent)
+            parent = os.open(part, os.O_RDONLY | paths.DIRECTORY | paths.NOFOLLOW | CLOEXEC,
+                             dir_fd=parent)
+            fds.append(parent)
+        write_at(parent, "prompt.md", prompt)
+        if reply is None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink("reply.txt", dir_fd=parent)
+        else:
+            write_at(parent, "reply.txt", reply)
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def load_meta(out):
+    """DIR/meta.json as a dict holding META_KEYS, or None, said on stderr."""
+    path = Path(out) / "meta.json"
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        why = "%s: %s" % (type(e).__name__, e)
+    else:
+        missing = [k for k in META_KEYS if k not in meta] if isinstance(meta, dict) else None
+        if missing is None:
+            why = "not a JSON object"
+        elif missing:
+            why = "no %s" % ", ".join(missing)
+        elif not all(isinstance(meta[k], dict) for k in ("a", "b", "dimensions")):
+            why = "a, b and dimensions must be objects"
+        else:
+            return meta
+    print("skill-eval: %s does not hold a skill-eval run (%s); not read" % (path, why[:300]),
+          file=sys.stderr)
+    return None
 
 
 def who(kind, task_id, repeat, version=None):
@@ -431,43 +544,51 @@ def run(args):
             print("skill-eval: %s" % p, file=sys.stderr)
         return 2
     out.mkdir(parents=True, exist_ok=True)
-    for name in ("runs.jsonl", "judgments.jsonl"):
-        if (out / name).exists():
+    for name in RUN_FILES:
+        if os.path.lexists(str(out / name)):
             print("skill-eval: %s already holds a run; pass a new --out" % out, file=sys.stderr)
             return 2
     runs, judgments = Log(out / "runs.jsonl"), Log(out / "judgments.jsonl")
+    ends = {name: Held(out / name) for name in END_FILES}
+    held = [runs, judgments] + list(ends.values())
     out_fd = None
     xcpu = getattr(signal, "SIGXCPU", None)
     old_xcpu = None
     try:
-        # Opened once, before any session: the records are written and read through these.
+        # Made once, before any session: every file of the run is written through these.
         if paths.AT_FDS:
-            out_fd = os.open(str(out), os.O_RDONLY | paths.DIRECTORY | getattr(os, "O_CLOEXEC", 0))
-        runs.open(out_fd)
-        judgments.open(out_fd)
+            out_fd = os.open(str(out), os.O_RDONLY | paths.DIRECTORY | CLOEXEC)
+        for f in held:
+            f.open(out_fd)
     except OSError as e:
         print("skill-eval: could not create the records in %s: %s" % (out, e), file=sys.stderr)
-        for log in (runs, judgments):
-            log.close()
+        for f in held:
+            f.close()
         if out_fd is not None:
             os.close(out_fd)
         return 2
     # The harness's CPU limit is in the baseline; a session that lowers it fails by name, and
-    # the harness does not die of SIGXCPU meanwhile. Children get the default back.
+    # the harness does not die of SIGXCPU meanwhile. It is caught, not ignored: a caught signal
+    # is reset to its default action when a child starts (exec), so no code runs in the child.
     if xcpu is not None and threading.current_thread() is threading.main_thread():
-        old_xcpu = signal.signal(xcpu, signal.SIG_IGN)
+        old_xcpu = signal.signal(xcpu, caught)
     try:
-        return _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgments)
+        return _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgments,
+                    ends)
     finally:
         if old_xcpu is not None:
             signal.signal(xcpu, old_xcpu)
-        for log in (runs, judgments):
-            log.close()
+        for f in held:
+            f.close()
         if out_fd is not None:
             os.close(out_fd)
 
 
-def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgments):
+def caught(signum, frame):
+    """SIGXCPU's handler while a run lasts: it does nothing."""
+
+
+def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgments, ends):
     seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), "big")
     meta = {"skill": tasks["skill"], "a": {"name": Path(args.a).resolve().name, "sha": a_sha},
             "b": {"name": Path(args.b).resolve().name, "sha": b_sha},
@@ -548,7 +669,7 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
             why = "%s (%s)" % (runs.path.name, runs.error)
             with budget.lock:
                 meta["lost_rows"].append(lost(row, runs.error))
-            print("skill-eval: the record of %s could not be written; it is kept in meta.json"
+            print("skill-eval: the record of %s could not be written; it is kept for meta.json"
                   % name, file=sys.stderr)
             stop("the record of %s could not be written to %s" % (name, why))
 
@@ -574,31 +695,54 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
                 budget.settle(cap, 0.0)
                 return
             x, y = (a, b) if x_is_a else (b, a)
-            start, code, cost, verdict = time.monotonic(), None, None, None
+            start, cost, verdict, error, failed = time.monotonic(), None, None, None, None
+            prompt = blind.prompt(by_id[task_id], tasks["dimensions"], x, y)
             try:
-                bundle = out / "judge" / ("%s-%d" % (task_id, repeat + 1))
-                bundle.mkdir(parents=True, exist_ok=True)
-                (bundle / "prompt.md").write_text(blind.prompt(by_id[task_id], tasks["dimensions"],
-                                                               x, y), encoding="utf-8")
-                reply = bundle / "reply.txt"
-                argv = runner.argv_for(profile, args.judge_model, cap, judge=True)
-                code = iso.run(bundle, argv, args.keep_env, args.copy_home, args.timeout,
-                               str(reply), work_root, preexec_fn=runner.child_start(baseline))
-                text = reply.read_text(encoding="utf-8") if reply.is_file() else ""
-                result, cost, _, _ = runner.read_session(text, profile, "")
+                text, code = ask_judge(prompt, cap)
+            except OSError as e:  # its folder under --work-root could not be written or read
+                failed = e
+                error = "judge folder: %s: %s" % (type(e).__name__, e)
+            else:
+                result, cost, _, _ = runner.read_session(text or "", profile, "")
                 verdict = blind.parse(result, tasks["dimensions"]) if result else None
                 error = None if verdict else "judge exit %d; reply not readable" % code
-            except OSError as e:  # its folder could not be written or read
-                error = "judge folder: %s: %s" % (type(e).__name__, e)
+                try:
+                    keep_bundle(out, out_fd, "%s-%d" % (task_id, repeat + 1), prompt, text)
+                except OSError as e:  # --out/judge could not be written
+                    failed = e
             row = {"task": task_id, "repeat": repeat, "x_is_a": x_is_a, "budget": cap,
                    "cost_usd": cost, "seconds": round(time.monotonic() - start, 1),
                    "verdict": blind.unblind(verdict, x_is_a) if verdict else None,
                    "error": error}
             budget.settle(cap, cost)
-            between_sessions()
+            lowered = between_sessions()
             if not judgments.add(row):
                 stop("the judgment of %s could not be written to %s (%s)" % (
                     who("task", task_id, repeat), judgments.path.name, judgments.error))
+            if failed is None:
+                return
+            why = "the judge folder of %s could not be written or read: %s: %s" % (
+                who("task", task_id, repeat), type(failed).__name__, failed)
+            if lowered or not runner.harness_error(failed):
+                stop(why)  # not an unreadable reply: nothing the judge said is in question
+            else:  # the harness ran out of handles or memory: left out, or not copied
+                print("skill-eval: %s" % why, file=sys.stderr)
+
+        def ask_judge(prompt, cap):
+            """(reply text or None, exit code) of one judge call, made in a folder of its own
+            under --work-root that only this call writes, removed after. The reply is read
+            only when the judge exited 0, from the file it wrote. Raises OSError."""
+            folder = Path(tempfile.mkdtemp(prefix=JUDGE_PREFIX, dir=str(work_root)))
+            try:
+                (folder / "prompt.md").write_text(prompt, encoding="utf-8")
+                reply = folder / "reply.txt"
+                argv = runner.argv_for(profile, args.judge_model, cap, judge=True)
+                code = iso.run(folder, argv, args.keep_env, args.copy_home, args.timeout,
+                               str(reply), work_root)
+                text = reply.read_text(encoding="utf-8") if code == 0 and reply.is_file() else None
+                return text, code
+            finally:
+                shutil.rmtree(str(folder), ignore_errors=True)
 
         with ThreadPoolExecutor(args.jobs) as pool:
             list(pool.map(judge, blind.pairs(runs.rows(), seed)))
@@ -615,34 +759,40 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
         with ThreadPoolExecutor(args.jobs) as pool:
             list(pool.map(lambda j: session(*j), jobs))
 
+    between_sessions()  # a soft limit lowered meanwhile is put back before the files are written
     if stopped.is_set():
         meta["stopped"], meta["stopped_by"] = why_stopped[0]
-    between_sessions()  # a soft limit lowered meanwhile is put back before the files are written
     notes = []
     records, judged_rows = runs.rows(notes), judgments.rows(notes)
     for log in (runs, judgments):
         if log.replaced(out_fd):
             meta["replaced"].append(log.path.name)
             notes.append("this report was read from the %s the harness opened" % log.path.name)
-    meta_ok = put(out, out_fd, "meta.json", json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    meta_ok = put(out, out_fd, "meta.json", json.dumps(meta, indent=2, sort_keys=True) + "\n",
+                  ends["meta.json"])
     if not meta_ok and meta["stopped"]:
         print("skill-eval: the run stopped: %s" % meta["stopped"], file=sys.stderr)
     code = write_report(out, 3 if stopped.is_set() else None, meta=meta, records=records,
-                        judgments=judged_rows, notes=notes, out_fd=out_fd)
+                        judgments=judged_rows, notes=notes, out_fd=out_fd, ends=ends)
     return code if meta_ok else 3
 
 
 def write_report(out, code=None, meta=None, records=None, judgments=None, notes=None,
-                 out_fd=None):
-    """Write report.md and results.json. With no `meta`, rebuild them from DIR's files (the
-    `report` command). Returns the exit code: 3 when either could not be written."""
+                 out_fd=None, ends=None):
+    """Write report.md and results.json, through `ends` (run()'s held files) when given. With no
+    `meta`, rebuild them from DIR's files (the `report` command), which refuses a meta.json
+    without the run's keys (exit 2). Returns the exit code: 3 when either could not be
+    written."""
     out = Path(out)
     notes = [] if notes is None else notes
+    ends = ends or {}
     if meta is None:
         if not (out / "meta.json").is_file():
             print("skill-eval: %s has no meta.json; not a skill-eval run" % out, file=sys.stderr)
             return 2
-        meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+        meta = load_meta(out)
+        if meta is None:
+            return 2
         records = read_rows(out / "runs.jsonl", notes)
         judgments = read_rows(out / "judgments.jsonl", notes)
     records = report.with_lost(meta, records)
@@ -655,9 +805,9 @@ def write_report(out, code=None, meta=None, records=None, judgments=None, notes=
     results["spend"] = {k: {"sessions": v[0], "usd": round(v[1], 4), "seconds": v[2],
                             "unknown_cost": v[3]}
                         for k, v in report.spend(records, judgments).items()}
-    written = put(out, out_fd, "report.md", text)
-    written = put(out, out_fd, "results.json",
-                  json.dumps(results, indent=2, sort_keys=True) + "\n") and written
+    written = put(out, out_fd, "report.md", text, ends.get("report.md"))
+    written = put(out, out_fd, "results.json", json.dumps(results, indent=2, sort_keys=True)
+                  + "\n", ends.get("results.json")) and written
     print("verdict: %s (%s)" % (t["verdict"], out / "report.md" if written
                                 else "report not written"))
     if not written:

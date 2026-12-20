@@ -182,10 +182,9 @@ def close(*anchors_):
 
 
 def run(bundle, command, keep=(), copy=(), timeout=1800, out=None, work_root=None,
-        protect=None, preexec_fn=None):
+        protect=None):
     """Run the judge. `protect` is the audited checkout: the sweep never deletes it and a
-    --copy-home file that would be written back into it is refused. `preexec_fn`, when given,
-    runs in the judge's child before the command (skill-eval gives it the run's limits)."""
+    --copy-home file that would be written back into it is refused."""
     prompt = Path(bundle) / "prompt.md"
     if not prompt.is_file():
         print("judge: %s not found; run prepare first" % prompt, file=sys.stderr)
@@ -222,7 +221,7 @@ def run(bundle, command, keep=(), copy=(), timeout=1800, out=None, work_root=Non
         try:
             with open(work / "prompt.md", "rb") as stdin:
                 p = subprocess.run([exe] + list(command[1:]), stdin=stdin, cwd=str(work), env=env,
-                                   capture_output=True, timeout=timeout, preexec_fn=preexec_fn)
+                                   capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             print("judge: timed out after %ss" % timeout, file=sys.stderr)
             return 1

@@ -98,10 +98,12 @@ infra. A soft or hard limit lower than the baseline there fails the session: eve
 nothing is shown, and the error names the limit ("the session lowered the harness's RLIMIT_NOFILE
 soft limit"), not infra. Each lowered soft limit is put back as far as the hard limit allows. The
 harness does not raise a lowered hard limit: the record's "stop" says so and skill_eval.py stops
-the run. The agent and each exit_zero command start with the baseline's limits (child_start(),
-as far as the hard limits allow) and SIGXCPU's default action. A limit lowered and put back
-between two reads is not seen; one lowered between the last read before the agent starts and
-its start counts as the session's.
+the run. The agent starts with the harness's limits just after the check before it starts, with
+no preexec_fn (no Python code runs in its child before exec); each exit_zero command is given
+the baseline's limits (child_start(), as far as the hard limits allow). Both start with
+SIGXCPU's default action: skill_eval.py catches it, and a caught signal is reset on exec. A
+limit lowered and put back between two reads is not seen; one lowered between the last read
+before the agent starts and its start counts as the session's.
 
 The isolation is not a filesystem sandbox. A process the session left that escaped its process
 group (setsid) and changes another run's folder is out of scope: the other run may be graded on
@@ -287,7 +289,7 @@ def harness_error(e):
 def harness_limits():
     """{name: (soft, hard)}: the harness's own limits, every one in LIMITS (none on Windows).
     skill_eval.py reads them once, before the first session: the run's baseline, which
-    limits_lowered() compares with and child_start() gives every child."""
+    limits_lowered() compares with and child_start() gives each exit_zero command."""
     out = {}
     for name in LIMITS:
         which = getattr(resource, name)
@@ -335,8 +337,8 @@ def limits_lowered(before, text=LOWERED):
 
 
 def child_start(before):
-    """A preexec_fn that gives a child the limits in `before` (the run's baseline), as far as the
-    hard limits now allow, and SIGXCPU's default action (the harness ignores it); None when there
+    """What exit_zero's preexec_fn runs: it gives the command the limits in `before` (the run's
+    baseline), as far as the hard limits now allow, and SIGXCPU's default action; None when there
     are none to give (Windows, where preexec_fn does not exist)."""
     if not before:
         return None
@@ -1155,12 +1157,12 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
         start, proc, lost, stdout, stderr = time.monotonic(), None, None, b"", b""
         try:
             try:
-                # Its own process group, stopped as soon as the session returns or times out,
-                # with the run's limits (child_start()).
+                # Its own process group, stopped as soon as the session returns or times out.
+                # It starts with the harness's limits, which the check just above compared
+                # with `limits`, putting back a lowered soft limit; no code runs in the child.
                 proc = subprocess.Popen([exe] + argv[1:], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        cwd=str(work), env=env, start_new_session=True,
-                                        preexec_fn=child_start(limits))
+                                        cwd=str(work), env=env, start_new_session=True)
             except OSError as e:  # only the start itself is the harness's
                 return could_not_start(e)
             try:

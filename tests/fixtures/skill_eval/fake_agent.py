@@ -76,7 +76,16 @@ def show_limits(mode):
              if n.startswith("RLIMIT_")}
     shown["sigxcpu_default"] = signal.getsignal(signal.SIGXCPU) == signal.SIG_DFL
     n = len(list(Path(folder).glob(mode + "-*.json"))) + 1
-    Path(folder, "%s-%d.json" % (mode, n)).write_text(json.dumps(shown), encoding="utf-8")
+    while True:  # O_EXCL: two sessions at once (--jobs) never take the same name
+        try:
+            fd = os.open(os.path.join(folder, "%s-%d.json" % (mode, n)),
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        except FileExistsError:
+            n += 1
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(shown))
+        break
 
 
 show_limits("judge" if "--judge" in args else "agent")

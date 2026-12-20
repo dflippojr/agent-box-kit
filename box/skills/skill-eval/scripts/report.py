@@ -30,7 +30,9 @@ A signal is worse or better only when its whole 95% interval is on one side (of 
 for the judge). The verdict is worse if any signal is worse. Otherwise it is inconclusive when
 completion is insufficient (fewer than MIN_COMPLETE of the planned pairs had both sessions
 complete) or asymmetric (A and B completed different numbers of sessions). Otherwise it is better
-if any signal is better, and no detectable difference if none is.
+if any signal is better, and no detectable difference if none is. render() reads a run that
+stopped before the judge saw every pair (meta.json's stopped, judged false, no_judge false) as
+inconclusive instead of better or no detectable difference.
 """
 import math
 
@@ -248,6 +250,9 @@ VERDICT_TEXT = {
                             "run (see above), so too few task pairs completed on both sides, or "
                             "A and B completed different numbers of sessions, to call it better "
                             "or no different. That session counts against its version.",
+    "stopped": "**Verdict: inconclusive.** Nothing read worse, but the run stopped before it "
+               "finished (see above), so what ran is too little to call it better or no "
+               "different.",
 }
 
 
@@ -257,6 +262,9 @@ def render(meta, records, judgments, notes=()):
     dims = list(meta["dimensions"])
     t = tally(records, judgments, dims, planned=meta["n_tasks"] * meta["repeats"],
               judged=meta.get("judged"))
+    if (meta.get("stopped") and not meta.get("judged") and not meta.get("no_judge")
+            and t["verdict"] in ("better", "no detectable difference")):
+        t["verdict"] = "inconclusive"  # the judge did not see every pair: it may read worse
     verdict = VERDICT_TEXT[t["verdict"]]
     by = meta.get("stopped_by")
     if t["verdict"] == "no detectable difference":
@@ -264,6 +272,8 @@ def render(meta, records, judgments, notes=()):
     elif t["verdict"] == "inconclusive" and by:
         verdict = VERDICT_TEXT["stopped by a session"] % (
             "%s %s repeat %d, %s" % (by["kind"], by["task"], by["repeat"] + 1, by["version"]))
+    elif t["verdict"] == "inconclusive" and meta.get("stopped"):
+        verdict = VERDICT_TEXT["stopped"]
     lines = ["# skill-eval: %s, A vs B" % meta["skill"], "",
              "- A (current): `%s`, SKILL.md sha256 %s" % (meta["a"]["name"], meta["a"]["sha"]),
              "- B (change): `%s`, SKILL.md sha256 %s" % (meta["b"]["name"], meta["b"]["sha"]),
