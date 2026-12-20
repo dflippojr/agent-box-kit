@@ -317,3 +317,42 @@ def test_exit_zero_that_cannot_start_for_another_reason_still_fails(env):
     assert record["infra"] is False and record["error"] is None
     assert [(c["pass"], c["detail"]) for c in record["checks"]] == [
         (False, "FileNotFoundError")]
+
+
+@needs_handles
+@pytest.mark.parametrize("where", ["open", "listing", "look"])
+@pytest.mark.parametrize("code", [errno.EMFILE, errno.EACCES], ids=errno.errorcode.get)
+def test_the_walker_raises_no_handle_left_and_names_any_other_error(tmp_path, monkeypatch,
+                                                                    where, code):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "a.txt").write_text("a\n")
+    real_open, real_listdir, real_look = runner.open_folder, os.listdir, runner.look
+    listed = []
+
+    def open_folder(name, *args, **kwargs):
+        if where == "open" and name == "sub":
+            raise no_handle(code)
+        return real_open(name, *args, **kwargs)
+
+    def listdir(fd):
+        listed.append(fd)
+        if where == "listing" and len(listed) == 2:  # the listing of sub, after the top's
+            raise no_handle(code)
+        return real_listdir(fd)
+
+    def look(dir_fd, name):
+        if where == "look" and name == "a.txt":
+            raise no_handle(code)
+        return real_look(dir_fd, name)
+
+    monkeypatch.setattr(runner, "open_folder", open_folder)
+    monkeypatch.setattr(os, "listdir", listdir)
+    monkeypatch.setattr(runner, "look", look)
+    if code == errno.EMFILE:
+        with pytest.raises(OSError) as raised:
+            runner.snapshot(str(tmp_path), {})
+        assert raised.value.errno == errno.EMFILE
+    else:
+        why = "(unreadable, not read)" if where == "look" else "(folder, could not be listed)"
+        name = "sub/a.txt" if where == "look" else "sub"
+        assert runner.snapshot(str(tmp_path), {}) == {name: why}

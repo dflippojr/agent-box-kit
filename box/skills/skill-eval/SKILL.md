@@ -155,7 +155,8 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
   not read)", and no file check under it passes. A file name that is not valid UTF-8 is shown
   with the bad bytes escaped (`\xff`). A file check reads at most 1 MiB: a larger file fails it
   ("is too large"). The snapshot reads at most 16,001 bytes of a file (4,000 characters of
-  UTF-8) and names a larger one as "(too large, not read)". The agent runs in its own process
+  UTF-8), or a fixture's own length if longer, and names a larger one as "(too large, not
+  read)". The agent runs in its own process
   group, which is stopped when the session returns or times out.
 - A session that replaced its workspace folder, or the run folder above it, with a link or
   another folder counts against its version, also when a process it left running does so after
