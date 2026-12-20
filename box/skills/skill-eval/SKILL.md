@@ -114,13 +114,20 @@ python scripts/skill_eval.py run --tasks <task set> --a <folder of A> --b <folde
 - Prefer a judge model other than the session model, and keep both fixed across runs you compare.
 - Exit 0: all ran. Exit 1: some sessions or judge calls failed; the report lists them (see
   Failures below). Exit 3: the run stopped early (the cost cap, a session that lowered a hard
-  resource limit of the harness's, a limit lowered between sessions, or a record that could not
-  be written), or `meta.json`, `report.md` or `results.json` could not be written. Each is said on
-  stderr. Where they could be written, the report and `meta.json` cover what ran and say why it
+  resource limit of the harness's, a limit lowered between sessions, a record that could not
+  be written, or a judge folder that could not be written or read), or `meta.json`,
+  `report.md` or `results.json` could not be written or was replaced during the run. Each is
+  said on stderr.
+  Where they could be written, the report and `meta.json` cover what ran and say why it
   stopped; a file written in part is removed.
-- The records (`runs.jsonl`, `judgments.jsonl`) are opened once, before the first session, and
-  every row is written and read back through that handle: a session that makes them read-only or
-  renames them changes neither the rows nor the report, which then says the file was replaced.
+- `--out` must not hold any of the run's files yet. The records (`runs.jsonl`,
+  `judgments.jsonl`) and `meta.json`, `report.md` and `results.json` are created in it once,
+  before the first session, and held open: `meta.json`, `report.md` and `results.json` stay
+  empty until the run ends, and are then written through their handles, so a session that makes
+  them or `--out` read-only does not stop them. One a session replaced under its name is said on
+  stderr (exit 3). Every records row is written and read back through its handle: a session
+  that makes the records read-only or renames them changes neither the rows nor the report,
+  which then says the file was replaced.
   `report <out>` reads the files by name, so after a rename it rebuilds from whatever file now
   has the name, and it says so too. A
   row written in part is cut back off. A `runs.jsonl` row that still cannot be written is kept
@@ -128,7 +135,16 @@ python scripts/skill_eval.py run --tasks <task set> --a <folder of A> --b <folde
   named in the report and not read.
 - Budgets are whole cents of at least 0.01 USD; anything else (NaN, infinity, zero, 0.026) is
   refused. The amount reserved against `--max-cost-usd` is the amount the CLI is given.
-- `python scripts/skill_eval.py report <out>` rebuilds the report from the records.
+- `python scripts/skill_eval.py report <out>` rebuilds the report from the records. It refuses
+  (exit 2) a `meta.json` that is not a JSON object holding the run's keys, such as the empty one
+  a killed run leaves.
+- Each judge call runs in a folder of its own under `--work-root`, removed after it. Its prompt
+  and, when the judge exited 0, its reply are read there and then copied to
+  `<out>/judge/<task>-<repeat>/` through the `--out` handle, never through a link. A reply is
+  read only from the file that judge call wrote. A judge folder that cannot be written or read
+  stops the run (exit 3), naming the pair, unless the harness ran out of file handles or memory
+  (EMFILE, ENFILE, ENOMEM) and no limit was lowered: then that pair's judgment is left out, or
+  only its copy in `<out>/judge/` is missing, said on stderr.
 
 The scripts: `skill_eval.py` (command line and the run), `runner.py` (profiles, isolated
 sessions, checks), `blind.py` (pairing, the random order, the judge's input and reply),
@@ -185,15 +201,17 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
   record is written.
   - A limit lower than the baseline after the agent started fails the session, which counts
     against its version: every check fails and the record names the limit.
-  - One found lower while no session runs is put back. If it is a hard limit, or it made the next
-    session's setup fail, the run stops and says a limit was lowered between sessions; that is
-    not infra, and the session that did not start is named, not recorded.
+  - A soft limit found lower while no session runs is put back. A lowered hard limit, or one that
+    made the next session's setup fail, stops the run, which says a limit was lowered between
+    sessions; that is not infra, and the session that did not start is named, not recorded.
   - A lowered soft limit is put back; a lowered hard limit is not raised, so the run stops
     (exit 3). The report and `meta.json` name the session. When that session ran first in its
     pair, it still counts against its version, and the judge does not run (the report says so).
-  - The agent, each `exit_zero` command and the judge start with the baseline's limits, as far as
-    the hard limits allow. The harness ignores SIGXCPU while it runs; they start with its default
-    action.
+  - The agent and the judge start with the harness's limits just after they were compared with
+    the baseline, a lowered soft limit put back; no Python code runs in their child process
+    before the command starts. Each `exit_zero` command is given the baseline's limits, as far
+    as the hard limits allow. The harness catches SIGXCPU with a handler that does nothing while
+    it runs, so each child starts with SIGXCPU's default action.
   - None of this exists on Windows.
 - The isolation is not a filesystem sandbox. A process that leaves the session's process group
   (with `setsid`, say) and changes another run's folder is out of scope: the other run may be
@@ -203,7 +221,9 @@ The verdict is **worse** if any signal is worse. Otherwise it is **inconclusive*
 is insufficient (fewer than 80% of the planned pairs completed on both sides) or asymmetric (A and
 B completed different numbers of sessions): a version cannot read better or no different by
 failing. Otherwise it is **better** if at least one signal is better, and **no detectable
-difference** if none is. Read it as follows:
+difference** if none is. A run that stopped before the judge saw every pair (and was not run
+with `--no-judge`) reads **inconclusive** instead of better or no detectable difference: the
+pairs not judged could have read worse. Read it as follows:
 
 - **No detectable difference is not "the same".** At N=3 and 5 tasks, a judge needs B to win
   about 12 of 15 pairs to read better. Small effects need more repeats.
