@@ -308,21 +308,29 @@ def test_the_snapshot_treats_a_reparse_point_folder_as_a_link(tmp_path, monkeypa
 
 
 @pytest.mark.skipif(os.name != "nt", reason="junctions are a Windows feature")
-def test_the_snapshot_names_a_real_junction_and_reads_nothing_under_it(tmp_path, outside):
-    import _winapi
+def test_the_snapshot_names_a_real_junction_and_reads_nothing_under_it(tmp_path):
+    import _winapi  # a junction needs no privilege, so no symlink probe here
+    target = write(tmp_path, "elsewhere/app.py", "print('%s')\n" % MARKER).parent
     work = tmp_path / "work"
     work.mkdir()
-    _winapi.CreateJunction(str(outside["folder"]), str(work / "junction"))
+    _winapi.CreateJunction(str(target), str(work / "junction"))
     assert runner.snapshot(work, {}) == {"junction": LINK}
     assert runner.read_under(work, "junction/app.py") == (None, LINK)
 
 
 # --- an absolute link inside the skill folder --------------------------------------------------
 
-def test_a_skill_folder_holding_an_absolute_link_to_itself_is_refused(env, outside):
-    skill = variant(env, "skill-abs", GOOD_SKILL + "\nSHOW-HOME\n")
+@pytest.mark.parametrize("form", ["absolute", "climbing"])
+def test_a_skill_folder_holding_an_absolute_link_to_itself_is_refused(env, outside, form):
+    """Either link resolves inside the folder where it is, but its copy would point back at it:
+    an absolute target, or a relative one that climbs out of the folder and back in."""
+    skill = variant(env, "skill-" + form, GOOD_SKILL + "\nSHOW-HOME\n")
     write(skill, "docs/notes.md", "inner notes\n")
-    os.symlink(str((skill / "docs").resolve()), str(skill / "ref"))
+    docs = (skill / "docs").resolve()
+    target = str(docs) if form == "absolute" else os.path.join(
+        *([os.pardir] * len(docs.parts)) + [str(docs.relative_to(docs.anchor))])
+    os.symlink(target, str(skill / "ref"))
+    assert (skill / "ref").resolve() == docs
     before = sorted(p.relative_to(skill).as_posix() for p in skill.rglob("*"))
     record = skill_session(env, skill)
     assert record["infra"] is True and report.infra(record)
