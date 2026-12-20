@@ -8,6 +8,7 @@ counting it against the version."""
 import errno
 import json
 import os
+import sys
 
 import pytest
 
@@ -47,6 +48,11 @@ def chain(top, n, leaf=b"bottom\n"):
 
 # --- a chain deeper than the walker reads ---------------------------------------------------
 
+# Before 3.12, shutil.rmtree recurses once per folder, so deleting the run folder afterwards
+# raises RecursionError on this chain; that is handled apart from the walker. The tests below at
+# the cap's own depth run on every version.
+@pytest.mark.skipif(sys.version_info < (3, 12),
+                    reason="shutil.rmtree recurses once per folder before Python 3.12")
 @needs_handles
 def test_a_chain_deeper_than_the_cap_is_graded_normally_and_named(env):
     b = variant(env, "deep", GOOD_SKILL + "\nDEEP-CHAIN %d\n" % DEEP)

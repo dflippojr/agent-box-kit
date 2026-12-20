@@ -45,15 +45,20 @@ The run folder and the workspace are opened as folder handles before the session
 after it goes through those handles, one folder at a time with no link followed: the file
 checks, the snapshot and the fixture diffs. exit_zero starts inside the workspace from its
 handle (fchdir), never by its path. The agent runs in its own process group, killed when it
-returns or times out.
+returns or times out. The snapshot walks folders without recursion, down to MAX_DEPTH (64)
+levels: a folder below that is named as "(too deep, not read)" and no file check under it passes.
+It holds one handle per level of the path it is on, so at most MAX_DEPTH besides the workspace's.
+A name that is not valid UTF-8 is shown with the bad bytes escaped (\\xff).
 
 The snapshot for the judge reads only regular files. A link, named pipe, socket or device the
 session left is listed by name as "(link, not read)" or "(special file, not read)", never opened
 or followed; so is a link to a folder, and a folder it cannot list is named as "(folder, could
-not be listed)". An error while taking the snapshot makes the record infra (see report.py) unless
-the session had already failed. The fixture diffs and the file checks read the same way: a
-fixture path that is, or sits under, a link is not read (the snapshot names the link), and a
-file check on it fails with "is a symlink"; one under a folder that cannot be opened fails.
+not be listed)". An error while grading the checks (no file handle left, say) or taking the
+snapshot makes the record infra (see report.py) unless the session had already failed; after a
+grading error, every check is undecided. The fixture diffs and the file checks read the same
+way: a fixture path that is, or sits under, a link is not read (the snapshot names the link),
+and a file check on it fails with "is a symlink"; one under a folder that cannot be opened
+fails.
 
 The skill folder under test is copied with its links kept as links. A link whose copy would not
 stay inside the copy (an absolute target, one with a drive or root, a relative one that climbs
@@ -65,7 +70,10 @@ else in its place is caught by comparing the device and inode at each path with 
 after the session, before each exit_zero, and after the reads, so a process the session left
 running is caught too; a swap after the last comparison changes nothing read, since every read
 went through the handles. Nothing in that place is read, no check passes, and the record's error
-names the folder: the session failed, so it counts against its version.
+names the folder: the session failed, so a replaced folder counts against its version.
+
+The isolation is not a filesystem sandbox. A process the session left that escaped its process
+group (setsid) and changes another run's folder is out of scope: nothing here detects it.
 
 Where folder handles are missing (handles_ok(): Windows), or the file system reports inode 0,
 the workspace cannot be checked: the record's error is "workspace not checked: work (...)", it
@@ -109,8 +117,10 @@ LINK, SPECIAL = "(link, not read)", "(special file, not read)"
 UNREADABLE = "(unreadable, not read)"
 FOLDER, UNSEEN = "(folder, not read)", "(could not be checked, not read)"
 UNLISTED = "(folder, could not be listed)"
+TOO_DEEP = "(too deep, not read)"
+MAX_DEPTH = 64  # folder levels below the workspace that are read; see _walk
 WHY = {LINK: "is a symlink", SPECIAL: "is not a regular file", UNREADABLE: "could not be read",
-       UNSEEN: "could not be checked"}
+       UNSEEN: "could not be checked", TOO_DEEP: "is too deep"}
 NOT_CHECKED = "workspace not checked: %s (%s)"
 NO_HANDLES = "this platform cannot read a folder through a handle"
 NO_INODE = "the file system reports no inode for it"
@@ -591,14 +601,18 @@ def read_under(work, rel):
     """The file at relative path `rel` in workspace `work` (a folder handle or a path), reached
     one folder at a time from the handle and never through a link: (bytes, None), (None, LINK)
     when a step is a link, (None, FOLDER) when `rel` is a folder, (None, UNSEEN) when a step
-    cannot be looked at or opened, and (None, None) when nothing is there (or a parent is not a
-    folder). UNREADABLE means a regular file is there but could not be opened."""
+    cannot be looked at or opened, (None, TOO_DEEP) when it sits in a folder more than MAX_DEPTH
+    levels down (as the snapshot does not read it), and (None, None) when nothing is there (or a
+    parent is not a folder). UNREADABLE means a regular file is there but could not be opened.
+    It holds one handle at a time besides `work`'s. An OSError copying `work`'s handle (no
+    handle left) is the harness's and is raised: the caller makes the record infra."""
     parts = Path(rel).parts
     if not parts:
         return None, None
     with held(work) as top:
-        fd = os.dup(top)
+        fd = None
         try:
+            fd = os.dup(top)
             for i, part in enumerate(parts):
                 try:
                     st = look(fd, part)
@@ -612,6 +626,8 @@ def read_under(work, rel):
                     break
                 if not stat.S_ISDIR(st.st_mode):
                     return None, None
+                if i >= MAX_DEPTH:
+                    return None, TOO_DEEP
                 try:
                     nxt = open_folder(part, fd, st)
                 except FileNotFoundError:
@@ -624,7 +640,8 @@ def read_under(work, rel):
                 return None, FOLDER
             return read_at(fd, parts[-1], st)
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
 
 
 def links_leaving(folder):
@@ -684,11 +701,16 @@ def _show(shown, rel, data, why, fixtures):
     return True
 
 
-def _walk(fd, prefix, fixtures, shown):
-    """Snapshot the folder held by handle `fd`: its entries in name order, then each folder in
-    it. Every entry is looked at and opened relative to its folder's handle, never through a
-    link. False once the snapshot is full."""
-    folders = []
+def shown_name(name):
+    """A name from a listing as the snapshot shows it: bytes that are not valid UTF-8 escaped
+    (\\xff), so the record and the judge's prompt stay valid text."""
+    return os.fsencode(name).decode("utf-8", "backslashreplace")
+
+
+def _entries(fd, prefix, fixtures, shown, folders):
+    """Show the entries of the folder held by handle `fd` in name order, and add each folder in
+    it, as (name, lstat), to `folders`. Every entry is looked at and opened relative to the
+    handle, never through a link. False once the snapshot is full. A listing error is raised."""
     for name in sorted(os.listdir(fd)):
         try:
             st = look(fd, name)
@@ -702,27 +724,67 @@ def _walk(fd, prefix, fixtures, shown):
                     folders.append((name, st))
                 continue
             data, why = read_at(fd, name, st)
-        if not _show(shown, prefix + name, data, why, fixtures):
+        if not _show(shown, prefix + shown_name(name), data, why, fixtures):
             return False
-    for name, st in folders:
-        try:
-            sub = open_folder(name, fd, st)
-        except FileNotFoundError:
-            continue
-        except OSError:  # a link swapped in since the look, or a folder it cannot open
-            why = LINK if is_link_at(fd, name) else UNLISTED
-            if not _show(shown, prefix + name, None, why, fixtures):
-                return False
-            continue
-        try:
+    return True
+
+
+def _walk(top, fixtures, shown):
+    """Snapshot the folder held by handle `top`: its entries in name order, then each folder in
+    it, depth first, in the same order. Iterative, so a deep chain cannot exhaust the stack:
+    folders down to MAX_DEPTH levels below `top` are read, and one below that is named as
+    TOO_DEEP, not opened. It holds at most one handle per level of the path it is on (MAX_DEPTH
+    at most, besides `top`, which the caller owns), never one per folder visited, and closes
+    every handle it opened. A folder below `top` that cannot be listed is named as UNLISTED; an
+    error listing `top` is raised. False once the snapshot is full."""
+    folders = []
+    if not _entries(top, "", fixtures, shown, folders):
+        return False
+    # (the handle opened for this level, None for top; its prefix; its folders not yet walked)
+    stack = [(None, "", iter(folders))]
+    try:
+        while stack:
+            owned, prefix, left = stack[-1]
+            fd = top if owned is None else owned
+            nxt = next(left, None)
+            if nxt is None:
+                stack.pop()
+                if owned is not None:
+                    os.close(owned)
+                continue
+            name, st = nxt
+            rel = prefix + shown_name(name)
+            if len(stack) > MAX_DEPTH:  # this folder is len(stack) levels below top
+                if not _show(shown, rel, None, TOO_DEEP, fixtures):
+                    return False
+                continue
             try:
-                more = _walk(sub, prefix + name + "/", fixtures, shown)
+                sub = open_folder(name, fd, st)
+            except FileNotFoundError:
+                continue
+            except OSError:  # a link swapped in since the look, or a folder it cannot open
+                why = LINK if is_link_at(fd, name) else UNLISTED
+                if not _show(shown, rel, None, why, fixtures):
+                    return False
+                continue
+            inner = []
+            try:
+                more = _entries(sub, rel + "/", fixtures, shown, inner)
             except OSError:  # opened, but cannot be listed
-                more = _show(shown, prefix + name, None, UNLISTED, fixtures)
-        finally:
-            os.close(sub)
-        if not more:
-            return False
+                os.close(sub)
+                if not _show(shown, rel, None, UNLISTED, fixtures):
+                    return False
+                continue
+            except BaseException:
+                os.close(sub)
+                raise
+            stack.append((sub, rel + "/", iter(inner)))
+            if not more:
+                return False
+    finally:
+        for owned, _prefix, _left in stack:
+            if owned is not None:
+                os.close(owned)
     return True
 
 
@@ -732,7 +794,7 @@ def snapshot(work, fixtures):
     is a folder that cannot be listed."""
     shown = {}
     with held(work) as fd:
-        _walk(fd, "", fixtures, shown)
+        _walk(fd, fixtures, shown)
     return shown
 
 
@@ -749,7 +811,7 @@ def deletions(work, fixtures):
                 deleted.append(rel)
                 after = ""
             elif data is None:
-                if why != UNSEEN:
+                if why not in (UNSEEN, TOO_DEEP):
                     continue  # the snapshot names the link or special file
                 # The snapshot cannot walk into that folder either: say so here.
                 diffs[rel] = why
@@ -895,15 +957,20 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
             moved = folder_state(root, work, ids)
             return moved[0] if moved else None
 
-        record["checks"] = grade(checks, work_fd, result, commands, env,
-                                 has_commands=bool(profile.get("commands")), files=files,
-                                 guard=guard)
-        failure = None
+        failure = stage = None
         try:
+            stage = "checks"
+            record["checks"] = grade(checks, work_fd, result, commands, env,
+                                     has_commands=bool(profile.get("commands")), files=files,
+                                     guard=guard)
+            stage = "snapshot"
             shown = snapshot(work_fd, files)
             deleted, diffs = deletions(work_fd, files)
         except Exception as e:  # noqa: BLE001  any error here is the harness's, never the agent's
             failure = e
+            if stage == "checks":  # no handle left, say: no check is decided
+                record["checks"] = [{"check": check_name(c), "pass": None,
+                                     "detail": "could not be checked"} for c in checks]
         # Once more after every read: they went through the handles, so nothing outside was
         # read, but a folder swapped meanwhile still fails the session.
         state = folder_state(root, work, ids)
@@ -913,8 +980,8 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
             # The harness failed reading the workspace after a session that otherwise finished:
             # infra, left out of the comparison. A session that already failed keeps its failure.
             if record["error"] is None:
-                record.update(error="snapshot failed: %s: %s" % (type(failure).__name__,
-                                                                 failure), infra=True)
+                record.update(error="%s failed: %s: %s" % (stage, type(failure).__name__,
+                                                           failure), infra=True)
             return record
         record["files"] = {k: scrub(v, root) for k, v in shown.items()}
         record["deleted"] = deleted
