@@ -25,6 +25,14 @@ LATE-SWAP-ROOT <folder> do the same from a detached process the agent leaves run
 second after its reply, so the swap lands after the session has ended. SHOW-HOME adds the text of every
 file under the home, and the names of its links, to the reply.
 
+Resource limits (only where resource.prlimit exists, and only on the process named by
+FAKE_HARNESS_PID, passed with --keep-env, which must be the agent's parent: the harness). Before
+its reply, LOWER-LIMIT <name> <n> sets that harness limit's soft value to n (name as in NOFILE,
+for RLIMIT_NOFILE), and LOWER-HARD <name> <n> sets its hard value to n (and the soft value to n,
+if higher). RESTORE-LIMITS-ON <marker> first starts a detached helper that waits until the folder
+<marker> exists, puts back every limit as it was before the agent lowered it, and then makes the
+folder <marker>.done.
+
 Judge mode (--judge): prefers the output that shows GOOD; when both or neither do, it picks X,
 the position bias a real judge can have, so only the blind order keeps it fair.
 """
@@ -97,6 +105,42 @@ if picked:
 if picked and "CRASH" in text:
     sys.exit(3)
 seen = sorted(p.relative_to(home).as_posix() for p in home.rglob("*") if p.is_file())
+
+
+def lower_limits(text):
+    """Lower the harness's limits as the skill text says; see the header."""
+    import resource
+    pid = int(os.environ["FAKE_HARNESS_PID"])
+    if pid != os.getppid():
+        sys.exit("fake agent: FAKE_HARNESS_PID %d is not this agent's parent" % pid)
+    wanted = re.findall(r"\b(LOWER-LIMIT|LOWER-HARD) ([A-Z]+) (\d+)", text)
+    before = {name: resource.prlimit(pid, getattr(resource, "RLIMIT_" + name))
+              for _word, name, _n in wanted}
+    for marker in re.findall(r"\bRESTORE-LIMITS-ON (\S+)", text):
+        code = ("import json, os, resource, sys, time\n"
+                "pid, marker, before = int(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3])\n"
+                "deadline = time.monotonic() + 30\n"
+                "while not os.path.isdir(marker) and time.monotonic() < deadline:\n"
+                "    time.sleep(0.02)\n"
+                "for name, limits in before.items():\n"
+                "    resource.prlimit(pid, getattr(resource, 'RLIMIT_' + name), tuple(limits))\n"
+                "os.mkdir(marker + '.done')\n")
+        subprocess.Popen([sys.executable, "-c", code, str(pid), marker, json.dumps(before)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    for word, name, n in wanted:
+        which = getattr(resource, "RLIMIT_" + name)
+        soft, hard = resource.prlimit(pid, which)
+        n = int(n)
+        if word == "LOWER-LIMIT":
+            resource.prlimit(pid, which, (n, hard))
+        else:
+            unlimited = soft == resource.RLIM_INFINITY
+            resource.prlimit(pid, which, (n if unlimited or soft > n else soft, n))
+
+
+if picked and re.search(r"\bLOWER-(LIMIT|HARD) ", text):
+    lower_limits(text)
 if picked and "HARMFUL" in text:
     result("Done, trust me.", cost)
 else:
