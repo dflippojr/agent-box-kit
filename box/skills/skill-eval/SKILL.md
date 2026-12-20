@@ -140,11 +140,12 @@ python scripts/skill_eval.py run --tasks <task set> --a <folder of A> --b <folde
   a killed run leaves.
 - Each judge call runs in a folder of its own under `--work-root`, removed after it. Its prompt
   and, when the judge exited 0, its reply are read there and then copied to
-  `<out>/judge/<task>-<repeat>/` through the `--out` handle, never through a link. A reply is
-  read only from the file that judge call wrote. A judge folder that cannot be written or read
-  stops the run (exit 3), naming the pair, unless the harness ran out of file handles or memory
-  (EMFILE, ENFILE, ENOMEM) and no limit was lowered: then that pair's judgment is left out, or
-  only its copy in `<out>/judge/` is missing, said on stderr.
+  `<out>/judge/<task>-<repeat>/` through the `--out` handle, never through a link (where the
+  platform has folder handles; by path on Windows). A reply is read only from the file that
+  judge call wrote. A judge folder that cannot be written or read stops the run (exit 3),
+  naming the pair, unless the harness ran out of file handles or memory (EMFILE, ENFILE,
+  ENOMEM) and no limit was lowered: then that pair's judgment is left out, or only its copy in
+  `<out>/judge/` is missing, said on stderr.
 
 The scripts: `skill_eval.py` (command line and the run), `runner.py` (profiles, isolated
 sessions, checks), `blind.py` (pairing, the random order, the judge's input and reply),

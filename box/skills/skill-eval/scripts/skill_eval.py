@@ -53,10 +53,10 @@ are then written whole through their handles; one that its name no longer names 
 stderr. `report` refuses a meta.json that is not a JSON object holding META_KEYS (exit 2).
 Each judge call runs in a folder of its own under --work-root (JUDGE_PREFIX), removed after it;
 its reply is read there, only when the judge exited 0, and the prompt and reply are then copied
-to DIR/judge/<task>-<repeat> through the --out handle, no link followed. A judge folder that
-cannot be written or read stops the run, naming the pair, unless the error is EMFILE, ENFILE or
-ENOMEM and no limit was lowered: then that judgment is left out (or only its copy is missing),
-said on stderr. The harness's resource limits are read once, before the first session
+to DIR/judge/<task>-<repeat> through the --out handle, no link followed (by path where there
+are no folder handles: paths.AT_FDS). A judge folder that cannot be written or read stops the
+run, naming the pair, unless the error is EMFILE, ENFILE or ENOMEM and no limit was lowered:
+then that judgment is left out (or only its copy is missing), said on stderr. The harness's resource limits are read once, before the first session
 (runner.py), and again before each record is written and before meta.json and the report are
 written. The harness catches SIGXCPU with a handler that does nothing while it runs, so the
 agent, exit_zero and the judge start with its default action; the agent and the judge start with
@@ -398,29 +398,33 @@ def put(out, out_fd, name, text, held=None):
     """Write one file of the run's folder whole: through `held` (a Held) when the run holds it,
     else by name, through the folder handle when there is one. True when written; otherwise the
     error is said on stderr and a file written in part is removed, so `report` never reads half
-    of one. A held file that the name no longer names (the session replaced it) is said on
+    of one; one that could not be opened is left as it was. A held file that the name no longer names (the session replaced it) is said on
     stderr too, and is False: what the name holds is not what the harness wrote."""
     at = {} if out_fd is None else {"dir_fd": out_fd}
     where = name if out_fd is not None else str(Path(out) / name)
-    fd = None
+    held_fd = held.fd if held is not None else None
     try:
-        if held is not None and held.fd is not None:
-            os.ftruncate(held.fd, 0)
-            os.lseek(held.fd, 0, os.SEEK_SET)
-            write_all(held.fd, text)
-        else:
-            fd = os.open(where, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | FILE_FLAGS, 0o644, **at)
-            write_all(fd, text)
+        fd = held_fd if held_fd is not None else os.open(
+            where, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | FILE_FLAGS, 0o644, **at)
+    except OSError as e:  # not opened, so nothing was written: the file is left as it was
+        print("skill-eval: could not write %s: %s: %s" % (name, type(e).__name__, e),
+              file=sys.stderr)
+        return False
+    try:
+        if held_fd is not None:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+        write_all(fd, text)
     except OSError as e:
         print("skill-eval: could not write %s: %s: %s" % (name, type(e).__name__, e),
               file=sys.stderr)
-        if fd is not None:
+        if held_fd is None:
             os.close(fd)
-        if held is None or held.fd is None or not held.replaced(out_fd):
+        if held_fd is None or not held.replaced(out_fd):
             with contextlib.suppress(OSError):
                 os.unlink(where, **at)
         return False
-    if fd is not None:
+    if held_fd is None:
         os.close(fd)
     if held is not None and held.replaced(out_fd):
         print("skill-eval: %s was replaced during the run: the file under that name is not the "
