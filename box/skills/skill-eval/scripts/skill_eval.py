@@ -44,8 +44,10 @@ Exit codes: 0 report written and every session and judge call worked (check: the
 valid); 1 report written but some sessions or judge calls failed (the report lists them: a
 session that failed after the agent started counts against its version; one the harness could
 not start, and an unreadable judge reply, are left out); 2 usage error (bad task set, profile,
-skill folder, budget, unsafe --work-root or --copy-home, --out inside a skill folder); 3 the cost
-cap stopped the run early (partial report written). The verdict is in the report, not the exit
+skill folder, budget, unsafe --work-root or --copy-home, --out inside a skill folder); 3 the run
+stopped early (partial report written, naming why): the cost cap left too little for the next
+session, a session lowered a hard resource limit of the harness's, or a record could not be
+written to runs.jsonl or judgments.jsonl (also said on stderr). The verdict is in the report, not the exit
 code.
 """
 import sys
@@ -206,11 +208,20 @@ class Log:
     """Append-only JSON lines, safe from several threads; a killed run keeps what finished."""
 
     def __init__(self, path):
-        self.path, self.lock = Path(path), threading.Lock()
+        self.path, self.lock, self.error = Path(path), threading.Lock(), None
 
     def add(self, row):
-        with self.lock, open(self.path, "a", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(row, sort_keys=True) + "\n")
+        """Append one row. True when written; on an OSError (a full disk, no file handle left),
+        False, said on stderr, and the error is kept in self.error."""
+        try:
+            with self.lock, open(self.path, "a", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(row, sort_keys=True) + "\n")
+        except OSError as e:
+            self.error = "%s: %s" % (type(e).__name__, e)
+            print("skill-eval: could not write a record to %s: %s" % (self.path, self.error),
+                  file=sys.stderr)
+            return False
+        return True
 
 
 def read_rows(path):
@@ -287,12 +298,30 @@ def run(args):
     budget, runs, judgments = Budget(args.max_cost_usd), Log(out / "runs.jsonl"), Log(
         out / "judgments.jsonl")
     folders = {"A": Path(args.a), "B": Path(args.b)}
-    stopped = threading.Event()
+    stopped, why_stopped = threading.Event(), []
     common = dict(keep=args.keep_env, copy=args.copy_home, timeout=args.timeout)
 
+    def stop(why):
+        """Stop the run; the first reason given is the one the report shows."""
+        with budget.lock:
+            if not why_stopped:
+                why_stopped.append(why)
+        stopped.set()
+
+    def no_room(cap):
+        if stopped.is_set():
+            return True
+        if not budget.reserve(cap):
+            stop("the %.2f USD cap left too little for the next session" % args.max_cost_usd)
+            return True
+        return False
+
+    def logged(log, row):
+        if not log.add(row):
+            stop("a record could not be written to %s (%s)" % (log.path.name, log.error))
+
     def session(kind, task_id, repeat, version, prompt, files, checks, allow, cap):
-        if stopped.is_set() or not budget.reserve(cap):
-            stopped.set()
+        if no_room(cap):
             return
         row = {"kind": kind, "task": task_id, "repeat": repeat, "version": version, "budget": cap}
         try:
@@ -302,7 +331,9 @@ def run(args):
         except (OSError, ValueError) as e:
             row.update(error="%s: %s" % (type(e).__name__, e), cost_usd=None, seconds=0)
         budget.settle(cap, row.get("cost_usd"))
-        runs.add(row)
+        if row.get("stop"):  # the session lowered a hard limit of the harness's
+            stop(row["stop"])
+        logged(runs, row)
 
     jobs = []
     for t in tasks["tasks"]:
@@ -319,8 +350,7 @@ def run(args):
         def judge(pair):
             task_id, repeat, a, b, x_is_a = pair
             cap = args.judge_budget_usd
-            if stopped.is_set() or not budget.reserve(cap):
-                stopped.set()
+            if no_room(cap):
                 return
             x, y = (a, b) if x_is_a else (b, a)
             bundle = out / "judge" / ("%s-%d" % (task_id, repeat + 1))
@@ -340,7 +370,7 @@ def run(args):
                    "verdict": blind.unblind(verdict, x_is_a) if verdict else None,
                    "error": None if verdict else "judge exit %d; reply not readable" % code}
             budget.settle(cap, cost)
-            judgments.add(row)
+            logged(judgments, row)
 
         with ThreadPoolExecutor(args.jobs) as pool:
             list(pool.map(judge, blind.pairs(read_rows(out / "runs.jsonl"), seed)))
@@ -358,8 +388,7 @@ def run(args):
             list(pool.map(lambda j: session(*j), jobs))
 
     if stopped.is_set():
-        meta["stopped"] = "the %.2f USD cap left too little for the next session" % (
-            args.max_cost_usd)
+        meta["stopped"] = why_stopped[0]
     (out / "meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n",
                                    encoding="utf-8")
     return write_report(out, 3 if stopped.is_set() else None)
