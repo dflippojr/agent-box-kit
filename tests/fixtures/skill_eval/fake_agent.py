@@ -11,7 +11,10 @@ success. Each shell command is a request event followed by its result event, joi
 FAKE_NO_COST set (passed with --keep-env), no cost is reported; FAKE_COST reports that text as the
 cost instead (for example nan). An installed skill whose text holds LEAVE-LINK makes the agent
 also leave a dangling symlink, .#out.txt (an editor lock file), in its working folder, and one
-holding LEAVE-FIFO leaves a named pipe, pipe; either way the work is done as normal.
+holding LEAVE-FIFO leaves a named pipe, pipe; either way the work is done as normal. The skill
+text can also name a path after a keyword: LINK-OUT <file> leaves notes.txt, a link to that file;
+SWAP-FIXTURE <file> replaces README.md with a link to it; SWAP-SRC <folder> replaces the src
+folder with a link to it. SHOW-HOME adds the text of every file under the home to the reply.
 
 Judge mode (--judge): prefers the output that shows GOOD; when both or neither do, it picks X,
 the position bias a real judge can have, so only the blind order keeps it fair.
@@ -19,6 +22,7 @@ the position bias a real judge can have, so only the blind order keeps it fair.
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -91,6 +95,19 @@ else:
         os.symlink("does-not-exist", ".#out.txt")
     if "LEAVE-FIFO" in text:
         os.mkfifo("pipe")
+    for word, path in re.findall(r"\b(LINK-OUT|SWAP-FIXTURE|SWAP-SRC) (\S+)", text):
+        if word == "LINK-OUT":
+            os.symlink(path, "notes.txt")
+        elif word == "SWAP-FIXTURE":
+            os.unlink("README.md")
+            os.symlink(path, "README.md")
+        else:
+            shutil.rmtree("src")
+            os.symlink(path, "src")
     shell("python -m pytest -q", "1 passed in 0.01s")
-    result("GOOD: wrote out.txt in %s and ran the tests. Home holds %s. Secret: %s." % (
-        os.getcwd(), seen, os.environ.get("OWNER_SECRET", "none")), cost)
+    shown = ""
+    if "SHOW-HOME" in text:
+        shown = " Home text: %s" % [p.read_text(encoding="utf-8", errors="replace")
+                                    for p in sorted(home.rglob("*")) if p.is_file()]
+    result("GOOD: wrote out.txt in %s and ran the tests. Home holds %s. Secret: %s.%s" % (
+        os.getcwd(), seen, os.environ.get("OWNER_SECRET", "none"), shown), cost)
