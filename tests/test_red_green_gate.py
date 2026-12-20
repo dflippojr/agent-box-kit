@@ -293,7 +293,6 @@ def test_patch_not_in_the_tree_after_apply_is_a_harness_error(mono):
     git(repo, "apply", "-R", str(patch))
 
 
-@pytest.mark.outside_checkout  # inside a checkout, --dir would resolve to that checkout
 def _git_from_pkg(rg, repo, monkeypatch, which):
     """Run one kind of git apply call from repo/pkg, as the old gate did: real git, real skip."""
     real = rg.run_git
@@ -327,6 +326,7 @@ def test_gate_refuses_an_apply_that_changed_nothing(mono, monkeypatch, capsys):
     assert tree_is_clean(repo)
 
 
+@pytest.mark.outside_checkout  # inside a checkout, --dir would resolve to that checkout
 def test_dir_outside_any_repository_is_a_harness_error(tmp_path):
     patch = write(tmp_path, "fix.patch", "")
     r = py("red_green_gate.py", "--fix", str(patch), "--dir", str(tmp_path),
