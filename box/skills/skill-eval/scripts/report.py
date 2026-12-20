@@ -185,10 +185,21 @@ def tally(records, judgments, dimensions, planned=None, judged=None):
     out["completion"].update(planned=planned, complete_pairs=complete,
                              insufficient=complete < MIN_COMPLETE * planned or not planned,
                              asymmetric=out["completion"]["A"][0] != out["completion"]["B"][0])
+    # Judged pairs (both sessions completed) whose judgment could not be read: a judge that
+    # failed, a reply that could not be parsed, or no judgments row read for the pair. Counted
+    # only when the judge ran over every pair.
+    out["judged_pairs"] = sum(1 for t, i in pairs if not failed(paired[(t, i, "A")])
+                              and not failed(paired[(t, i, "B")])) if judged else 0
+    out["unread_judgments"] = sum(1 for (t, i), w in outcomes.items() if w is None
+                                  and not failed(paired[(t, i, "A")])
+                                  and not failed(paired[(t, i, "B")])) if judged else 0
     readings = [s["reading"] for s in out["signals"].values()]
     c = out["completion"]
+    out["inconclusive_because"] = (None if "worse" in readings
+                                   else "completion" if c["insufficient"] or c["asymmetric"]
+                                   else "unread judgments" if out["unread_judgments"] else None)
     out["verdict"] = ("worse" if "worse" in readings
-                      else "inconclusive" if c["insufficient"] or c["asymmetric"]
+                      else "inconclusive" if out["inconclusive_because"]
                       else "better" if "better" in readings else "no detectable difference")
     return out
 
@@ -253,6 +264,9 @@ VERDICT_TEXT = {
     "stopped": "**Verdict: inconclusive.** Nothing read worse, but the run stopped before it "
                "finished (see above), so what ran is too little to call it better or no "
                "different.",
+    "unread judgments": "**Verdict: inconclusive.** Nothing read worse, but %d of the %d judged "
+                        "pairs' judgments could not be read, and an unread judgment may have "
+                        "read worse.",
 }
 
 
@@ -265,15 +279,22 @@ def render(meta, records, judgments, notes=()):
     if (meta.get("stopped") and not meta.get("judged") and not meta.get("no_judge")
             and t["verdict"] in ("better", "no detectable difference")):
         t["verdict"] = "inconclusive"  # the judge did not see every pair: it may read worse
+        t["inconclusive_because"] = "stopped"
     verdict = VERDICT_TEXT[t["verdict"]]
     by = meta.get("stopped_by")
     if t["verdict"] == "no detectable difference":
         verdict %= meta["repeats"]
+    elif t["inconclusive_because"] == "unread judgments":
+        verdict = VERDICT_TEXT["unread judgments"] % (t["unread_judgments"], t["judged_pairs"])
     elif t["verdict"] == "inconclusive" and by:
         verdict = VERDICT_TEXT["stopped by a session"] % (
             "%s %s repeat %d, %s" % (by["kind"], by["task"], by["repeat"] + 1, by["version"]))
     elif t["verdict"] == "inconclusive" and meta.get("stopped"):
         verdict = VERDICT_TEXT["stopped"]
+    if t["verdict"] == "inconclusive" and t["inconclusive_because"] != "unread judgments" and \
+            t["unread_judgments"]:
+        verdict += " %d of the %d judged pairs' judgments could not be read as well." % (
+            t["unread_judgments"], t["judged_pairs"])
     lines = ["# skill-eval: %s, A vs B" % meta["skill"], "",
              "- A (current): `%s`, SKILL.md sha256 %s" % (meta["a"]["name"], meta["a"]["sha"]),
              "- B (change): `%s`, SKILL.md sha256 %s" % (meta["b"]["name"], meta["b"]["sha"]),

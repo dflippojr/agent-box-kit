@@ -772,6 +772,9 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
         if log.replaced(out_fd):
             meta["replaced"].append(log.path.name)
             notes.append("this report was read from the %s the harness opened" % log.path.name)
+    meta["unread_judgments"] = report.tally(
+        report.with_lost(meta, records), judged_rows, meta["dimensions"],
+        planned=meta["n_tasks"] * meta["repeats"], judged=meta["judged"])["unread_judgments"]
     meta_ok = put(out, out_fd, "meta.json", json.dumps(meta, indent=2, sort_keys=True) + "\n",
                   ends["meta.json"])
     if not meta_ok and meta["stopped"]:
@@ -802,7 +805,7 @@ def write_report(out, code=None, meta=None, records=None, judgments=None, notes=
     records = report.with_lost(meta, records)
     text, t = report.render(meta, records, judgments, notes)
     results = {k: t[k] for k in ("verdict", "signals", "completion", "checks", "judge",
-                                 "trigger", "dims")}
+                                 "trigger", "dims", "unread_judgments", "inconclusive_because")}
     results["tasks"] = t["tasks"]
     results["failed"] = len(t["failed"])
     results["left_out"] = len(t["infra"]) + len(t["unpaired"]) + t["judge"]["unread"]
