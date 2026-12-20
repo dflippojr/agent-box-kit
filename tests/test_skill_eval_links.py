@@ -109,6 +109,7 @@ def test_a_skill_folder_link_that_stays_inside_is_copied_as_a_link(env, outside)
     assert record["error"] is None and record["infra"] is False
     assert [c["pass"] for c in record["checks"]] == [True]
     assert "inner notes" in record["result"]
+    assert "Home links: ['notes.md']" in record["result"]  # kept as a link, not its contents
 
 
 # --- the file checks ---------------------------------------------------------------------------
@@ -178,3 +179,40 @@ def test_file_checks_under_a_file_or_a_locked_folder(tmp_path):
     finally:
         os.chmod(str(locked), 0o700)
         os.chmod(str(shut), 0o600)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes on this platform")
+def test_a_named_pipe_at_a_checked_or_fixture_path_is_not_read(tmp_path):
+    os.mkfifo(str(tmp_path / "pipe"))
+    got = runner.grade([{"type": "file_contains", "path": "pipe", "pattern": "x"},
+                        {"type": "file_absent", "path": "pipe"}], tmp_path, "", [])
+    assert [(g["pass"], g["detail"]) for g in got] == [(False, "is not a regular file")] * 2
+    assert runner.deletions(tmp_path, {"pipe": "was a file\n"}) == ([], {})
+    assert runner.read_under(tmp_path, "") == (None, None)
+
+
+def test_a_fixture_under_a_folder_that_cannot_be_looked_into_is_named(tmp_path):
+    locked = write(tmp_path, "locked/inner.txt", "x\n").parent
+    os.chmod(str(locked), 0)
+    try:
+        try:
+            os.lstat(str(locked / "inner.txt"))
+            pytest.skip("modes are not enforced here (running as root?)")
+        except OSError:
+            pass
+        assert runner.deletions(tmp_path, {"locked/inner.txt": "x\n"}) == (
+            [], {"locked/inner.txt": "(could not be checked, not read)"})
+    finally:
+        os.chmod(str(locked), 0o700)
+
+
+def test_a_skill_folder_entry_that_cannot_be_checked_counts_as_leaving(tmp_path, monkeypatch):
+    write(tmp_path, "SKILL.md", "x\n")
+    os.symlink("SKILL.md", str(tmp_path / "inner"))
+    assert runner.links_leaving(tmp_path) == []
+
+    def broken(path):
+        raise PermissionError("cannot look")
+
+    monkeypatch.setattr(runner.paths, "is_link", broken)
+    assert runner.links_leaving(tmp_path) == ["SKILL.md", "inner"]

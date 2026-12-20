@@ -14,7 +14,8 @@ also leave a dangling symlink, .#out.txt (an editor lock file), in its working f
 holding LEAVE-FIFO leaves a named pipe, pipe; either way the work is done as normal. The skill
 text can also name a path after a keyword: LINK-OUT <file> leaves notes.txt, a link to that file;
 SWAP-FIXTURE <file> replaces README.md with a link to it; SWAP-SRC <folder> replaces the src
-folder with a link to it. SHOW-HOME adds the text of every file under the home to the reply.
+folder with a link to it. SHOW-HOME adds the text of every file under the home, and the names of
+its links, to the reply.
 
 Judge mode (--judge): prefers the output that shows GOOD; when both or neither do, it picks X,
 the position bias a real judge can have, so only the blind order keeps it fair.
@@ -107,7 +108,9 @@ else:
     shell("python -m pytest -q", "1 passed in 0.01s")
     shown = ""
     if "SHOW-HOME" in text:
-        shown = " Home text: %s" % [p.read_text(encoding="utf-8", errors="replace")
-                                    for p in sorted(home.rglob("*")) if p.is_file()]
+        shown = " Home text: %s Home links: %s" % (
+            [p.read_text(encoding="utf-8", errors="replace")
+             for p in sorted(home.rglob("*")) if p.is_file()],
+            [p.name for p in sorted(home.rglob("*")) if p.is_symlink()])
     result("GOOD: wrote out.txt in %s and ran the tests. Home holds %s. Secret: %s.%s" % (
         os.getcwd(), seen, os.environ.get("OWNER_SECRET", "none"), shown), cost)

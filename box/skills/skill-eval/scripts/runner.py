@@ -76,6 +76,7 @@ import time  # noqa: E402
 from decimal import Decimal, InvalidOperation  # noqa: E402
 
 import isolation as iso  # noqa: E402  box-audit's isolation: empty home, reduced env, safe work root
+import paths  # noqa: E402  link detection and containment, shared with box-audit
 
 PREFIX = "skill-eval-run-"
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".pytest_cache", ".venv"}
@@ -402,12 +403,13 @@ def read_under(work, rel):
     for i, part in enumerate(parts):
         path = path / part
         try:
-            mode = os.lstat(str(path)).st_mode
+            st = os.lstat(str(path))
         except (FileNotFoundError, NotADirectoryError):
             return None, None
         except OSError:
             return None, UNSEEN
-        if stat.S_ISLNK(mode):
+        mode = st.st_mode
+        if paths.is_link_stat(st):
             return None, LINK
         if i < len(parts) - 1 and not stat.S_ISDIR(mode):
             return None, None
@@ -418,16 +420,18 @@ def read_under(work, rel):
 
 def links_leaving(folder):
     """Relative paths of the links in `folder` (to files or folders, at any depth) whose target
-    resolves outside it."""
-    root = os.path.realpath(str(folder))
+    resolves outside it. An entry that cannot be checked counts as one."""
+    root = Path(folder).resolve()
     out = []
-    for top, dirs, files in os.walk(root):
-        for name in sorted(dirs + files):
-            path = os.path.join(top, name)
-            if os.path.islink(path):
-                target = os.path.realpath(path)
-                if target != root and not target.startswith(root.rstrip(os.sep) + os.sep):
-                    out.append(Path(os.path.relpath(path, root)).as_posix())
+    for top, dirs, files in os.walk(str(root)):
+        for name in dirs + files:
+            path = Path(top, name)
+            try:
+                leaves = paths.is_link(path) and not paths.inside(path, root)
+            except (OSError, RuntimeError):  # RuntimeError: a link loop, on older Pythons
+                leaves = True
+            if leaves:
+                out.append(path.relative_to(root).as_posix())
     return sorted(out)
 
 
@@ -466,7 +470,8 @@ def snapshot(work, fixtures):
 def deletions(work, fixtures):
     """(fixture paths the session deleted, {path: unified diff}) for the deleted and changed
     fixtures, so the judge sees what went as well as what came. A fixture that is, or sits under,
-    a link or a special file is not read: the snapshot names that entry instead."""
+    a link or a special file is not read: the snapshot names that entry instead. One under a
+    folder that cannot be looked into is listed here by name as not read."""
     deleted, diffs = [], {}
     for rel in sorted(fixtures):
         data, why = read_under(work, rel)
@@ -474,6 +479,10 @@ def deletions(work, fixtures):
             deleted.append(rel)
             after = ""
         elif data is None:
+            if why != UNSEEN:
+                continue  # the snapshot names the link or special file
+            # The snapshot cannot walk into that folder either: say so here.
+            diffs[rel] = why
             continue
         else:
             if data == fixtures[rel].encode("utf-8"):
