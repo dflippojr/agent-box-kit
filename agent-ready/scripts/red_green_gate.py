@@ -11,7 +11,8 @@ Example:
 What it does
   --dir is any folder inside the repository (default: the current directory). The test command
   runs in --dir. The patch is always checked, applied and reverted from the repository's top
-  level, so a fix that touches files outside --dir is applied whole.
+  level, so a fix that touches files outside --dir is applied whole. Its paths must therefore
+  be relative to the top level, as `git diff` writes them.
   1. Preflight: the repo has no tracked changes (untracked files are allowed, because the
      test under evaluation is usually a new file) and the patch applies cleanly, with no file
      skipped.
@@ -148,7 +149,11 @@ def gate(root, patch, cmd, timeout, red_pattern, tail_lines):
     finally:
         reverted = run_git(top, "apply", "-R", str(patch))
         leftover = tracked_dirty(top)
-        if reverted.returncode != 0 or leftover:
+        # A patch that never landed cannot be reverted; the tree is restored if it is clean
+        # and the patch still applies forward, as it did before.
+        untouched = (reverted.returncode != 0 and not leftover
+                     and run_git(top, "apply", "--check", str(patch)).returncode == 0)
+        if (reverted.returncode != 0 and not untouched) or leftover:
             print("RED->GREEN: harness error: the tree was NOT restored. Inspect with "
                   "'git status' and 'git diff' before doing anything else.", file=sys.stderr)
             if leftover:

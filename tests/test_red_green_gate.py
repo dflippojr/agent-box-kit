@@ -257,6 +257,7 @@ def test_new_file_outside_dir_is_applied_from_the_top_level(repo):
     r = py("red_green_gate.py", "--fix", str(patch), "--dir", str(repo / "pkg"),
            "--", sys.executable, "check_core.py")
     assert r.returncode == 0, r.stdout + r.stderr
+    assert "RED->GREEN: PASS" in r.stdout
     assert not (repo / "lib" / "core.py").exists()
     assert tree_is_clean(repo)
 
@@ -293,6 +294,39 @@ def test_patch_not_in_the_tree_after_apply_is_a_harness_error(mono):
 
 
 @pytest.mark.outside_checkout  # inside a checkout, --dir would resolve to that checkout
+def _git_from_pkg(rg, repo, monkeypatch, which):
+    """Run one kind of git apply call from repo/pkg, as the old gate did: real git, real skip."""
+    real = rg.run_git
+
+    def run_git(root, *args):
+        if args[0] == "apply" and [a for a in args[1:-1]] == which:
+            root = repo / "pkg"
+        return real(root, *args)
+    monkeypatch.setattr(rg, "run_git", run_git)
+
+
+def test_gate_refuses_a_skipped_file_in_preflight(mono, monkeypatch, capsys):
+    repo, patch = mono
+    rg = _gate_module()
+    _git_from_pkg(rg, repo, monkeypatch, ["-v", "--check"])
+    with pytest.raises(rg.HarnessError, match="would skip part of the fix patch: lib/core.py"):
+        rg.gate(repo / "pkg", patch, [sys.executable, "-c", "raise SystemExit(1)"], 60, None, 5)
+    assert tree_is_clean(repo)
+
+
+def test_gate_refuses_an_apply_that_changed_nothing(mono, monkeypatch, capsys):
+    repo, patch = mono
+    rg = _gate_module()
+    _git_from_pkg(rg, repo, monkeypatch, [])  # the plain `git apply PATCH` skips lib/core.py
+    with pytest.raises(rg.HarnessError, match="not fully in the tree"):
+        rg.gate(repo / "pkg", patch, [sys.executable, "-c", "raise SystemExit(1)"], 60, None, 5)
+    out = capsys.readouterr()
+    assert "RED->GREEN: FAIL" not in out.out
+    assert "NOT restored" not in out.err  # the tree was never changed, so say nothing false
+    assert (repo / "lib" / "core.py").read_text() == CORE_BUGGY
+    assert tree_is_clean(repo)
+
+
 def test_dir_outside_any_repository_is_a_harness_error(tmp_path):
     patch = write(tmp_path, "fix.patch", "")
     r = py("red_green_gate.py", "--fix", str(patch), "--dir", str(tmp_path),

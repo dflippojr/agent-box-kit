@@ -6,7 +6,7 @@
 
 **Incident:** With the command run in a package folder of a monorepo, the gate reported "still FAILS after the fix" for a fix it had never applied.
 
-**Enforced by:** `tests/test_red_green_gate.py::test_new_file_outside_dir_is_applied_from_the_top_level`; `tests/test_red_green_gate.py::test_patch_not_in_the_tree_after_apply_is_a_harness_error`
+**Enforced by:** `tests/test_red_green_gate.py::test_fix_outside_dir_is_applied_from_the_top_level`; `tests/test_red_green_gate.py::test_gate_refuses_a_skipped_file_in_preflight`; `tests/test_red_green_gate.py::test_gate_refuses_an_apply_that_changed_nothing`
 
 **Evidence:** observed
 
