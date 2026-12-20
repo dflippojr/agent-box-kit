@@ -8,8 +8,8 @@ Task sessions are compared in pairs: the A and B sessions of one task and repeat
     cannot tell a skill that makes the agent hang from an outage, so it counts both; rerun after
     an outage.
   - A session the harness could not start (infra: command not found, workspace error), or whose
-    workspace snapshot the harness failed to take after a session that otherwise finished, says
-    nothing about the skill. It and its partner are left out and listed.
+    workspace the harness failed to grade or snapshot after a session that otherwise finished,
+    says nothing about the skill. It and its partner are left out and listed.
   - A judge reply that could not be read is left out and listed.
 
 Four signals compare version B (the change) with version A (the current skill):
@@ -61,8 +61,8 @@ def failed(record):
 
 
 def infra(record):
-    """A failure of the harness, not the version's: before the agent started, or in the snapshot
-    after it finished."""
+    """A failure of the harness, not the version's: before the agent started, or in grading or
+    the snapshot after it finished."""
     return failed(record) and bool(record.get("infra"))
 
 

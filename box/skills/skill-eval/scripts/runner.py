@@ -873,7 +873,7 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
     try:
         # Until the agent starts, a failure is the harness's (infra): it says nothing about the
         # skill, and the report leaves it out instead of counting it against a version. So is a
-        # failure of the snapshot after it ends (below).
+        # failure grading the checks or taking the snapshot after it ends (below).
         try:
             (root / iso.OWN_MARK).write_text("made by skill-eval runner.py; deleted when stale\n")
             home, work = root / "home", root / "work"
@@ -959,7 +959,7 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
 
         failure = stage = None
         try:
-            stage = "checks"
+            stage = "grading"
             record["checks"] = grade(checks, work_fd, result, commands, env,
                                      has_commands=bool(profile.get("commands")), files=files,
                                      guard=guard)
@@ -968,7 +968,7 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
             deleted, diffs = deletions(work_fd, files)
         except Exception as e:  # noqa: BLE001  any error here is the harness's, never the agent's
             failure = e
-            if stage == "checks":  # no handle left, say: no check is decided
+            if stage == "grading":  # no handle left, say: no check is decided
                 record["checks"] = [{"check": check_name(c), "pass": None,
                                      "detail": "could not be checked"} for c in checks]
         # Once more after every read: they went through the handles, so nothing outside was

@@ -149,7 +149,7 @@ def test_no_handle_left_while_grading_makes_the_record_infra(env, monkeypatch, c
     record = session(env, env["a"], checks)
     assert raised  # the failing dup was reached
     assert record["infra"] is True and report.infra(record)
-    assert record["error"].startswith("checks failed: OSError: ")
+    assert record["error"].startswith("grading failed: OSError: ")
     assert all(c["pass"] is None for c in record["checks"])
     assert len(record["checks"]) == len(checks)
     assert record["cost_usd"] == 0.02
