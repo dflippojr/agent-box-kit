@@ -11,7 +11,10 @@ success. Each shell command is a request event followed by its result event, joi
 FAKE_NO_COST set (passed with --keep-env), no cost is reported; FAKE_COST reports that text as the
 cost instead (for example nan). An installed skill whose text holds LEAVE-LINK makes the agent
 also leave a dangling symlink, .#out.txt (an editor lock file), in its working folder, and one
-holding LEAVE-FIFO leaves a named pipe, pipe; either way the work is done as normal. The skill
+holding LEAVE-FIFO leaves a named pipe, pipe; DEEP-CHAIN <n> leaves a chain of n folders, each
+named d, with deep.txt at the bottom (one folder at a time, so no recursion in the agent); ODD-NAME
+leaves a file whose name is not valid UTF-8 (the bytes odd-, 0xff, .txt); either way the work is
+done as normal. The skill
 text can also name a path after a keyword: LINK-OUT <file> leaves notes.txt, a link to that file;
 SWAP-FIXTURE <file> replaces README.md with a link to it; SWAP-SRC <folder> replaces the src
 folder with a link to it. After its reply, SWAP-WORK <folder> renames its working folder and
@@ -101,6 +104,17 @@ else:
         os.symlink("does-not-exist", ".#out.txt")
     if "LEAVE-FIFO" in text:
         os.mkfifo("pipe")
+    for n in re.findall(r"\bDEEP-CHAIN (\d+)", text):
+        start = os.open(".", os.O_RDONLY)
+        for _ in range(int(n)):
+            os.mkdir("d")
+            os.chdir("d")
+        Path("deep.txt").write_bytes(b"bottom\n")
+        os.fchdir(start)
+        os.close(start)
+    if "ODD-NAME" in text:
+        with open(b"odd-\xff.txt", "wb") as f:
+            f.write(b"odd\n")
     for word, path in re.findall(r"\b(LINK-OUT|SWAP-FIXTURE|SWAP-SRC) (\S+)", text):
         if word == "LINK-OUT":
             os.symlink(path, "notes.txt")
