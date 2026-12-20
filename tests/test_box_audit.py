@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -219,6 +220,49 @@ def test_non_github_remote_is_named_as_the_reason(box_repo):
     git(box_repo, "remote", "add", "origin", "https://gitlab.example.com/team/app.git")
     ev = collect.collect(box_repo)
     assert "not on GitHub" in ev["host_evidence"]
+
+
+GITHUB_REMOTES = ["https://github.com/o/n", "https://github.com/o/n.git",
+                  "git@github.com:o/n.git", "ssh://git@github.com/o/n.git"]
+LOOK_ALIKE_REMOTES = ["https://notgithub.com/o/n.git", "https://gitlab.example/github.com/o/n",
+                      "https://github.com.example/o/n"]
+
+
+@pytest.mark.parametrize("url", GITHUB_REMOTES)
+def test_github_slug_reads_a_github_com_remote(url):
+    assert collect.github_slug(url) == "o/n"
+
+
+@pytest.mark.parametrize("url", LOOK_ALIKE_REMOTES)
+def test_github_slug_ignores_a_look_alike_host(url):
+    assert collect.github_slug(url) is None
+
+
+def test_github_slug_reads_only_the_host_github_com_in_every_form():
+    # Class check: any host other than github.com, in any scheme, path or suffix, has no slug.
+    hosts = ["notgithub.com", "github.com.example", "github.company.com", "x.github.com",
+             "github.com-mirror.example", "gitlab.example/github.com", "example.com/github.com"]
+    schemes = ["https://", "http://", "ssh://git@", "git@", ""]
+    for scheme, host, sep, suffix in itertools.product(schemes, hosts, [":", "/"], ["", ".git"]):
+        url = "%s%s%sowner/name%s" % (scheme, host, sep, suffix)
+        assert collect.github_slug(url) is None, url
+
+
+def test_a_look_alike_origin_is_unavailable_and_gh_is_never_called(box_repo, tmp_path):
+    git(box_repo, "remote", "add", "origin", "https://gitlab.example/github.com/acme/widget.git")
+    calls = tmp_path / "gh-calls.txt"
+    stub = write(tmp_path, "gh_stub.py",
+                 "import sys\n"
+                 "with open(%r, 'a') as f:\n"
+                 "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                 "print('{}')\n" % str(calls))
+    gh_cmd = " ".join(shlex.quote(part) for part in (sys.executable, str(stub)))
+    r = script("collect.py", box_repo, "--gh", gh_cmd)
+    assert r.returncode == 0, r.stderr
+    ev = json.loads(r.stdout)
+    assert ev["remote"] is None and ev["host_evidence"].startswith("unavailable")
+    assert by_name(ev)["ci_runs"]["status"] == "unavailable"
+    assert not calls.exists(), calls.read_text() if calls.exists() else ""
 
 
 def test_parse_workflow_facts():
