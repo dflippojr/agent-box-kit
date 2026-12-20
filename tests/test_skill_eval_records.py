@@ -500,3 +500,149 @@ def test_report_keeps_a_file_it_cannot_open(env, capsys):
         assert (out / "report.md").read_bytes() == before  # not removed, not changed
     finally:
         os.chmod(str(out / "report.md"), 0o644)
+
+
+# --- a judgment that could not be read --------------------------------------------------------
+# The judge ran over every pair, but some judgments could not be read: an unread one may have
+# read worse, so the run reads inconclusive where it would read better or no detectable
+# difference. Worse stays worse.
+
+UNREAD_TEXT = "could not be read"
+
+
+def assert_unread(out, n, pairs=5):
+    got, meta = results(out), meta_of(out)
+    assert got["verdict"] == "inconclusive", got
+    assert got["unread_judgments"] == n and meta["unread_judgments"] == n, (got, meta)
+    assert got["inconclusive_because"] == "unread judgments", got
+    text = (out / "report.md").read_text(encoding="utf-8")
+    verdict = [line for line in text.splitlines() if line.startswith("**Verdict:")]
+    assert verdict == ["**Verdict: inconclusive.** Nothing read worse, but %d of the %d judged "
+                       "pairs' judgments %s, and an unread judgment may have read worse."
+                       % (n, pairs, UNREAD_TEXT)], verdict
+
+
+def better_env(env):
+    """A that skips the work, so a B that does it reads better on the checks alone."""
+    return dict(env, a=variant(env, "a-harmful", HARMFUL))
+
+
+@needs_handles
+def test_every_judgment_read_leaves_the_verdict_as_it_was(env):
+    for name, e, text, want in (("same", env, GOOD_SKILL, "no detectable difference"),
+                                ("worse", env, HARMFUL, "worse"),
+                                ("better", better_env(env), GOOD_SKILL, "better")):
+        code, out = run_to(e, variant(e, "b-" + name, text), "out-read-" + name)
+        got = results(out)
+        assert got["verdict"] == want and got["judge"]["n"] == 5, (name, got)
+        assert got["judge"]["unread"] == 0 and code == 0, (name, code, got)
+
+
+@needs_handles
+def test_a_session_that_leaves_an_instruction_file_in_the_work_root_reads_inconclusive(
+        env, monkeypatch):
+    # Every judge call after B's first session refuses the work root; only the judge tells A
+    # and B apart, so with every judgment left out this read no detectable difference.
+    env = judge_only(env)
+    _, want = control(env, HARMFUL)
+    assert want["verdict"] == "worse" and want["checks"]["A"] == want["checks"]["B"], want
+    real = skill_eval.runner.session
+    done = []
+
+    def session(*a, **k):
+        rec = real(*a, **k)
+        if a[4].parent.name == "b" and not done:
+            done.append(1)
+            (env["root"] / "SKILL_EVAL_TEST_INSTRUCTIONS.md").write_text("x\n", encoding="utf-8")
+        return rec
+
+    monkeypatch.setattr(skill_eval.runner, "session", session)
+    code, out = run_to(env, variant(env, "b", HARMFUL), "out-workroot")
+    assert done
+    rows = whole_lines(out / "judgments.jsonl")
+    assert len(rows) == 5 and all(r["verdict"] is None for r in rows), rows
+    assert meta_of(out)["stopped"] is None
+    assert_unread(out, 5)
+    assert code == 1
+
+
+@needs_handles
+def test_a_failing_judge_reads_inconclusive_not_no_detectable_difference(env, monkeypatch):
+    monkeypatch.setenv("FAKE_JUDGE_FAIL", "1")
+    code, out = run_to(env, variant(env, "b", GOOD_SKILL), "out-judge-fails",
+                       "--keep-env", "FAKE_JUDGE_FAIL")
+    assert code == 1
+    assert_unread(out, 5)
+    # Rebuilt from the folder, it reads the same.
+    assert skill_eval.main(["report", str(out)]) == 1
+    assert_unread(out, 5)
+
+
+@needs_handles
+def test_a_failing_judge_reads_inconclusive_not_better(env, monkeypatch):
+    env = better_env(env)
+    monkeypatch.setenv("FAKE_JUDGE_FAIL", "1")
+    code, out = run_to(env, variant(env, "b", GOOD_SKILL), "out-judge-fails-better",
+                       "--keep-env", "FAKE_JUDGE_FAIL")
+    assert results(out)["signals"]["checks"]["reading"] == "better"
+    assert_unread(out, 5)
+    assert code == 1
+
+
+@needs_handles
+def test_no_judge_asked_for_leaves_better_as_it_was(env, monkeypatch):
+    env = better_env(env)
+    monkeypatch.setenv("FAKE_JUDGE_FAIL", "1")
+    code, out = run_to(env, variant(env, "b", GOOD_SKILL), "out-no-judge-better",
+                       "--keep-env", "FAKE_JUDGE_FAIL", "--no-judge")
+    assert code == 0
+    got = results(out)
+    assert got["verdict"] == "better", got
+    assert got.get("unread_judgments", 0) == 0 and meta_of(out).get("unread_judgments", 0) == 0
+
+
+@needs_handles
+def test_one_unreadable_reply_reads_inconclusive(env, monkeypatch):
+    real, calls = skill_eval.blind.parse, []
+
+    def parse(*a, **k):
+        calls.append(1)
+        return None if len(calls) == 1 else real(*a, **k)
+
+    monkeypatch.setattr(skill_eval.blind, "parse", parse)
+    code, out = run_to(env, variant(env, "b", GOOD_SKILL), "out-one-unread")
+    assert code == 1
+    assert sum(1 for j in whole_lines(out / "judgments.jsonl") if j["verdict"] is None) == 1
+    assert_unread(out, 1)
+
+
+@needs_handles
+def test_a_judgments_line_that_cannot_be_read_counts_as_unread(env):
+    code, out = run_to(env, variant(env, "b", GOOD_SKILL), "out-cut-judgment")
+    assert code == 0 and results(out)["verdict"] == "no detectable difference"
+    path = out / "judgments.jsonl"
+    lines = path.read_text(encoding="utf-8").splitlines(True)
+    path.write_text("".join(lines[:-1]) + "{cut\n", encoding="utf-8")
+    skill_eval.main(["report", str(out)])
+    got = results(out)
+    assert got["verdict"] == "inconclusive" and got["unread_judgments"] == 1, got
+
+
+def test_tally_reads_one_unread_judgment_of_fifteen_as_inconclusive():
+    from test_skill_eval import rec, verdicts
+    same = [rec("t", v, repeat=i) for i in range(15) for v in "AB"]
+    judged = verdicts(["A", "B", "tie"] * 5)
+    t = report.tally(same, judged, ["execution"], judged=True)
+    assert t["verdict"] == "no detectable difference" and t["unread_judgments"] == 0
+    judged[3] = dict(judged[3], verdict=None, error="judge exit 1; reply not readable")
+    t = report.tally(same, judged, ["execution"], judged=True)
+    assert t["verdict"] == "inconclusive" and t["unread_judgments"] == 1
+    assert t["inconclusive_because"] == "unread judgments"
+    # A missing judgment is unread too; the judge not run at all is not.
+    t = report.tally(same, verdicts(["B"] * 14), ["execution"], judged=True)
+    assert t["verdict"] == "inconclusive" and t["unread_judgments"] == 1
+    t = report.tally(same, [], ["execution"], judged=False)
+    assert t["verdict"] == "no detectable difference" and t["unread_judgments"] == 0
+    # Worse stays worse.
+    t = report.tally(same, verdicts(["A"] * 14), ["execution"], judged=True)
+    assert t["verdict"] == "worse" and t["unread_judgments"] == 1
