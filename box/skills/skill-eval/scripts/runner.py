@@ -41,21 +41,36 @@ Each command in a record has a status: "ran", "failed" (ran, and its result was 
 (refused, never ran) or "no result". command_run counts only commands that ran (or ran and
 failed); command_not_run fails on any request, refused or not.
 
+The run folder and the workspace are opened as folder handles before the session. Every read
+after it goes through those handles, one folder at a time with no link followed: the file
+checks, the snapshot and the fixture diffs. exit_zero starts inside the workspace from its
+handle (fchdir), never by its path. The agent runs in its own process group, killed when it
+returns or times out.
+
 The snapshot for the judge reads only regular files. A link, named pipe, socket or device the
 session left is listed by name as "(link, not read)" or "(special file, not read)", never opened
-or followed; so is a link to a folder. An error while taking the snapshot makes the record infra
-(see report.py) unless the session had already failed. The fixture diffs and the file checks read
-the same way: a fixture path that is, or sits under, a link is not read (the snapshot names the
-link), and a file check on it fails with "is a symlink".
+or followed; so is a link to a folder, and a folder it cannot list is named as "(folder, could
+not be listed)". An error while taking the snapshot makes the record infra (see report.py) unless
+the session had already failed. The fixture diffs and the file checks read the same way: a
+fixture path that is, or sits under, a link is not read (the snapshot names the link), and a
+file check on it fails with "is a symlink"; one under a folder that cannot be opened fails.
 
 The skill folder under test is copied with its links kept as links. A link whose copy would not
-stay inside the copy (an absolute target, a relative one that climbs above the folder, or one
-that resolves outside it) stops the session before it starts, as infra, naming the link.
+stay inside the copy (an absolute target, one with a drive or root, a relative one that climbs
+above the folder, or one that resolves outside it) stops the session before it starts, as infra,
+naming the link.
 
 A session that renames its workspace folder, or the run folder above it, and leaves something
-else in its place is caught by comparing each folder's device and inode with the ones taken
-before it started. Nothing in that place is read, exit_zero does not run, every check fails, and
-the record's error names the folder: the session failed, so it counts against its version.
+else in its place is caught by comparing the device and inode at each path with the handle's,
+after the session, before each exit_zero, and after the reads, so a process the session left
+running is caught too; a swap after the last comparison changes nothing read, since every read
+went through the handles. Nothing in that place is read, no check passes, and the record's error
+names the folder: the session failed, so it counts against its version.
+
+Where folder handles are missing (handles_ok(): Windows), or the file system reports inode 0,
+the workspace cannot be checked: the record's error is "workspace not checked: work (...)", it
+is infra and its checks are undecided. Both are found before the agent starts, so no session
+runs.
 
 Budgets are whole cents, at least 0.01 USD (usd()): the CLI is given two decimals, so the amount
 reserved, passed and recorded is the same number.
@@ -69,12 +84,14 @@ from pathlib import Path  # noqa: E402
 # box/lib, in the checkout this file sits in, holds the helpers box scripts share (issue #36).
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lib"))
 
+import contextlib  # noqa: E402
 import difflib  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
+import signal  # noqa: E402
 import stat  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
@@ -91,13 +108,19 @@ FILES_SHOWN = 20
 LINK, SPECIAL = "(link, not read)", "(special file, not read)"
 UNREADABLE = "(unreadable, not read)"
 FOLDER, UNSEEN = "(folder, not read)", "(could not be checked, not read)"
+UNLISTED = "(folder, could not be listed)"
 WHY = {LINK: "is a symlink", SPECIAL: "is not a regular file", UNREADABLE: "could not be read",
        UNSEEN: "could not be checked"}
+NOT_CHECKED = "workspace not checked: %s (%s)"
+NO_HANDLES = "this platform cannot read a folder through a handle"
+NO_INODE = "the file system reports no inode for it"
 # Non-blocking, so a named pipe swapped in after the type check cannot block the open; no
-# following at the last component, where the platform has O_NOFOLLOW (Windows has not: there only
-# the lstat check before the open refuses a link); binary on Windows.
+# following at the last component, where the platform has O_NOFOLLOW (Windows has not; there the
+# session's workspace is not read at all, see handles_ok); binary on Windows. Every open after
+# the session is relative to a folder handle, so no folder on the way is followed either.
 READ_FLAGS = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
               | getattr(os, "O_BINARY", 0))
+DIR_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | paths.DIRECTORY | paths.NOFOLLOW
 OUTPUT_LIMIT = 1500  # characters of each command's output kept, from the end
 EXECUTED = ("ran", "failed")
 CENT = Decimal("0.01")
@@ -307,66 +330,86 @@ def read_session(stdout, profile, skill):
     return result, cost, commands, used
 
 
-def grade(checks, work, result, commands, env=None, has_commands=True, files=None):
+def grade(checks, work, result, commands, env=None, has_commands=True, files=None, guard=None):
     """One {"check", "pass", "detail"} per check. pass is None when it cannot be decided.
-    `commands` are read_commands() entries; `files` are the task's fixtures."""
-    out = []
-    for c in checks:
-        kind, ok, detail = c["type"], None, ""
-        if kind.startswith("file_"):
-            # A link at the path or above it is never followed: the check fails and says so.
-            data, why = read_under(work, c["path"])
-            gone = data is None and why in (None, FOLDER)
-            detail = WHY.get(why, "")
-        if kind == "file_unchanged":
-            before = (files or {}).get(c["path"])
-            if gone:
-                ok, detail = False, "deleted"
-            elif data is None:
-                ok = False
+    `commands` are read_commands() entries; `files` are the task's fixtures. `work` is a folder
+    handle or a path, opened only when a check needs the workspace. `guard`, when given, returns
+    why the workspace is no longer the session's, or None; exit_zero does not run while it says
+    so."""
+    with contextlib.ExitStack() as stack:
+        top = []
+
+        def folder():
+            if not top:
+                top.append(stack.enter_context(held(work)))
+            return top[0]
+
+        return [_grade_one(c, folder, result, commands, env, has_commands, files, guard)
+                for c in checks]
+
+
+def _grade_one(c, folder, result, commands, env, has_commands, files, guard):
+    kind, ok, detail = c["type"], None, ""
+    if kind.startswith("file_"):
+        # A link at the path or above it is never followed: the check fails and says so.
+        data, why = read_under(folder(), c["path"])
+        gone = data is None and why in (None, FOLDER)
+        detail = WHY.get(why, "")
+    if kind == "file_unchanged":
+        before = (files or {}).get(c["path"])
+        if gone:
+            ok, detail = False, "deleted"
+        elif data is None:
+            ok = False
+        else:
+            ok = before is not None and data == before.encode("utf-8")
+            detail = "" if ok else "changed"
+    elif kind == "file_exists":
+        ok = data is not None or why == UNREADABLE
+        detail = "" if ok else detail
+    elif kind == "file_absent":
+        ok = data is None and why is None
+    elif kind in ("file_contains", "file_not_contains"):
+        if gone:
+            ok, detail = kind == "file_not_contains", "no such file"
+        elif data is None:
+            ok = False
+        else:
+            # As text, with newlines read the way open() in text mode reads them.
+            text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace(
+                "\r", "\n")
+            found = re.search(c["pattern"], text, re.M) is not None
+            ok = found if kind == "file_contains" else not found
+    elif kind in ("output_contains", "output_not_contains"):
+        found = re.search(c["pattern"], result or "", re.M) is not None
+        ok = found if kind == "output_contains" else not found
+    elif kind in ("command_run", "command_not_run"):
+        if has_commands:
+            hits = [cmd for cmd in commands if re.search(c["pattern"], cmd["command"])]
+            if kind == "command_run":
+                ok = any(cmd["status"] in EXECUTED for cmd in hits)
+                detail = "" if ok or not hits else "requested, never ran: %s" % ", ".join(
+                    sorted({cmd["status"] for cmd in hits}))
             else:
-                ok = before is not None and data == before.encode("utf-8")
-                detail = "" if ok else "changed"
-        elif kind == "file_exists":
-            ok = data is not None or why == UNREADABLE
-            detail = "" if ok else detail
-        elif kind == "file_absent":
-            ok = data is None and why is None
-        elif kind in ("file_contains", "file_not_contains"):
-            if gone:
-                ok, detail = kind == "file_not_contains", "no such file"
-            elif data is None:
-                ok = False
-            else:
-                # As text, with newlines read the way open() in text mode reads them.
-                text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace(
-                    "\r", "\n")
-                found = re.search(c["pattern"], text, re.M) is not None
-                ok = found if kind == "file_contains" else not found
-        elif kind in ("output_contains", "output_not_contains"):
-            found = re.search(c["pattern"], result or "", re.M) is not None
-            ok = found if kind == "output_contains" else not found
-        elif kind in ("command_run", "command_not_run"):
-            if has_commands:
-                hits = [cmd for cmd in commands if re.search(c["pattern"], cmd["command"])]
-                if kind == "command_run":
-                    ok = any(cmd["status"] in EXECUTED for cmd in hits)
-                    detail = "" if ok or not hits else "requested, never ran: %s" % ", ".join(
-                        sorted({cmd["status"] for cmd in hits}))
-                else:
-                    ok = not hits
-            else:
-                detail = "the profile cannot see commands"
-        elif kind == "exit_zero":
-            argv = [sys.executable if a == "{python}" else a for a in c["command"]]
+                ok = not hits
+        else:
+            detail = "the profile cannot see commands"
+    elif kind == "exit_zero":
+        argv = [sys.executable if a == "{python}" else a for a in c["command"]]
+        moved = guard() if guard else None
+        if moved:
+            ok, detail = False, moved
+        else:
+            fd = folder()
             try:
-                p = subprocess.run(argv, cwd=str(work), env=env, capture_output=True,
-                                   timeout=int(c.get("timeout", 120)))
+                # Into the workspace through its handle, never by its path: a folder put in
+                # its place is not where the command runs.
+                p = subprocess.run(argv, preexec_fn=lambda: os.fchdir(fd), env=env,
+                                   capture_output=True, timeout=int(c.get("timeout", 120)))
                 ok, detail = p.returncode == 0, "exit %d" % p.returncode
-            except (OSError, subprocess.TimeoutExpired) as e:
+            except (OSError, subprocess.SubprocessError) as e:  # TimeoutExpired too
                 ok, detail = False, type(e).__name__
-        out.append({"check": check_name(c), "pass": ok, "detail": detail})
-    return out
+    return {"check": check_name(c), "pass": ok, "detail": detail}
 
 
 def check_name(c):
@@ -374,9 +417,47 @@ def check_name(c):
                                        or " ".join(c.get("command", [])))
 
 
-def identity(path):
-    """(device, inode) of the folder at path itself, not of a link's target."""
-    st = os.lstat(str(path))
+def handles_ok():
+    """True where every read after the session can go through folder handles: a folder opened
+    without following a link (O_DIRECTORY, O_NOFOLLOW), entries looked at and opened relative to
+    it, a folder listed from its handle, and a command started inside it (fchdir). Windows has
+    none of these, so there the workspace is not checked and the run is infra."""
+    return bool(paths.DIRECTORY and paths.NOFOLLOW and hasattr(os, "fchdir")
+                and os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
+                and os.listdir in os.supports_fd)
+
+
+def open_folder(name, dir_fd=None, st=None):
+    """A handle for folder `name` (relative to `dir_fd` when given), never through a link. With
+    `st`, the folder opened must be the one that stat described. Raises OSError."""
+    fd = os.open(name, DIR_FLAGS, dir_fd=dir_fd)
+    try:
+        got = os.fstat(fd)
+        if not stat.S_ISDIR(got.st_mode) or (
+                st is not None and (got.st_dev, got.st_ino) != (st.st_dev, st.st_ino)):
+            raise OSError("%s changed between its look and its open" % name)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+@contextlib.contextmanager
+def held(work):
+    """`work` as a folder handle: a handle is used as given (and left open), a path is opened."""
+    if isinstance(work, int):
+        yield work
+        return
+    fd = open_folder(str(work))
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def identity(fd):
+    """(device, inode) of the folder a handle holds."""
+    st = os.fstat(fd)
     return st.st_dev, st.st_ino
 
 
@@ -389,15 +470,35 @@ def same_folder(path, before):
             and (st.st_dev, st.st_ino) == before)
 
 
-def replaced(root, work, ids):
-    """Why the run or workspace folder is no longer the one made before the session, or None.
-    A session can rename either and leave a link or another folder in its place; nothing in that
-    place is the session's workspace, so nothing in it is read."""
+def folder_state(root, work, ids):
+    """(why, infra) when the run or workspace folder at its path is no longer the one held open
+    before the session, else None. A session can rename either and leave a link or another
+    folder in its place: (the folder was replaced, False), its own doing. A file system that
+    reports inode 0 cannot tell folders apart: (workspace not checked, True)."""
+    for path in (root, work):
+        try:
+            if os.lstat(str(path)).st_ino == 0:
+                return NOT_CHECKED % (work.name, NO_INODE), True
+        except OSError:
+            pass
+    if 0 in (ids[0][1], ids[1][1]):
+        return NOT_CHECKED % (work.name, NO_INODE), True
     if not same_folder(root, ids[0]):
-        return "the run folder was replaced: <run>"
+        return "the run folder was replaced: <run>", False
     if not same_folder(work, ids[1]):
-        return "the workspace folder was replaced: %s" % work.name
+        return "the workspace folder was replaced: %s" % work.name, False
     return None
+
+
+def end_group(proc):
+    """Stop every process left in the session's process group. A process that started its own
+    session escapes this; the readers after the session do not depend on it."""
+    killpg = getattr(os, "killpg", None)
+    if killpg is not None and proc is not None:
+        try:
+            killpg(proc.pid, signal.SIGKILL)
+        except OSError:  # the group has gone, or was never ours
+            pass
 
 
 def remove_run(root, work_root, ids, pin):
@@ -417,21 +518,8 @@ def remove_run(root, work_root, ids, pin):
         os.close(pin)
 
 
-def read_regular(path):
-    """(bytes, None) for a regular file, else (None, why it was not read): a link, a named pipe,
-    a socket or a device is never opened or followed, so a session's leftovers cannot block or
-    fail the snapshot (#67). (None, None) when the entry has gone."""
-    try:
-        st = os.lstat(str(path))
-        if paths.is_link_stat(st):  # a symlink, or on Windows any reparse point (a junction)
-            return None, LINK
-        if not stat.S_ISREG(st.st_mode):
-            return None, SPECIAL
-        fd = os.open(str(path), READ_FLAGS)
-    except FileNotFoundError:
-        return None, None
-    except OSError:
-        return None, LINK if os.path.islink(str(path)) else UNREADABLE
+def _read_open(fd):
+    """The bytes of open file `fd`, which must be a regular file, then close it."""
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None, SPECIAL
@@ -447,30 +535,91 @@ def read_regular(path):
         os.close(fd)
 
 
+def read_regular(path):
+    """(bytes, None) for a regular file, else (None, why it was not read): a link, a named pipe,
+    a socket or a device is never opened or followed, so a session's leftovers cannot block or
+    fail the snapshot. (None, None) when the entry has gone. By path: for files read
+    before a session (SKILL.md); the workspace is read through read_at."""
+    try:
+        st = os.lstat(str(path))
+        if paths.is_link_stat(st):  # a symlink, or on Windows any reparse point (a junction)
+            return None, LINK
+        if not stat.S_ISREG(st.st_mode):
+            return None, SPECIAL
+        fd = os.open(str(path), READ_FLAGS)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, LINK if os.path.islink(str(path)) else UNREADABLE
+    return _read_open(fd)
+
+
+def look(dir_fd, name):
+    """lstat of entry `name` in folder handle `dir_fd`."""
+    return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+
+def is_link_at(dir_fd, name):
+    try:
+        return paths.is_link_stat(look(dir_fd, name))
+    except OSError:
+        return False
+
+
+def read_at(dir_fd, name, st):
+    """read_regular() for entry `name` of folder handle `dir_fd`, which `st` (its lstat)
+    describes: opened relative to the handle, never following a link."""
+    if paths.is_link_stat(st):
+        return None, LINK
+    if not stat.S_ISREG(st.st_mode):
+        return None, SPECIAL
+    try:
+        fd = os.open(name, READ_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, None
+    except OSError:  # a link swapped in since the look is refused by O_NOFOLLOW
+        return None, LINK if is_link_at(dir_fd, name) else UNREADABLE
+    return _read_open(fd)
+
+
 def read_under(work, rel):
-    """read_regular() for the relative path `rel` under `work`, refusing a link at any folder on
-    the way: (None, LINK) when one is a link, (None, FOLDER) when `rel` is a folder, (None, UNSEEN)
-    when a step cannot be looked at, and (None, None) when nothing is there (or a parent is not a
+    """The file at relative path `rel` in workspace `work` (a folder handle or a path), reached
+    one folder at a time from the handle and never through a link: (bytes, None), (None, LINK)
+    when a step is a link, (None, FOLDER) when `rel` is a folder, (None, UNSEEN) when a step
+    cannot be looked at or opened, and (None, None) when nothing is there (or a parent is not a
     folder). UNREADABLE means a regular file is there but could not be opened."""
-    path, parts = Path(work), Path(rel).parts
+    parts = Path(rel).parts
     if not parts:
         return None, None
-    for i, part in enumerate(parts):
-        path = path / part
+    with held(work) as top:
+        fd = os.dup(top)
         try:
-            st = os.lstat(str(path))
-        except (FileNotFoundError, NotADirectoryError):
-            return None, None
-        except OSError:
-            return None, UNSEEN
-        mode = st.st_mode
-        if paths.is_link_stat(st):
-            return None, LINK
-        if i < len(parts) - 1 and not stat.S_ISDIR(mode):
-            return None, None
-    if stat.S_ISDIR(mode):
-        return None, FOLDER
-    return read_regular(path)
+            for i, part in enumerate(parts):
+                try:
+                    st = look(fd, part)
+                except (FileNotFoundError, NotADirectoryError):
+                    return None, None
+                except OSError:
+                    return None, UNSEEN
+                if paths.is_link_stat(st):
+                    return None, LINK
+                if i == len(parts) - 1:
+                    break
+                if not stat.S_ISDIR(st.st_mode):
+                    return None, None
+                try:
+                    nxt = open_folder(part, fd, st)
+                except FileNotFoundError:
+                    return None, None
+                except OSError:  # a link swapped in since the look, or no permission
+                    return None, LINK if is_link_at(fd, part) else UNSEEN
+                os.close(fd)
+                fd = nxt
+            if stat.S_ISDIR(st.st_mode):
+                return None, FOLDER
+            return read_at(fd, parts[-1], st)
+        finally:
+            os.close(fd)
 
 
 def links_leaving(folder):
@@ -497,7 +646,9 @@ def links_leaving(folder):
 def climbs(where, target):
     """A link at folder `where` (relative to the skill folder) with this target is absolute, or
     climbs above the skill folder at some step."""
-    if os.path.isabs(target) or os.path.splitdrive(target)[0]:
+    # Path.anchor holds a drive, a root or a UNC share: from Python 3.13, Windows reads a target
+    # with a root but no drive (\\docs) as not absolute, yet it still leaves the copy.
+    if Path(target).anchor or os.path.isabs(target) or os.path.splitdrive(target)[0]:
         return True
     depth = len(Path(where).parts)
     for part in Path(target).parts:
@@ -507,44 +658,76 @@ def climbs(where, target):
     return False
 
 
-def not_walked(path):
-    """A link, or an entry that cannot be looked at: the snapshot names it and does not descend."""
-    try:
-        return paths.is_link(path)
-    except OSError:
+def _show(shown, rel, data, why, fixtures):
+    """Add one entry to the snapshot; False once it is full."""
+    if data is None and why is None:
         return True
+    if data is not None and fixtures.get(rel, None) is not None and fixtures[
+            rel].encode("utf-8") == data:
+        return True
+    if len(shown) >= FILES_SHOWN:
+        shown["..."] = "(more files not shown)"
+        return False
+    if data is None:
+        shown[rel] = why
+        return True
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = "(binary, %d bytes)" % len(data)
+    shown[rel] = text if len(text) <= FILE_LIMIT else text[:FILE_LIMIT] + "\n(cut)"
+    return True
+
+
+def _walk(fd, prefix, fixtures, shown):
+    """Snapshot the folder held by handle `fd`: its entries in name order, then each folder in
+    it. Every entry is looked at and opened relative to its folder's handle, never through a
+    link. False once the snapshot is full."""
+    folders = []
+    for name in sorted(os.listdir(fd)):
+        try:
+            st = look(fd, name)
+        except FileNotFoundError:
+            continue
+        except OSError:  # its folder lets it be listed, not looked at
+            data, why = None, UNREADABLE
+        else:
+            if stat.S_ISDIR(st.st_mode) and not paths.is_link_stat(st):
+                if name not in SKIP_DIRS:
+                    folders.append((name, st))
+                continue
+            data, why = read_at(fd, name, st)
+        if not _show(shown, prefix + name, data, why, fixtures):
+            return False
+    for name, st in folders:
+        try:
+            sub = open_folder(name, fd, st)
+        except FileNotFoundError:
+            continue
+        except OSError:  # a link swapped in since the look, or a folder it cannot open
+            why = LINK if is_link_at(fd, name) else UNLISTED
+            if not _show(shown, prefix + name, None, why, fixtures):
+                return False
+            continue
+        try:
+            try:
+                more = _walk(sub, prefix + name + "/", fixtures, shown)
+            except OSError:  # opened, but cannot be listed
+                more = _show(shown, prefix + name, None, UNLISTED, fixtures)
+        finally:
+            os.close(sub)
+        if not more:
+            return False
+    return True
 
 
 def snapshot(work, fixtures):
-    """Files the session created or changed, as {path: text}, for the judge. An entry that is not
-    a regular file is listed by name as not read."""
+    """Files the session created or changed, as {path: text}, for the judge. `work` is a folder
+    handle or a path. An entry that is not a regular file is listed by name as not read, and so
+    is a folder that cannot be listed."""
     shown = {}
-    for top, dirs, files in os.walk(str(work)):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        # A link to a folder is listed among dirs: name it here and do not descend it. os.walk
-        # would descend a Windows junction, which os.path.islink does not report.
-        links = [d for d in dirs if not_walked(os.path.join(top, d))]
-        dirs[:] = [d for d in dirs if d not in links]
-        for name in sorted(files + links):
-            path = Path(top, name)
-            rel = path.relative_to(work).as_posix()
-            data, skipped = read_regular(path)
-            if data is None and skipped is None:
-                continue
-            if data is not None and fixtures.get(rel, None) is not None and fixtures[
-                    rel].encode("utf-8") == data:
-                continue
-            if len(shown) >= FILES_SHOWN:
-                shown["..."] = "(more files not shown)"
-                return shown
-            if data is None:
-                shown[rel] = skipped
-                continue
-            try:
-                text = data.decode("utf-8")
-            except UnicodeDecodeError:
-                text = "(binary, %d bytes)" % len(data)
-            shown[rel] = text if len(text) <= FILE_LIMIT else text[:FILE_LIMIT] + "\n(cut)"
+    with held(work) as fd:
+        _walk(fd, "", fixtures, shown)
     return shown
 
 
@@ -554,29 +737,30 @@ def deletions(work, fixtures):
     a link or a special file is not read: the snapshot names that entry instead. One under a
     folder that cannot be looked into is listed here by name as not read."""
     deleted, diffs = [], {}
-    for rel in sorted(fixtures):
-        data, why = read_under(work, rel)
-        if data is None and why in (None, FOLDER):
-            deleted.append(rel)
-            after = ""
-        elif data is None:
-            if why != UNSEEN:
-                continue  # the snapshot names the link or special file
-            # The snapshot cannot walk into that folder either: say so here.
-            diffs[rel] = why
-            continue
-        else:
-            if data == fixtures[rel].encode("utf-8"):
+    with held(work) as fd:
+        for rel in sorted(fixtures):
+            data, why = read_under(fd, rel)
+            if data is None and why in (None, FOLDER):
+                deleted.append(rel)
+                after = ""
+            elif data is None:
+                if why != UNSEEN:
+                    continue  # the snapshot names the link or special file
+                # The snapshot cannot walk into that folder either: say so here.
+                diffs[rel] = why
                 continue
-            try:
-                after = data.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-        if len(diffs) < FILES_SHOWN:
-            diff = "".join(difflib.unified_diff(
-                fixtures[rel].splitlines(True), after.splitlines(True), "before/" + rel,
-                "after/" + rel))
-            diffs[rel] = diff if len(diff) <= FILE_LIMIT else diff[:FILE_LIMIT] + "\n(cut)"
+            else:
+                if data == fixtures[rel].encode("utf-8"):
+                    continue
+                try:
+                    after = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+            if len(diffs) < FILES_SHOWN:
+                diff = "".join(difflib.unified_diff(
+                    fixtures[rel].splitlines(True), after.splitlines(True), "before/" + rel,
+                    "after/" + rel))
+                diffs[rel] = diff if len(diff) <= FILE_LIMIT else diff[:FILE_LIMIT] + "\n(cut)"
     return deleted, diffs
 
 
@@ -594,6 +778,17 @@ def scrub(text, root):
     return text
 
 
+def folders_failed(record, checks, why, infra):
+    """The record of a session whose workspace is not read: every check fails (or, when the
+    workspace could not be checked, is undecided), nothing in it is shown, and the error says
+    why. A replaced folder is the session's own doing and counts against its version; a
+    workspace that could not be checked is infra."""
+    record.update(error=why, infra=infra, files={}, deleted=[], diffs={})
+    record["checks"] = [{"check": check_name(c), "pass": None if infra else False, "detail": why}
+                        for c in checks]
+    return record
+
+
 def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, checks=(),
             allow=None, model=None, budget=0.5, timeout=600, keep=(), copy=()):
     """Run one session and return its record. `copy` must already be checked."""
@@ -607,7 +802,7 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
     except OSError as e:
         record.update(error="could not start: %s: %s" % (type(e).__name__, e), infra=True)
         return record
-    anchored = real_home = ids = pin = None
+    anchored = real_home = ids = pin = work_fd = None
     try:
         # Until the agent starts, a failure is the harness's (infra): it says nothing about the
         # skill, and the report leaves it out instead of counting it against a version. So is a
@@ -632,36 +827,53 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
                 env, copied = iso.isolated_env(home, keep), []
             else:
                 env, copied = iso.copy_home(anchored, copy, keep, real_home)
-            try:
-                pin = os.open(str(root), os.O_RDONLY)
-            except OSError:
-                pin = None  # Windows opens no folder this way; the identity check still holds
-            ids = identity(root), identity(work)  # compared after the session
             argv = argv_for(profile, model, budget, allow)
             exe = shutil.which(argv[0], path=env.get("PATH"))
             if not exe:
                 record["error"], record["infra"] = "command not found: %s" % argv[0], True
                 return record
+            if not handles_ok():
+                # Nothing after the session could be read without following a path the session
+                # can change, so no session runs: the harness's limit, not the version's.
+                return folders_failed(record, checks, NOT_CHECKED % (work.name, NO_HANDLES), True)
+            # Held open from here on, so the run folder's inode is not reused, and every read
+            # after the session goes through these handles, never through a path.
+            pin = open_folder(str(root))
+            work_fd = open_folder("work", pin)
+            ids = identity(pin), identity(work_fd)  # compared with the paths after the session
+            state = folder_state(root, work, ids)
+            if state:
+                return folders_failed(record, checks, state[0], True)
         except (OSError, ValueError) as e:
             record.update(error="could not start: %s: %s" % (type(e).__name__, e), infra=True)
             return record
-        start = time.monotonic()
+        start, proc = time.monotonic(), None
         try:
-            p = subprocess.run([exe] + argv[1:], input=prompt.encode("utf-8"), cwd=str(work),
-                               env=env, capture_output=True, timeout=timeout)
-            stdout, record["exit"] = p.stdout, p.returncode
-            stderr = p.stderr
-        except subprocess.TimeoutExpired as e:
-            stdout, stderr, record["timed_out"] = e.stdout or b"", e.stderr or b"", True
+            # Its own process group, stopped as soon as the session returns or times out.
+            proc = subprocess.Popen([exe] + argv[1:], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    cwd=str(work), env=env, start_new_session=True)
+            try:
+                stdout, stderr = proc.communicate(prompt.encode("utf-8"), timeout=timeout)
+                record["exit"] = proc.returncode
+            except subprocess.TimeoutExpired:
+                record["timed_out"] = True
+                end_group(proc)
+                proc.kill()
+                try:
+                    stdout, stderr = proc.communicate(timeout=10)
+                except subprocess.TimeoutExpired:  # a process outside the group holds a pipe
+                    stdout, stderr = b"", b""
         except OSError as e:
             record.update(error="could not start: %s: %s" % (type(e).__name__, e), infra=True)
             return record
         finally:
+            end_group(proc)
             record["seconds"] = round(time.monotonic() - start, 1)
             for original, dst, before in copied:
                 iso.write_back(original, dst, before, anchored, real_home)
-        swapped = replaced(root, work, ids)
-        text = stdout.decode("utf-8", errors="replace")
+        state = folder_state(root, work, ids)
+        text = (stdout or b"").decode("utf-8", errors="replace")
         result, cost, commands, used = read_session(text, profile, skill or "")
         record.update(result=scrub(result, root), cost_usd=cost, skill_used=used,
                       commands=[dict(c, command=scrub(c["command"], root),
@@ -670,24 +882,34 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
             record["error"] = "timed out after %ss" % timeout
         elif result is None:
             record["error"] = "exit %s and no reply: %s" % (
-                record["exit"], stderr.decode("utf-8", errors="replace")[-500:].strip())
-        if swapped:
-            # The session's own doing, so it counts against its version: no check passes, none
-            # runs (exit_zero would run in the replacement), and nothing in it is read.
-            record["error"] = swapped
-            record["checks"] = [{"check": check_name(c), "pass": False, "detail": swapped}
-                                for c in checks]
-            return record
-        record["checks"] = grade(checks, work, result, commands, env,
-                                 has_commands=bool(profile.get("commands")), files=files)
+                record["exit"], (stderr or b"").decode("utf-8", errors="replace")[-500:].strip())
+        if state:
+            return folders_failed(record, checks, *state)
+
+        def guard():
+            moved = folder_state(root, work, ids)
+            return moved[0] if moved else None
+
+        record["checks"] = grade(checks, work_fd, result, commands, env,
+                                 has_commands=bool(profile.get("commands")), files=files,
+                                 guard=guard)
+        failure = None
         try:
-            shown = snapshot(work, files)
-            deleted, diffs = deletions(work, files)
+            shown = snapshot(work_fd, files)
+            deleted, diffs = deletions(work_fd, files)
         except Exception as e:  # noqa: BLE001  any error here is the harness's, never the agent's
+            failure = e
+        # Once more after every read: they went through the handles, so nothing outside was
+        # read, but a folder swapped meanwhile still fails the session.
+        state = folder_state(root, work, ids)
+        if state:
+            return folders_failed(record, checks, *state)
+        if failure is not None:
             # The harness failed reading the workspace after a session that otherwise finished:
             # infra, left out of the comparison. A session that already failed keeps its failure.
             if record["error"] is None:
-                record.update(error="snapshot failed: %s: %s" % (type(e).__name__, e), infra=True)
+                record.update(error="snapshot failed: %s: %s" % (type(failure).__name__,
+                                                                 failure), infra=True)
             return record
         record["files"] = {k: scrub(v, root) for k, v in shown.items()}
         record["deleted"] = deleted
@@ -695,4 +917,6 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
         return record
     finally:
         iso.close(anchored, real_home)
+        if work_fd is not None:
+            os.close(work_fd)
         remove_run(root, work_root, ids, pin)

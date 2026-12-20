@@ -6,7 +6,8 @@ import sys
 
 import pytest
 
-from test_skill_eval import SCRIPTS, SKILL, env, fake_profile, run_eval, runner, skill_eval  # noqa: F401
+from test_skill_eval import (SCRIPTS, SKILL, env, fake_profile, needs_handles,  # noqa: F401
+                             run_eval, runner, skill_eval)
 
 TASKS = SKILL / "tasksets" / "agent-ready.json"
 NOT_OBJECTS = ["[]", "null", "42", '"profile"']
@@ -85,6 +86,7 @@ def sentinel(tmp_path):
 RUN = ("--no-judge", "--no-trigger", "--repeats", "1")
 
 
+@needs_handles
 def test_the_sentinel_runs_when_the_profile_is_well_formed(env):
     command, marker = sentinel(env["tmp"])
     env["profile"] = fake_profile(env["tmp"], command=command)

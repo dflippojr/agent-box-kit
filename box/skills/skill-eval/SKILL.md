@@ -21,7 +21,9 @@ paths here resolve through the link on POSIX only. On Windows, do not install it
 read this `SKILL.md` in the checkout, and run each script by path from there, as in
 `python <kit>/box/skills/skill-eval/scripts/skill_eval.py`, where `<kit>` is the checkout. On
 Windows, `--copy-home` is refused (it needs folder descriptors, which Windows lacks): pass an API
-key with `--keep-env` instead.
+key with `--keep-env` instead. On Windows no session is graded either: the workspace is read only
+through folder handles, so each session is recorded as "workspace not checked: work", infra, before
+the agent starts, and a run there is inconclusive.
 
 ## What one run does
 
@@ -142,9 +144,18 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
   diff. A skill folder holding a link whose target is outside it, is absolute, or climbs above
   the folder is not started; each session records the link's name as infra. Relative links that
   stay inside are copied as links.
+- The run folder and the workspace are opened as folder handles before the session, and every
+  read after it (the file checks, the snapshot, the fixture diffs) goes through them, one folder
+  at a time and never through a link; `exit_zero` starts inside the workspace from its handle.
+  A folder the snapshot cannot list is named as "(folder, could not be listed)", and no file
+  check under it passes. The agent runs in its own process group, which is stopped when the
+  session returns or times out.
 - A session that replaced its workspace folder, or the run folder above it, with a link or
-  another folder counts against its version: nothing in the replacement is read, no check runs
-  or passes, and the record names the folder.
+  another folder counts against its version, also when a process it left running does so after
+  it ended: nothing in the replacement is read, no check passes (an `exit_zero` not yet run does
+  not run), and the record names the folder. Where the platform has no folder handles (Windows),
+  or the file system reports inode 0 so folders cannot be told apart, the record is "workspace
+  not checked", infra, never graded passed.
 
 The verdict is **worse** if any signal is worse. Otherwise it is **inconclusive** when completion
 is insufficient (fewer than 80% of the planned pairs completed on both sides) or asymmetric (A and

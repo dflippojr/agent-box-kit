@@ -12,16 +12,12 @@ import os
 import pytest
 
 from conftest import write
-from test_skill_eval import (GOOD_SKILL, env, fake_profile, report, run_eval, runner,  # noqa: F401
-                             task_set, variant)
+from test_skill_eval import (GOOD_SKILL, env, fake_profile, needs_handles, report,  # noqa: F401
+                             run_eval, runner, task_set, variant)
 from test_skill_eval_links import outside  # noqa: F401
 
 MARKER = "OUTSIDE-MARKER-7f3a"
 SENTINEL = "exit-zero-ran.txt"
-HANDLES = bool(getattr(os, "O_DIRECTORY", 0) and getattr(os, "O_NOFOLLOW", 0)
-               and os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
-               and os.listdir in os.supports_fd and hasattr(os, "fchdir"))
-needs_handles = pytest.mark.skipif(not HANDLES, reason="no folder handles on this platform")
 
 # A slow check first, as a test suite would be: the leftover swaps while it runs.
 CHECKS = [{"type": "exit_zero", "command": ["{python}", "-c", "import time; time.sleep(2)"]},

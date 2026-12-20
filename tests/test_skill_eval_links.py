@@ -13,8 +13,8 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import write
-from test_skill_eval import (GOOD_SKILL, env, fake_profile, report, run_eval, runner,  # noqa: F401
-                             skill_eval, variant)
+from test_skill_eval import (GOOD_SKILL, env, fake_profile, needs_handles, report,  # noqa: F401
+                             run_eval, runner, skill_eval, variant)
 
 MARKER = "OUTSIDE-MARKER-7f3a"
 LINK = "(link, not read)"
@@ -49,6 +49,7 @@ def judged_end_to_end(env, b):
     return code, out, (out / "runs.jsonl").read_text(encoding="utf-8"), prompts
 
 
+@needs_handles
 def test_a_link_left_in_the_workspace_is_named_not_read(env, outside):
     b = variant(env, "link-out", GOOD_SKILL + "\nLINK-OUT %s\n" % outside["file"])
     code, out, runs, prompts = judged_end_to_end(env, b)
@@ -60,6 +61,7 @@ def test_a_link_left_in_the_workspace_is_named_not_read(env, outside):
     assert all("#### notes.txt\n````\n%s" % LINK in p for p in prompts)
 
 
+@needs_handles
 def test_a_fixture_replaced_by_a_link_is_named_not_read(env, outside):
     b = variant(env, "swap", GOOD_SKILL + "\nSWAP-FIXTURE %s\n" % outside["file"])
     code, out, runs, prompts = judged_end_to_end(env, b)
@@ -72,6 +74,7 @@ def test_a_fixture_replaced_by_a_link_is_named_not_read(env, outside):
     assert results["checks"] == {"A": [5, 5], "B": [5, 5]} and code == 0
 
 
+@needs_handles
 def test_a_fixture_folder_replaced_by_a_link_is_named_not_read(env, outside):
     b = variant(env, "swap-src", GOOD_SKILL + "\nSWAP-SRC %s\n" % outside["folder"])
     code, out, runs, prompts = judged_end_to_end(env, b)
@@ -105,6 +108,7 @@ def test_a_skill_folder_holding_a_link_that_leaves_it_is_refused(env, outside, k
     assert list(env["root"].iterdir()) == []
 
 
+@needs_handles
 def test_a_skill_folder_link_that_stays_inside_is_copied_as_a_link(env, outside):
     skill = variant(env, "skill-inner", GOOD_SKILL + "\nSHOW-HOME\n")
     write(skill, "docs/notes.md", "inner notes\n")
@@ -118,6 +122,7 @@ def test_a_skill_folder_link_that_stays_inside_is_copied_as_a_link(env, outside)
 
 # --- the file checks ---------------------------------------------------------------------------
 
+@needs_handles
 def test_file_checks_on_a_link_fail_without_reading_it(tmp_path, outside):
     work = tmp_path / "work"
     write(work, "real.txt", "%s\n" % MARKER)
@@ -141,6 +146,7 @@ def test_file_checks_on_a_link_fail_without_reading_it(tmp_path, outside):
     assert runner.deletions(work, fixtures) == ([], {})
 
 
+@needs_handles
 def test_file_checks_on_a_folder_and_a_missing_parent(tmp_path):
     write(tmp_path, "dir/inner.txt", "x\n")
     write(tmp_path, "crlf.txt", "GOOD\r\nnext\r\n")
@@ -158,6 +164,7 @@ def test_file_checks_on_a_folder_and_a_missing_parent(tmp_path):
     assert deleted == ["dir", "plain/sub.txt"] and sorted(diffs) == ["dir", "plain/sub.txt"]
 
 
+@needs_handles
 def test_file_checks_under_a_file_or_a_locked_folder(tmp_path):
     write(tmp_path, "afile.txt", "x\n")
     locked = write(tmp_path, "locked/inner.txt", "x\n").parent
@@ -186,6 +193,7 @@ def test_file_checks_under_a_file_or_a_locked_folder(tmp_path):
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes on this platform")
+@needs_handles
 def test_a_named_pipe_at_a_checked_or_fixture_path_is_not_read(tmp_path):
     os.mkfifo(str(tmp_path / "pipe"))
     got = runner.grade([{"type": "file_contains", "path": "pipe", "pattern": "x"},
@@ -195,6 +203,7 @@ def test_a_named_pipe_at_a_checked_or_fixture_path_is_not_read(tmp_path):
     assert runner.read_under(tmp_path, "") == (None, None)
 
 
+@needs_handles
 def test_a_fixture_under_a_folder_that_cannot_be_looked_into_is_named(tmp_path):
     locked = write(tmp_path, "locked/inner.txt", "x\n").parent
     os.chmod(str(locked), 0)
@@ -251,6 +260,7 @@ def outside_tree(env, word):
 
 @pytest.mark.parametrize("word, name", [("SWAP-WORK", "the workspace folder"),
                                         ("SWAP-ROOT", "the run folder")])
+@needs_handles
 def test_a_replaced_workspace_or_run_folder_is_not_read(env, outside, word, name):
     folder, inner = outside_tree(env, word)
     skill = variant(env, word.lower(), GOOD_SKILL + "\n%s %s\n" % (word, folder))
@@ -275,6 +285,7 @@ def test_a_replaced_workspace_or_run_folder_is_not_read(env, outside, word, name
 
 
 @pytest.mark.parametrize("word", ["SWAP-WORK", "SWAP-ROOT"])
+@needs_handles
 def test_a_replaced_workspace_reaches_no_record_or_judge_prompt(env, outside, word):
     folder, _inner = outside_tree(env, word)
     b = variant(env, word.lower(), GOOD_SKILL + "\n%s %s\n" % (word, folder))
@@ -292,12 +303,13 @@ def test_a_replaced_workspace_reaches_no_record_or_judge_prompt(env, outside, wo
 
 # --- Windows junctions -------------------------------------------------------------------------
 
+@needs_handles
 def test_the_snapshot_treats_a_reparse_point_folder_as_a_link(tmp_path, monkeypatch):
     """A junction on Windows: a folder whose lstat carries the reparse point attribute, which
     os.path.islink does not report. Simulated here by adding the attribute to one folder."""
     write(tmp_path, "junction/id_key", "%s\n" % MARKER)
     write(tmp_path, "junction.txt", "%s\n" % MARKER)
-    real_lstat = os.lstat
+    real_lstat, real_stat = os.lstat, os.stat
 
     class Reparse:
         def __init__(self, st):
@@ -306,24 +318,32 @@ def test_the_snapshot_treats_a_reparse_point_folder_as_a_link(tmp_path, monkeypa
         def __getattr__(self, key):
             return getattr(self._st, key)
 
-    def lstat(path, *a, **k):
-        st = real_lstat(path, *a, **k)
+    def marked(st, path):
         return Reparse(st) if str(path).endswith(("junction", "junction.txt")) else st
 
+    def lstat(path, *a, **k):
+        return marked(real_lstat(path, *a, **k), path)
+
+    def stat_(path, *a, **k):  # the snapshot looks at entries relative to a folder handle
+        st = real_stat(path, *a, **k)
+        return marked(st, path) if k.get("follow_symlinks") is False else st
+
     monkeypatch.setattr(runner.os, "lstat", lstat)
+    monkeypatch.setattr(runner.os, "stat", stat_)
     assert runner.snapshot(tmp_path, {}) == {"junction": LINK, "junction.txt": LINK}
     assert runner.read_regular(tmp_path / "junction.txt") == (None, LINK)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="junctions are a Windows feature")
-def test_the_snapshot_names_a_real_junction_and_reads_nothing_under_it(tmp_path):
+def test_a_skill_folder_holding_a_real_junction_is_refused(tmp_path):
+    """Windows reads no session workspace (no folder handles), but the skill folder is still
+    copied there: a junction in it that leaves it stops the session before it starts."""
     import _winapi  # a junction needs no privilege, so no symlink probe here
     target = write(tmp_path, "elsewhere/app.py", "print('%s')\n" % MARKER).parent
-    work = tmp_path / "work"
-    work.mkdir()
-    _winapi.CreateJunction(str(target), str(work / "junction"))
-    assert runner.snapshot(work, {}) == {"junction": LINK}
-    assert runner.read_under(work, "junction/app.py") == (None, LINK)
+    skill = write(tmp_path, "skill/SKILL.md", GOOD_SKILL).parent
+    _winapi.CreateJunction(str(target), str(skill / "junction"))
+    assert runner.links_leaving(skill) == ["junction"]
+    assert runner.read_regular(skill / "junction") == (None, LINK)
 
 
 # --- an absolute link inside the skill folder --------------------------------------------------
@@ -348,6 +368,7 @@ def test_a_skill_folder_holding_an_absolute_link_to_itself_is_refused(env, outsi
     assert list(env["root"].iterdir()) == []
 
 
+@needs_handles
 def test_a_folder_the_snapshot_cannot_look_into_is_named_not_raised(tmp_path):
     shut = write(tmp_path, "a/b/x.txt", "x\n").parent.parent
     os.chmod(str(shut), 0o444)  # listable, but its entries cannot be looked at
@@ -362,6 +383,7 @@ def test_a_folder_the_snapshot_cannot_look_into_is_named_not_raised(tmp_path):
         os.chmod(str(shut), 0o700)
 
 
+@needs_handles
 def test_a_workspace_replaced_by_a_link_to_itself_is_recorded(env, outside):
     skill = variant(env, "swap-loop", GOOD_SKILL + "\nSWAP-WORK work\n")
     record = skill_session(env, skill)
@@ -373,6 +395,7 @@ def test_a_workspace_replaced_by_a_link_to_itself_is_recorded(env, outside):
 # --- a folder the snapshot cannot list --------------------------------------------------------
 
 @pytest.mark.parametrize("mode", [0o000, 0o300], ids=["000", "300"])
+@needs_handles
 def test_a_folder_the_snapshot_cannot_list_is_named_and_its_checks_fail(tmp_path, mode):
     work = tmp_path / "w"
     write(work, "made/kept.txt", "x\n")
@@ -415,6 +438,7 @@ def test_a_link_target_with_a_drive_or_root_is_refused_under_windows_rules(monke
 # --- a folder swapped for a link between its look and its open ------------------------------
 
 @pytest.mark.parametrize("reader", ["grade", "deletions"])
+@needs_handles
 def test_a_folder_swapped_for_a_link_between_its_look_and_its_open_is_not_read(
         tmp_path, outside, monkeypatch, reader):
     """A reader looks at each folder on the way to a file, then opens the file: two steps. A
