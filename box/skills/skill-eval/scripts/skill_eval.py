@@ -167,6 +167,8 @@ def skill_meta(folder):
     data, why = runner.read_regular(Path(folder) / "SKILL.md")
     if why == runner.LINK:
         raise ValueError("%s: SKILL.md is a link; not read" % folder)
+    if why == runner.TOO_LARGE:
+        raise ValueError("%s: SKILL.md is over %d bytes; not read" % (folder, runner.CHECK_LIMIT))
     if data is None:
         raise ValueError("%s has no SKILL.md" % folder)
     m = re.match(r"---\r?\n(.*?)\r?\n---", data.decode("utf-8", errors="replace"), re.S)

@@ -138,21 +138,25 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
   that completed (two failures tie). The harness cannot tell a skill that hangs the agent from
   an outage, so an outage can make a version read worse; rerun after one.
 - A session the harness could not start (agent command not found, workspace error), or whose
-  workspace it failed to check or snapshot afterwards (no file handle left, say), says nothing
-  about the skill. It and its partner
-  are left out and listed, as is an unreadable judge reply. The snapshot reads only regular files:
-  a link or special file the session left is listed by name as not read. So does the fixture
-  diff. A skill folder holding a link whose target is outside it, is absolute, or climbs above
-  the folder is not started; each session records the link's name as infra. Relative links that
-  stay inside are copied as links.
+  workspace it ran out of file handles or memory (EMFILE, ENFILE, ENOMEM) grading or taking the
+  snapshot of afterwards, says nothing about the skill. It and its partner are left out and
+  listed, as is an unreadable judge reply. Any other error grading or taking the snapshot is the
+  version's: the check fails with `grading error: <type>`, or a failed check `snapshot` is added
+  with `snapshot error: <type>`. The snapshot reads only regular files: a link or special file
+  the session left is listed by name as not read. So does the fixture diff. A skill folder
+  holding a link whose target is outside it, is absolute, or climbs above the folder is not
+  started; each session records the link's name as infra. Relative links that stay inside are
+  copied as links.
 - The run folder and the workspace are opened as folder handles before the session, and every
   read after it (the file checks, the snapshot, the fixture diffs) goes through them, one folder
   at a time and never through a link; `exit_zero` starts inside the workspace from its handle.
   A folder the snapshot cannot list is named as "(folder, could not be listed)", and no file
   check under it passes. Folders are read 64 levels deep: one below that is named as "(too deep,
   not read)", and no file check under it passes. A file name that is not valid UTF-8 is shown
-  with the bad bytes escaped (`\xff`). The agent runs in its own process group, which is stopped
-  when the session returns or times out.
+  with the bad bytes escaped (`\xff`). A file check reads at most 1 MiB: a larger file fails it
+  ("is too large"). The snapshot reads at most 16,001 bytes of a file (4,000 characters of
+  UTF-8) and names a larger one as "(too large, not read)". The agent runs in its own process
+  group, which is stopped when the session returns or times out.
 - A session that replaced its workspace folder, or the run folder above it, with a link or
   another folder counts against its version, also when a process it left running does so after
   it ended: nothing in the replacement is read, no check passes (an `exit_zero` not yet run does
@@ -160,7 +164,8 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
   or the file system reports inode 0 so folders cannot be told apart, the record is "workspace
   not checked", infra, never graded passed.
 - The isolation is not a filesystem sandbox. A process that leaves the session's process group
-  (with `setsid`, say) and changes another run's folder is out of scope: nothing detects it.
+  (with `setsid`, say) and changes another run's folder is out of scope: the other run may be
+  graded on files it changed, or failed as if it had replaced its own folder.
 
 The verdict is **worse** if any signal is worse. Otherwise it is **inconclusive** when completion
 is insufficient (fewer than 80% of the planned pairs completed on both sides) or asymmetric (A and

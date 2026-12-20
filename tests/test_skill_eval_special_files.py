@@ -1,11 +1,13 @@
 """A session that leaves an entry that is not a regular file in its workspace (a dangling symlink,
 a named pipe, a socket) must neither fail nor hang the snapshot (#67). The snapshot lists such an
-entry by name as not read, and an error inside the harness's own snapshot is infra: it is left
-out of the comparison instead of counting against the version.
+entry by name as not read. The harness running out of file handles or memory inside its own
+snapshot is infra: it is left out of the comparison instead of counting against the version. Any
+other error there is a failed check, "snapshot error: <type>", against the version.
 
 A snapshot that blocks on a named pipe would hang pytest, so each call here runs in a daemon
 thread under a deadline; past it, the test opens every pipe left under the work root for writing,
 which lets the blocked reader finish, and then fails."""
+import errno
 import json
 import os
 import socket
@@ -110,32 +112,54 @@ def test_a_session_that_leaves_a_fifo_does_not_hang_the_run(env):
         assert r["files"] == {"out.txt": "GOOD widget\n", "pipe": "(special file, not read)"}
 
 
-# --- a harness error in the snapshot is infra -----------------------------------------------
+# --- no handle left in the snapshot is infra; any other error there is the version's ---------
 
-@pytest.mark.parametrize("error", [OSError("disk gone"), UnicodeError("odd name"),
-                                   RuntimeError("bug")])
-@needs_handles
-def test_an_error_inside_the_snapshot_is_infra_and_left_out(env, monkeypatch, error):
+def no_handle():
+    return OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+
+def snapshot_session(env, monkeypatch, error):
     def broken(work, fixtures):
         raise error
 
     monkeypatch.setattr(runner, "snapshot", broken)
     profile, problems = runner.load_profile(fake_profile(env["tmp"]))
     assert problems == []
-    record = runner.session(profile, "Make widget number 1.", env["root"], "widget-maker",
-                            env["a"], {"README.md": "a repo\n"},
-                            [{"type": "file_exists", "path": "out.txt"}], timeout=5)
+    return runner.session(profile, "Make widget number 1.", env["root"], "widget-maker",
+                          env["a"], {"README.md": "a repo\n"},
+                          [{"type": "file_exists", "path": "out.txt"}], timeout=5)
+
+
+@needs_handles
+def test_no_handle_left_inside_the_snapshot_is_infra_and_left_out(env, monkeypatch):
+    error = no_handle()
+    record = snapshot_session(env, monkeypatch, error)
     assert record["infra"] is True and report.infra(record)
-    assert record["error"] == "snapshot failed: %s: %s" % (type(error).__name__, error)
+    assert record["error"] == "snapshot failed: OSError: %s" % error
     assert record["cost_usd"] == 0.02  # the agent ran; its spend is still read
     assert [c["pass"] for c in record["checks"]] == [True]
     assert list(env["root"].iterdir()) == []  # the session folder is still deleted
 
 
+@pytest.mark.parametrize("error", [OSError("disk gone"), UnicodeError("odd name"),
+                                   RuntimeError("bug")])
+@needs_handles
+def test_any_other_error_inside_the_snapshot_counts_against_the_version(env, monkeypatch, error):
+    record = snapshot_session(env, monkeypatch, error)
+    assert record["infra"] is False and not report.infra(record)
+    assert record["error"] is None
+    assert record["cost_usd"] == 0.02
+    assert [(c["check"], c["pass"], c["detail"]) for c in record["checks"]] == [
+        ("file_exists out.txt", True, ""),
+        ("snapshot", False, "snapshot error: %s" % type(error).__name__)]
+    assert record["files"] == {} and not report.passed(record)
+    assert list(env["root"].iterdir()) == []
+
+
 @needs_handles
 def test_a_snapshot_error_does_not_clear_a_session_that_already_failed(env, monkeypatch):
     def broken(work, fixtures):
-        raise OSError("disk gone")
+        raise no_handle()
 
     monkeypatch.setattr(runner, "snapshot", broken)
     profile, _problems = runner.load_profile(fake_profile(env["tmp"]))
@@ -145,27 +169,43 @@ def test_a_snapshot_error_does_not_clear_a_session_that_already_failed(env, monk
     assert record["infra"] is False and not report.infra(record)  # still counts against it
 
 
-@needs_handles
-def test_a_snapshot_error_leaves_its_pair_out_of_the_comparison(env, monkeypatch):
+def broken_for_b(error):
     real = runner.snapshot
 
-    def broken_for_b(work, fixtures):
+    def broken(work, fixtures):
         # `work` is the workspace's folder handle; the home sits beside it.
         skill_md = os.open("../home/.fake/skills/widget-maker/SKILL.md", os.O_RDONLY, dir_fd=work)
         with os.fdopen(skill_md, encoding="utf-8") as f:
             text = f.read()
         if "BREAK-SNAPSHOT" in text:
-            raise OSError("disk gone")
+            raise error
         return real(work, fixtures)
 
-    monkeypatch.setattr(runner, "snapshot", broken_for_b)
+    return broken
+
+
+@needs_handles
+def test_no_handle_left_in_the_snapshot_leaves_its_pair_out_of_the_comparison(env, monkeypatch):
+    monkeypatch.setattr(runner, "snapshot", broken_for_b(no_handle()))
     b = variant(env, "breaks", GOOD_SKILL + "\nBREAK-SNAPSHOT\n")
     code, out = run_eval(env, b, *RUN)
     results = json.loads((out / "results.json").read_text())
     assert [r.get("infra") for r in rows(out, "B")] == [True] * 5
     assert results["failed"] == 0 and results["left_out"] == 10
     assert results["verdict"] == "inconclusive"  # no pair left to compare, not "worse"
-    assert "infrastructure: snapshot failed: OSError: disk gone" in (out / "report.md").read_text()
+    assert "infrastructure: snapshot failed: OSError: [Errno %d] " % errno.EMFILE in (
+        out / "report.md").read_text()
+
+
+@needs_handles
+def test_any_other_snapshot_error_counts_against_its_version(env, monkeypatch):
+    monkeypatch.setattr(runner, "snapshot", broken_for_b(OSError("disk gone")))
+    b = variant(env, "breaks", GOOD_SKILL + "\nBREAK-SNAPSHOT\n")
+    code, out = run_eval(env, b, *RUN)
+    results = json.loads((out / "results.json").read_text())
+    assert [r.get("infra") for r in rows(out, "B")] == [False] * 5
+    assert results["left_out"] == 0
+    assert results["checks"]["A"] == [5, 5] and results["checks"]["B"] == [0, 5]
 
 
 # --- class-level check: every kind of entry that is not a regular file -----------------------

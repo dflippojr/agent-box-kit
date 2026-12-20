@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from test_skill_eval import (GOOD_SKILL, SCRIPTS, env, fake_profile, needs_handles,  # noqa: F401
-                             report, runner, variant)
+                             report, runner, skill_eval, variant)
 
 TOO_LARGE = "(too large, not read)"
 CHECK_LIMIT = 1 << 20  # the file checks' cap, in bytes
@@ -165,6 +165,31 @@ def test_a_changed_fixture_over_the_check_cap_is_named_in_the_diffs(tmp_path):
     sparse(tmp_path / "README.md", CHECK_LIMIT + 1)
     assert runner.deletions(str(tmp_path), {"README.md": "a repo\n"}) == (
         [], {"README.md": TOO_LARGE})
+
+
+def test_a_file_that_grows_after_its_size_is_read_is_still_capped(tmp_path, monkeypatch):
+    path = tmp_path / "grows.bin"
+    path.write_bytes(b"g" * 50)
+    real = os.fstat
+
+    def fstat(fd):  # the size it had before it grew
+        st = list(real(fd))
+        st[6] = 5
+        return os.stat_result(st)
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    fd = os.open(str(path), os.O_RDONLY)
+    assert runner._read_open(fd, 10) == (None, TOO_LARGE)
+    fd = os.open(str(path), os.O_RDONLY)
+    assert runner._read_open(fd, 50) == (b"g" * 50, None)
+
+
+def test_a_skill_md_over_the_cap_is_refused_by_name(tmp_path):
+    skill = tmp_path / "s"
+    skill.mkdir()
+    sparse(skill / "SKILL.md", CHECK_LIMIT + 1)
+    with pytest.raises(ValueError, match="SKILL.md is over 1048576 bytes; not read"):
+        skill_eval.skill_meta(skill)
 
 
 # --- a check path holding NUL -----------------------------------------------------------------

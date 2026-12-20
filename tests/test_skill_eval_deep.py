@@ -3,8 +3,9 @@ UTF-8, or a tree wide enough to use many folder handles; and a harness can run o
 handles while it grades. None of these may drop the record as infra or crash the run when the
 session itself finished: the walker reads folders to a depth of MAX_DEPTH and names the first
 folder below it, no file check below that depth passes, an odd name is shown with its bytes
-escaped, and a harness that cannot open a handle while grading makes the record infra instead of
-counting it against the version."""
+escaped, and a harness that has no file handle left (EMFILE or ENFILE) at the copy of the
+workspace's handle while grading makes the record infra instead of counting it against the
+version, as it does at any open (tests/test_skill_eval_limits.py)."""
 import errno
 import json
 import os
