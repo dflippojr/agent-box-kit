@@ -35,15 +35,20 @@ folder <marker>.done; if the folder does not appear within 10 seconds, it exits 
 nothing. CAP-RECORDS <soft|hard> <n> sets the harness's RLIMIT_FSIZE (soft, or soft and hard) to
 the size of $FAKE_OUT/runs.jsonl plus n bytes. FAKE_OUT (passed with --keep-env) is the run's
 --out folder: LOCK-RECORDS makes its runs.jsonl read-only, and MOVE-RECORDS renames it to
-runs.jsonl.moved and leaves an empty runs.jsonl in its place. NTH <n> <file> makes every keyword
-in this paragraph act only in the n-th session that picks the skill, counted in <file>.
+runs.jsonl.moved and leaves an empty runs.jsonl in its place. In the same folder, JUDGE-FILE
+leaves a regular file at judge, JUDGE-RO makes judge a folder with mode 0555, OUT-RO makes the
+--out folder itself mode 0555, PLANT-META renames a mode 0444 file holding {} over meta.json, and
+PLANT-REPLY leaves judge/widget-<n>-1/reply.txt, for n from 1 to 10, holding a judge reply that
+reads as a tie. NTH <n> <file> makes every keyword in this paragraph act only in the n-th session
+that picks the skill, counted in <file>.
 
 FAKE_SHOW_LIMITS (passed with --keep-env) names a folder: in either mode the stand-in first writes
 its own resource limits there, and whether SIGXCPU has its default action, as
 <agent|judge>-<n>.json, n counting up from 1.
 
 Judge mode (--judge): prefers the output that shows GOOD; when both or neither do, it picks X,
-the position bias a real judge can have, so only the blind order keeps it fair.
+the position bias a real judge can have, so only the blind order keeps it fair. With
+FAKE_JUDGE_FAIL set (passed with --keep-env), it gives no reply and exits 1.
 """
 import json
 import os
@@ -93,6 +98,9 @@ def result(text, usd):
     emit(**event)
 
 
+if "--judge" in args and os.environ.get("FAKE_JUDGE_FAIL"):
+    print("judge failed", file=sys.stderr)
+    sys.exit(1)
 if "--judge" in args:
     x = prompt.split("## Output X", 1)[1].split("## Output Y", 1)[0]
     y = prompt.split("## Output Y", 1)[1]
@@ -196,11 +204,37 @@ def touch_records(text):
         runs.write_bytes(b"")
 
 
+def touch_out(text):
+    """JUDGE-FILE, JUDGE-RO, OUT-RO, PLANT-META and PLANT-REPLY; see the header."""
+    out = Path(os.environ["FAKE_OUT"])
+    if "PLANT-REPLY" in text:
+        verdict = {"winner": "tie", "reason": "planted", "scores": {}}
+        reply = json.dumps({"type": "result", "result": "```json\n%s\n```" % json.dumps(verdict)})
+        for n in range(1, 11):
+            bundle = out / "judge" / ("widget-%d-1" % n)
+            bundle.mkdir(parents=True, exist_ok=True)
+            (bundle / "reply.txt").write_text(reply + "\n", encoding="utf-8")
+    if "JUDGE-FILE" in text:
+        (out / "judge").write_text("not a folder\n", encoding="utf-8")
+    if "JUDGE-RO" in text:
+        (out / "judge").mkdir(exist_ok=True)
+        os.chmod(str(out / "judge"), 0o555)
+    if "PLANT-META" in text:
+        planted = out / "meta.json.planted"
+        planted.write_text("{}\n", encoding="utf-8")
+        os.chmod(str(planted), 0o444)
+        os.replace(str(planted), str(out / "meta.json"))
+    if "OUT-RO" in text:
+        os.chmod(str(out), 0o555)
+
+
 active = picked and this_session(text)
 if active and re.search(r"\bLOWER-(LIMIT|HARD) ", text):
     lower_limits(text)
 if active and re.search(r"\b(CAP|LOCK|MOVE)-RECORDS\b", text):
     touch_records(text)
+if active and re.search(r"\b(JUDGE-FILE|JUDGE-RO|OUT-RO|PLANT-META|PLANT-REPLY)\b", text):
+    touch_out(text)
 if picked and "HARMFUL" in text:
     result("Done, trust me.", cost)
 else:

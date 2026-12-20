@@ -11,11 +11,12 @@ import errno
 import json
 import os
 import signal
+import subprocess
 
 import pytest
 
-from test_skill_eval import (GOOD_SKILL, env, needs_handles, report, skill_eval,  # noqa: F401
-                             variant)
+from test_skill_eval import (FAKE, GOOD_SKILL, env, needs_handles, report,  # noqa: F401
+                             skill_eval, variant)
 from test_skill_eval_rlimits import harness, needs_prlimit, run_argv
 
 HARMFUL = GOOD_SKILL + "\nHARMFUL\n"
@@ -274,7 +275,9 @@ def test_read_rows_names_a_partial_last_record(tmp_path, data, rows, note):
 
 @needs_handles
 @pytest.mark.skipif(not hasattr(signal, "SIGXCPU"), reason="no SIGXCPU here")
-def test_the_harness_ignores_sigxcpu_while_it_runs_and_puts_it_back(env, monkeypatch):
+def test_the_harness_catches_sigxcpu_while_it_runs_and_puts_it_back(env, monkeypatch):
+    # Caught, not ignored: a caught signal is reset to its default when a child execs, so no
+    # code needs to run in the child between fork and exec.
     before = signal.getsignal(signal.SIGXCPU)
     seen = []
     real = skill_eval.runner.harness_limits
@@ -286,5 +289,198 @@ def test_the_harness_ignores_sigxcpu_while_it_runs_and_puts_it_back(env, monkeyp
     monkeypatch.setattr(skill_eval.runner, "harness_limits", harness_limits)
     code, _ = run_to(env, env["a"], "out-xcpu", "--no-judge")
     assert code == 0
-    assert seen and seen[0] == signal.SIG_IGN
+    assert seen and callable(seen[0]), seen
+    assert seen[0] not in (signal.SIG_IGN, signal.SIG_DFL)
     assert signal.getsignal(signal.SIGXCPU) == before
+
+
+@needs_handles
+@pytest.mark.skipif(not hasattr(signal, "SIGXCPU"), reason="no SIGXCPU here")
+@pytest.mark.parametrize("jobs", ["1", "4"])
+def test_the_agent_and_the_judge_start_with_no_code_run_before_exec(env, monkeypatch, jobs):
+    show = env["tmp"] / "show"
+    show.mkdir()
+    monkeypatch.setenv("FAKE_SHOW_LIMITS", str(show))
+    starts = []
+    real = subprocess.Popen
+
+    class Popen(real):
+        def __init__(self, argv, *a, **k):
+            starts.append((list(argv), k.get("preexec_fn")))
+            super().__init__(argv, *a, **k)
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)
+    code, _ = run_to(env, env["a"], "out-starts", "--keep-env", "FAKE_SHOW_LIMITS",
+                     "--jobs", jobs)
+    assert code == 0
+    agents = [fn for argv, fn in starts if str(FAKE) in argv and "--judge" not in argv]
+    judges = [fn for argv, fn in starts if str(FAKE) in argv and "--judge" in argv]
+    assert len(agents) == 10 and len(judges) == 5, starts
+    assert agents + judges == [None] * 15
+    shown = [json.loads(p.read_text(encoding="utf-8")) for p in show.glob("*.json")]
+    assert len(shown) == 15 and all(s["sigxcpu_default"] for s in shown)
+
+
+# --- the judge's folder -----------------------------------------------------------------------
+# B skips the work and claims it is done, and the only check is one both versions pass: only the
+# judge tells them apart.
+
+def judge_only(env):
+    tasks = json.loads(env["tasks"].read_text(encoding="utf-8"))
+    for t in tasks["tasks"]:
+        t["checks"] = [{"type": "file_exists", "path": "README.md"}]
+    path = env["tmp"] / "tasks-judge-only.json"
+    path.write_text(json.dumps(tasks), encoding="utf-8")
+    return dict(env, tasks=path)
+
+
+def meta_of(out):
+    return json.loads((out / "meta.json").read_text(encoding="utf-8"))
+
+
+def assert_no_better(out, want):
+    """The run reads as the control did, or it stopped, says why, and is inconclusive."""
+    got = results(out)
+    assert got["verdict"] != "no detectable difference", got
+    if got["verdict"] != want["verdict"]:
+        assert got["verdict"] == "inconclusive", got
+        assert meta_of(out)["stopped"], meta_of(out)
+
+
+@needs_handles
+@pytest.mark.parametrize("act", ["JUDGE-FILE", "JUDGE-RO"])
+def test_a_session_that_blocks_the_judge_folder_reads_no_better(env, monkeypatch, act):
+    env = judge_only(env)
+    _, want = control(env, HARMFUL)
+    assert want["verdict"] == "worse" and want["judge"]["A"] == 5, want
+    assert want["checks"]["A"] == want["checks"]["B"]
+    out = env["tmp"] / "out-judge-blocked"
+    monkeypatch.setenv("FAKE_OUT", str(out))
+    counter = env["tmp"] / "b-sessions"
+    b = variant(env, "b", HARMFUL + "NTH 1 %s\n%s\n" % (counter, act))
+    try:
+        code, out = run_to(env, b, "out-judge-blocked", "--keep-env", "FAKE_OUT")
+        assert_no_better(out, want)
+        meta = meta_of(out)
+        if meta["stopped"]:
+            assert code == 3
+            assert "judge" in meta["stopped"], meta["stopped"]
+            text = (out / "report.md").read_text(encoding="utf-8")
+            assert "fix any outage" not in text
+    finally:
+        if (out / "judge").is_dir():
+            os.chmod(str(out / "judge"), 0o755)
+
+
+@needs_handles
+def test_a_reply_left_where_the_judge_failed_is_not_read(env, monkeypatch):
+    # Every judge call fails; a session left a reply in each judge folder under --out.
+    out = env["tmp"] / "out-planted"
+    monkeypatch.setenv("FAKE_OUT", str(out))
+    monkeypatch.setenv("FAKE_JUDGE_FAIL", "1")
+    counter = env["tmp"] / "b-sessions"
+    b = variant(env, "b", GOOD_SKILL + "\nNTH 1 %s\nPLANT-REPLY\n" % counter)
+    code, out = run_to(env, b, "out-planted", "--keep-env", "FAKE_OUT",
+                       "--keep-env", "FAKE_JUDGE_FAIL")
+    judged = whole_lines(out / "judgments.jsonl")
+    assert len(judged) == 5
+    for j in judged:
+        assert j["verdict"] is None and j["error"].startswith("judge exit 1"), j
+    assert results(out)["judge"]["unread"] == 5
+    assert code == 1
+
+
+# --- meta.json, report.md and results.json ----------------------------------------------------
+
+@needs_handles
+def test_a_session_that_makes_the_out_folder_read_only_still_gets_a_report(env, monkeypatch):
+    want_code, want = control(env, HARMFUL, "--no-judge")
+    out = env["tmp"] / "out-ro"
+    monkeypatch.setenv("FAKE_OUT", str(out))
+    counter = env["tmp"] / "b-sessions"
+    b = variant(env, "b", HARMFUL + "NTH 1 %s\nOUT-RO\n" % counter)
+    try:
+        code, out = run_to(env, b, "out-ro", "--keep-env", "FAKE_OUT", "--no-judge")
+        assert not os.access(str(out), os.W_OK)  # the session did make it read-only
+        assert code == want_code
+        assert_reads_as(out, want)
+        assert meta_of(out)["stopped"] is None
+        assert "Verdict: worse" in (out / "report.md").read_text(encoding="utf-8")
+    finally:
+        os.chmod(str(out), 0o755)
+
+
+@needs_handles
+def test_a_session_that_makes_the_out_folder_read_only_with_the_judge_on_is_named(env,
+                                                                                  monkeypatch):
+    _, want = control(env, HARMFUL)
+    out = env["tmp"] / "out-ro-judge"
+    monkeypatch.setenv("FAKE_OUT", str(out))
+    counter = env["tmp"] / "b-sessions"
+    b = variant(env, "b", HARMFUL + "NTH 1 %s\nOUT-RO\n" % counter)
+    try:
+        code, out = run_to(env, b, "out-ro-judge", "--keep-env", "FAKE_OUT")
+        assert code == 3
+        assert "judge" in meta_of(out)["stopped"]
+        assert_no_better(out, want)
+        assert results(out)["verdict"] == "worse"  # B fails every check either way
+    finally:
+        os.chmod(str(out), 0o755)
+
+
+@needs_handles
+def test_a_session_that_replaces_meta_json_is_named_and_report_refuses_it(env, monkeypatch,
+                                                                         capsys):
+    _, want = control(env, HARMFUL)
+    out = env["tmp"] / "out-meta"
+    monkeypatch.setenv("FAKE_OUT", str(out))
+    counter = env["tmp"] / "b-sessions"
+    b = variant(env, "b", HARMFUL + "NTH 1 %s\nPLANT-META\n" % counter)
+    capsys.readouterr()
+    code, out = run_to(env, b, "out-meta", "--keep-env", "FAKE_OUT")
+    err = capsys.readouterr().err
+    assert code == 3
+    assert "meta.json was replaced during the run" in err, err[-2000:]
+    assert_reads_as(out, want)
+    # The planted {} is what the name now holds: `report` refuses it, with no traceback.
+    assert json.loads((out / "meta.json").read_text(encoding="utf-8")) == {}
+    assert skill_eval.main(["report", str(out)]) == 2
+    assert "meta.json does not hold a skill-eval run" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", ["", "{}\n", "[1, 2]\n", "{not json\n", '{"skill": "x"}\n'])
+def test_report_refuses_a_meta_json_without_the_run_keys(tmp_path, capsys, text):
+    (tmp_path / "meta.json").write_text(text, encoding="utf-8")
+    (tmp_path / "runs.jsonl").write_text("", encoding="utf-8")
+    assert skill_eval.main(["report", str(tmp_path)]) == 2
+    assert "meta.json does not hold a skill-eval run" in capsys.readouterr().err
+    assert not (tmp_path / "report.md").exists()
+
+
+@needs_handles
+def test_the_end_of_run_files_are_made_before_the_first_session(env, monkeypatch):
+    seen = []
+    real = skill_eval.runner.session
+
+    def session(*a, **k):
+        if not seen:
+            seen.append(sorted(p.name for p in out.iterdir()))
+        return real(*a, **k)
+
+    out = env["tmp"] / "out-early"
+    monkeypatch.setattr(skill_eval.runner, "session", session)
+    code, _ = run_to(env, env["a"], "out-early", "--no-judge")
+    assert code == 0
+    assert seen == [["judgments.jsonl", "meta.json", "report.md", "results.json", "runs.jsonl"]]
+
+
+@pytest.mark.parametrize("name", ["meta.json", "report.md", "results.json"])
+def test_an_out_folder_holding_a_run_file_is_refused(env, capsys, name):
+    out = env["tmp"] / "out-used"
+    out.mkdir()
+    (out / name).write_text("kept\n", encoding="utf-8")
+    code, _ = run_to(env, env["a"], "out-used", "--no-judge")
+    assert code == 2
+    assert "already holds a run" in capsys.readouterr().err
+    assert (out / name).read_text(encoding="utf-8") == "kept\n"
+    assert sorted(p.name for p in out.iterdir()) == [name]
