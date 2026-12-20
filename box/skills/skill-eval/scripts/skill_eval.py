@@ -162,11 +162,13 @@ def check_problems(c, profile, files=None):
 
 
 def skill_meta(folder):
-    """(front-matter name, sha256 of SKILL.md) or raise ValueError."""
-    path = Path(folder) / "SKILL.md"
-    if not path.is_file():
+    """(front-matter name, sha256 of SKILL.md) or raise ValueError. SKILL.md is read only as a
+    regular file, as runner.py reads every other file: a link is refused, not followed."""
+    data, why = runner.read_regular(Path(folder) / "SKILL.md")
+    if why == runner.LINK:
+        raise ValueError("%s: SKILL.md is a link; not read" % folder)
+    if data is None:
         raise ValueError("%s has no SKILL.md" % folder)
-    data = path.read_bytes()
     m = re.match(r"---\r?\n(.*?)\r?\n---", data.decode("utf-8", errors="replace"), re.S)
     name = None
     if m:
