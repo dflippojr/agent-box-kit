@@ -13,7 +13,9 @@ Task sessions are compared in pairs: the A and B sessions of one task and repeat
     skill. It and its partner are left out and listed. A session that lowered the harness's
     resource limits failed instead (runner.py). Any other error grading or taking the snapshot
     is a failed check: it counts against the version.
-  - A judge reply that could not be read is left out and listed.
+  - A judge reply that could not be read is left out and listed. When the judge ran over every
+    pair (`judged`), each judged pair (both sessions completed) with no judgment read, from a
+    row with no verdict or with no row read at all, is one of tally()'s unread_judgments.
   - A failed session the run stopped at counts against its version even when its partner never
     ran: it lowered a hard limit of the harness's (the record's "stop"), or its record could
     not be written (meta.json's lost_rows, which with_lost() adds as if they were in runs.jsonl).
@@ -29,10 +31,12 @@ Four signals compare version B (the change) with version A (the current skill):
 A signal is worse or better only when its whole 95% interval is on one side (of 0, or of a half
 for the judge). The verdict is worse if any signal is worse. Otherwise it is inconclusive when
 completion is insufficient (fewer than MIN_COMPLETE of the planned pairs had both sessions
-complete) or asymmetric (A and B completed different numbers of sessions). Otherwise it is better
-if any signal is better, and no detectable difference if none is. render() reads a run that
-stopped before the judge saw every pair (meta.json's stopped, judged false, no_judge false) as
-inconclusive instead of better or no detectable difference.
+complete) or asymmetric (A and B completed different numbers of sessions), and then when
+unread_judgments is at least one. Otherwise it is better if any signal is better, and no
+detectable difference if none is. render() reads a run that stopped before the judge saw every
+pair (meta.json's stopped, judged false, no_judge false) as inconclusive instead of better or no
+detectable difference. tally()'s inconclusive_because says which rule made it inconclusive:
+"completion", "unread judgments" or (set by render()) "stopped"; None otherwise.
 """
 import math
 
@@ -414,7 +418,9 @@ def render(meta, records, judgments, notes=()):
 
     lines += ["## Reading this", "",
               "A session that failed after the agent started counts against its version; one the "
-              "harness could not start is left out with its partner. "
+              "harness could not start is left out with its partner. A judgment that could not "
+              "be read is left out, and a run with one cannot read better or no detectable "
+              "difference. "
               "Intervals are 95%: Newcombe's hybrid score interval for the differences, Wilson's "
               "for the judge's share. A signal reads worse or better only when its whole interval "
               "is on one side. Runs of the same task are treated as independent, which they are "

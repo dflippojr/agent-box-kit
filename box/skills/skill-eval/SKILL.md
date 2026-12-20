@@ -144,7 +144,8 @@ python scripts/skill_eval.py run --tasks <task set> --a <folder of A> --b <folde
   platform has folder handles; by path on Windows). A reply is read only from the file that
   judge call wrote. A judge folder that cannot be written or read stops the run (exit 3),
   naming the pair, unless the harness ran out of file handles or memory (EMFILE, ENFILE,
-  ENOMEM) and no limit was lowered: then that pair's judgment is left out, or only its copy in
+  ENOMEM) and no limit was lowered: then that pair's judgment is left out (the run cannot then
+  read better or no detectable difference; see section 4), or only its copy in
   `<out>/judge/` is missing, said on stderr.
 
 The scripts: `skill_eval.py` (command line and the run), `runner.py` (profiles, isolated
@@ -169,7 +170,8 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
 - A session the harness could not start (agent command not found, workspace error, an OSError
   starting the agent), or whose workspace it ran out of file handles or memory (EMFILE, ENFILE,
   ENOMEM) grading or taking the snapshot of afterwards, says nothing about the skill. It and its
-  partner are left out and listed, as is an unreadable judge reply. An OSError reading the
+  partner are left out and listed, as is an unreadable judge reply (which makes the run
+  inconclusive where it would read better or no detectable difference; see below). An OSError reading the
   agent's output counts against its version. Any other error grading or taking the snapshot is
   the version's: the check fails with `grading error: <type>`, or a failed check `snapshot` is added
   with `snapshot error: <type>`. The snapshot reads only regular files: a link or special file
@@ -224,7 +226,16 @@ B completed different numbers of sessions): a version cannot read better or no d
 failing. Otherwise it is **better** if at least one signal is better, and **no detectable
 difference** if none is. A run that stopped before the judge saw every pair (and was not run
 with `--no-judge`) reads **inconclusive** instead of better or no detectable difference: the
-pairs not judged could have read worse. Read it as follows:
+pairs not judged could have read worse. So does a run whose judge saw every pair but left
+the judgment of at least one judged pair (both its sessions completed) unread, for whatever
+reason: the judge did not exit 0 (it failed, timed out, or refused a `--work-root` holding an
+instruction file), its reply could not be parsed, its judge folder ran out of file handles or
+memory, or no `judgments.jsonl` row for the pair could be read. An unread judgment could have
+read worse. Worse stays worse. The verdict line says how many of the judged pairs' judgments
+could not be read; `results.json` holds that count as `unread_judgments` and the reason a run
+is inconclusive as `inconclusive_because` (`completion`, `stopped`, `unread judgments`, or null
+when it is not); `meta.json` holds `unread_judgments` as the run counted it at its end, which
+`report <out>` does not change. Read it as follows:
 
 - **No detectable difference is not "the same".** At N=3 and 5 tasks, a judge needs B to win
   about 12 of 15 pairs to read better. Small effects need more repeats.

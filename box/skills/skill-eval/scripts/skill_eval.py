@@ -56,7 +56,11 @@ its reply is read there, only when the judge exited 0, and the prompt and reply 
 to DIR/judge/<task>-<repeat> through the --out handle, no link followed (by path where there
 are no folder handles: paths.AT_FDS). A judge folder that cannot be written or read stops the
 run, naming the pair, unless the error is EMFILE, ENFILE or ENOMEM and no limit was lowered:
-then that judgment is left out (or only its copy is missing), said on stderr. The harness's resource limits are read once, before the first session
+then that judgment is left out (or only its copy is missing), said on stderr. A run whose judge
+saw every pair but left at least one judged pair's judgment unread (any reason: an exit other
+than 0, a reply that does not parse, a judge folder out of handles or memory, no judgments.jsonl
+row read) reads inconclusive where it would read better or no detectable difference; worse
+stays worse (report.py). results.json and meta.json hold the count (unread_judgments). The harness's resource limits are read once, before the first session
 (runner.py), and again before each record is written and before meta.json and the report are
 written. The harness catches SIGXCPU with a handler that does nothing while it runs, so the
 agent, exit_zero and the judge start with its default action; the agent and the judge start with
