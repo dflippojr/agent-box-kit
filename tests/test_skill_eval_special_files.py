@@ -1,0 +1,203 @@
+"""A session that leaves an entry that is not a regular file in its workspace (a dangling symlink,
+a named pipe, a socket) must neither fail nor hang the snapshot (#67). The snapshot lists such an
+entry by name as not read, and an error inside the harness's own snapshot is infra: it is left
+out of the comparison instead of counting against the version.
+
+A snapshot that blocks on a named pipe would hang pytest, so each call here runs in a daemon
+thread under a deadline; past it, the test opens every pipe left under the work root for writing,
+which lets the blocked reader finish, and then fails."""
+import json
+import os
+import socket
+import stat
+import threading
+import time
+
+import pytest
+
+from conftest import write
+from test_skill_eval import GOOD_SKILL, env, fake_profile, report, run_eval, runner, variant  # noqa: F401
+
+HAS_FIFO = hasattr(os, "mkfifo")
+HAS_UNIX_SOCKET = hasattr(socket, "AF_UNIX")
+RUN = ("--no-judge", "--no-trigger", "--repeats", "1", "--timeout", "5")
+DEADLINE = 60
+
+
+def unblock(root):
+    """Open each named pipe under `root` for writing and close it: a reader blocked opening it
+    then reads end-of-file."""
+    for top, _dirs, files in os.walk(str(root)):
+        for name in files:
+            path = os.path.join(top, name)
+            try:
+                if not stat.S_ISFIFO(os.lstat(path).st_mode):
+                    continue
+                os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass  # no reader yet, or already gone
+
+
+def finishes(fn, root, seconds=DEADLINE):
+    """(seconds taken, fn's value) when fn returns within `seconds`; fails the test otherwise."""
+    box = {}
+
+    def target():
+        try:
+            box["value"] = fn()
+        except BaseException as e:  # reported in the main thread below
+            box["error"] = e
+
+    worker = threading.Thread(target=target, daemon=True)
+    start = time.monotonic()
+    worker.start()
+    worker.join(seconds)
+    took = time.monotonic() - start
+    hung = worker.is_alive()
+    end = time.monotonic() + seconds
+    while worker.is_alive() and time.monotonic() < end:
+        unblock(root)
+        worker.join(0.2)
+    assert not hung, "still running after %ds: blocked on a named pipe" % seconds
+    if "error" in box:
+        raise box["error"]
+    return took, box["value"]
+
+
+def rows(out, version=None):
+    got = [json.loads(line) for line in (out / "runs.jsonl").read_text().splitlines()]
+    return [r for r in got if version is None or r["version"] == version]
+
+
+# --- end to end with the stand-in CLI -------------------------------------------------------
+
+def test_a_session_that_leaves_a_dangling_symlink_is_graded_on_its_checks(env):
+    b = variant(env, "link", GOOD_SKILL.replace("Write out.txt", "Write out.txt, LEAVE-LINK"))
+    code, out = run_eval(env, b, *RUN)
+    results = json.loads((out / "results.json").read_text())
+    assert [r["error"] for r in rows(out)] == [None] * 10
+    assert results["checks"] == {"A": [5, 5], "B": [5, 5]} and results["failed"] == 0
+    assert results["verdict"] == "no detectable difference" and code == 0
+    for r in rows(out, "B"):
+        assert r["files"] == {"out.txt": "GOOD widget\n", ".#out.txt": "(link, not read)"}
+        assert r["infra"] is False and r["cost_usd"] == 0.02
+
+
+@pytest.mark.skipif(not HAS_FIFO, reason="no named pipes on this platform")
+def test_a_session_that_leaves_a_fifo_does_not_hang_the_run(env):
+    b = variant(env, "fifo", GOOD_SKILL.replace("Write out.txt", "Write out.txt, LEAVE-FIFO"))
+    took, (code, out) = finishes(lambda: run_eval(env, b, *RUN), env["root"])
+    assert took < 5 * 10  # each of the 10 sessions within its --timeout
+    assert (out / "report.md").is_file()
+    results = json.loads((out / "results.json").read_text())
+    assert [r["error"] for r in rows(out)] == [None] * 10
+    assert results["checks"] == {"A": [5, 5], "B": [5, 5]} and code == 0
+    for r in rows(out, "B"):
+        assert r["files"] == {"out.txt": "GOOD widget\n", "pipe": "(special file, not read)"}
+
+
+# --- a harness error in the snapshot is infra -----------------------------------------------
+
+@pytest.mark.parametrize("error", [OSError("disk gone"), UnicodeError("odd name"),
+                                   RuntimeError("bug")])
+def test_an_error_inside_the_snapshot_is_infra_and_left_out(env, monkeypatch, error):
+    def broken(work, fixtures):
+        raise error
+
+    monkeypatch.setattr(runner, "snapshot", broken)
+    profile, problems = runner.load_profile(fake_profile(env["tmp"]))
+    assert problems == []
+    record = runner.session(profile, "Make widget number 1.", env["root"], "widget-maker",
+                            env["a"], {"README.md": "a repo\n"},
+                            [{"type": "file_exists", "path": "out.txt"}], timeout=5)
+    assert record["infra"] is True and report.infra(record)
+    assert record["error"] == "snapshot failed: %s: %s" % (type(error).__name__, error)
+    assert record["cost_usd"] == 0.02  # the agent ran; its spend is still read
+    assert [c["pass"] for c in record["checks"]] == [True]
+    assert list(env["root"].iterdir()) == []  # the session folder is still deleted
+
+
+def test_a_snapshot_error_leaves_its_pair_out_of_the_comparison(env, monkeypatch):
+    real = runner.snapshot
+
+    def broken_for_b(work, fixtures):
+        if (work.parent / "home" / ".fake" / "skills" / "widget-maker" / "SKILL.md").read_text(
+                encoding="utf-8").count("BREAK-SNAPSHOT"):
+            raise OSError("disk gone")
+        return real(work, fixtures)
+
+    monkeypatch.setattr(runner, "snapshot", broken_for_b)
+    b = variant(env, "breaks", GOOD_SKILL + "\nBREAK-SNAPSHOT\n")
+    code, out = run_eval(env, b, *RUN)
+    results = json.loads((out / "results.json").read_text())
+    assert [r.get("infra") for r in rows(out, "B")] == [True] * 5
+    assert results["failed"] == 0 and results["left_out"] == 10
+    assert results["verdict"] == "inconclusive"  # no pair left to compare, not "worse"
+    assert "infrastructure: snapshot failed: OSError: disk gone" in (out / "report.md").read_text()
+
+
+# --- class-level check: every kind of entry that is not a regular file -----------------------
+
+def special_entries(work, outside):
+    """Make each kind of non-regular entry this platform supports in `work`; return
+    {relative path: what the snapshot must record}."""
+    want = {}
+    links = {
+        "dangling": "does-not-exist",
+        "to-file": "real.txt",
+        "to-outside": str(outside),
+        "loop": "loop",
+        "sub/up": "../real.txt",
+        "to-dir": "sub",
+    }
+    for rel, target in links.items():
+        try:
+            os.symlink(target, str(work / rel))
+        except (OSError, NotImplementedError):
+            continue  # no symlinks without privilege on this platform
+        want[rel] = "(link, not read)"
+    want.pop("to-dir", None)  # walked as a folder, never followed: nothing under it is shown
+    if HAS_FIFO:
+        os.mkfifo(str(work / "pipe"))
+        os.mkfifo(str(work / "sub" / "pipe"))
+        want["pipe"] = want["sub/pipe"] = "(special file, not read)"
+    return want
+
+
+def test_the_snapshot_reads_only_regular_files_and_never_blocks(tmp_path, monkeypatch):
+    work, outside = tmp_path / "work", write(tmp_path, "outside.txt", "OUTSIDE secret\n")
+    write(work, "real.txt", "real\n")
+    write(work, "sub/new.txt", "new\n")
+    want = special_entries(work, outside)
+    sock = None
+    if HAS_UNIX_SOCKET:
+        monkeypatch.chdir(str(work))  # a relative name keeps under the socket path limit
+        sock = socket.socket(socket.AF_UNIX)
+        sock.bind("sock")
+        want["sock"] = "(special file, not read)"
+    try:
+        _took, shown = finishes(lambda: runner.snapshot(work, {}), work, seconds=10)
+    finally:
+        if sock is not None:
+            sock.close()
+    assert shown == dict(want, **{"real.txt": "real\n", "sub/new.txt": "new\n"})
+    assert "OUTSIDE" not in json.dumps(shown)
+
+
+@pytest.mark.skipif(not HAS_FIFO, reason="no named pipes on this platform")
+def test_a_regular_file_swapped_for_a_pipe_after_the_check_is_not_read(tmp_path, monkeypatch):
+    # The type check and the open are two calls; a session's leftover process could swap the
+    # entry in between. The open must not block on what it finds.
+    write(tmp_path, "real.txt", "real\n")
+    real_lstat = os.lstat
+
+    def swap(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if os.path.basename(str(path)) == "real.txt" and stat.S_ISREG(st.st_mode):
+            os.unlink(str(path))
+            os.mkfifo(str(path))
+        return st
+
+    monkeypatch.setattr(runner.os, "lstat", swap)
+    _took, shown = finishes(lambda: runner.snapshot(tmp_path, {}), tmp_path, seconds=10)
+    assert shown == {"real.txt": "(special file, not read)"}
