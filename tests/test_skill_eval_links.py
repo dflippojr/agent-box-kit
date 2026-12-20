@@ -260,7 +260,8 @@ def test_a_replaced_workspace_or_run_folder_is_not_read(env, outside, word, name
     record = runner.session(profile, "Make widget number 1.", env["root"], "widget-maker",
                             skill, {"README.md": "a repo\n"}, checks, timeout=20)
     assert MARKER not in json.dumps(record)
-    assert record["error"].startswith("%s was replaced: " % name)
+    shown = "<run>" if word == "SWAP-ROOT" else "work"  # the run folder's own name varies
+    assert record["error"] == "%s was replaced: %s" % (name, shown)
     assert record["infra"] is False and not report.infra(record) and report.failed(record)
     assert [c["pass"] for c in record["checks"]] == [False] * 4
     assert record["files"] == {} and record["diffs"] == {} and record["deleted"] == []
@@ -340,4 +341,26 @@ def test_a_skill_folder_holding_an_absolute_link_to_itself_is_refused(env, outsi
     assert record["error"] == ("could not start: ValueError: the skill folder holds a link that "
                                "leaves it: ref")
     assert sorted(p.relative_to(skill).as_posix() for p in skill.rglob("*")) == before
+    assert list(env["root"].iterdir()) == []
+
+
+def test_a_folder_the_snapshot_cannot_look_into_is_named_not_raised(tmp_path):
+    shut = write(tmp_path, "a/b/x.txt", "x\n").parent.parent
+    os.chmod(str(shut), 0o444)  # listable, but its entries cannot be looked at
+    try:
+        try:
+            os.lstat(str(shut / "b"))
+            pytest.skip("modes are not enforced here (running as root?)")
+        except OSError:
+            pass
+        assert runner.snapshot(tmp_path, {}) == {"a/b": runner.UNREADABLE}
+    finally:
+        os.chmod(str(shut), 0o700)
+
+
+def test_a_workspace_replaced_by_a_link_to_itself_is_recorded(env, outside):
+    skill = variant(env, "swap-loop", GOOD_SKILL + "\nSWAP-WORK work\n")
+    record = skill_session(env, skill)
+    assert record["error"] == "the workspace folder was replaced: work"
+    assert record["infra"] is False and record["checks"][0]["pass"] is False
     assert list(env["root"].iterdir()) == []
