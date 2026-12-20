@@ -394,7 +394,7 @@ def replaced(root, work, ids):
     A session can rename either and leave a link or another folder in its place; nothing in that
     place is the session's workspace, so nothing in it is read."""
     if not same_folder(root, ids[0]):
-        return "the run folder was replaced: %s" % root.name
+        return "the run folder was replaced: <run>"
     if not same_folder(work, ids[1]):
         return "the workspace folder was replaced: %s" % work.name
     return None
@@ -403,7 +403,7 @@ def replaced(root, work, ids):
 def remove_run(root, work_root, ids, pin):
     """Delete the run folder, also when the session renamed it within work_root and left a link
     or another entry under its name. `pin` holds the folder open, so its inode is not reused."""
-    if ids is not None and not same_folder(root, ids[0]):
+    if ids is not None and ids[0][1] and not same_folder(root, ids[0]):  # no inode: no scan
         try:
             if paths.is_link(root) or root.is_file():
                 os.unlink(str(root))
@@ -507,6 +507,14 @@ def climbs(where, target):
     return False
 
 
+def not_walked(path):
+    """A link, or an entry that cannot be looked at: the snapshot names it and does not descend."""
+    try:
+        return paths.is_link(path)
+    except OSError:
+        return True
+
+
 def snapshot(work, fixtures):
     """Files the session created or changed, as {path: text}, for the judge. An entry that is not
     a regular file is listed by name as not read."""
@@ -515,7 +523,7 @@ def snapshot(work, fixtures):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         # A link to a folder is listed among dirs: name it here and do not descend it. os.walk
         # would descend a Windows junction, which os.path.islink does not report.
-        links = [d for d in dirs if paths.is_link(os.path.join(top, d))]
+        links = [d for d in dirs if not_walked(os.path.join(top, d))]
         dirs[:] = [d for d in dirs if d not in links]
         for name in sorted(files + links):
             path = Path(top, name)
@@ -577,7 +585,11 @@ def scrub(text, root):
     if not text:
         return text
     for raw, name in ((root / "work", "."), (root / "home", "~"), (root, "<run>")):
-        for form in {str(raw), str(raw.resolve()), raw.as_posix(), raw.resolve().as_posix()}:
+        try:
+            real = raw.resolve()
+        except (OSError, RuntimeError):  # a link loop the session left; RuntimeError before 3.13
+            real = raw
+        for form in {str(raw), str(real), raw.as_posix(), real.as_posix()}:
             text = text.replace(form, name)
     return text
 
