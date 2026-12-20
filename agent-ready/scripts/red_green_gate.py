@@ -2,17 +2,22 @@
 """Objective red->green gate: does a test really reproduce a bug? Stdlib only. CI runs it on Python 3.10 (Linux, macOS, Windows) and 3.8 (Linux); other versions and distributions are not verified.
 
 Usage:
-  red_green_gate.py --fix FIX.patch [--dir REPO] [--timeout SECONDS] [--red-pattern REGEX]
+  red_green_gate.py --fix FIX.patch [--dir DIR] [--timeout SECONDS] [--red-pattern REGEX]
                     [--tail N] -- <test command and arguments>
 
 Example:
   red_green_gate.py --fix fix.patch -- python -m pytest tests/test_bug.py -q
 
 What it does
+  --dir is any folder inside the repository (default: the current directory). The test command
+  runs in --dir. The patch is always checked, applied and reverted from the repository's top
+  level, so a fix that touches files outside --dir is applied whole. Its paths must therefore
+  be relative to the top level, as `git diff` writes them.
   1. Preflight: the repo has no tracked changes (untracked files are allowed, because the
-     test under evaluation is usually a new file) and the patch applies cleanly.
+     test under evaluation is usually a new file) and the patch applies cleanly, with no file
+     skipped.
   2. RED:   run the test command on the current (buggy) tree. It must FAIL.
-  3. Apply the fix patch and run the command again.
+  3. Apply the fix patch, confirm every hunk of it is in the tree, and run the command again.
   4. GREEN: it must PASS.
   5. Always revert the patch, and verify the tree is back to how it started.
 
@@ -20,8 +25,10 @@ Verdicts and exit codes
   0  RED->GREEN: PASS   red on the buggy tree, green after the fix
   1  RED->GREEN: FAIL   the test is green before the fix (a false reproduction), still red after
                         the fix, or red for a reason that does not match --red-pattern
-  2  harness error      preflight failed, command not found, timeout, or the tree could not be
-                        restored. Never treated as red: a broken harness proves nothing.
+  2  harness error      preflight failed, git skipped part of the patch, the patch is not fully
+                        in the tree after applying it, command not found, timeout, or the tree
+                        could not be restored. Never treated as red: a broken harness proves
+                        nothing.
 
 The command is run without a shell (pass arguments after `--`). The model never decides the
 verdict; only the exit code of your command does.
@@ -41,8 +48,36 @@ class HarnessError(Exception):
     pass
 
 
+# git's messages are localised; the "Skipped patch" check below must read the English ones.
+GIT_ENV = dict(os.environ, LC_ALL="C", LANGUAGE="C")
+
+
 def run_git(root, *args):
-    return subprocess.run(["git", "-C", str(root)] + list(args), capture_output=True, text=True)
+    return subprocess.run(["git", "-C", str(root)] + list(args), capture_output=True, text=True,
+                          env=GIT_ENV)
+
+
+def top_level(folder):
+    """The repository's top level for any folder inside its work tree."""
+    proc = run_git(folder, "rev-parse", "--show-toplevel")
+    top = proc.stdout.strip()
+    if proc.returncode != 0 or not top:
+        raise HarnessError("%s is not a git working tree" % folder)
+    return top
+
+
+def skipped(proc):
+    """Paths git skipped without an error (git apply -v ignores paths outside its cwd)."""
+    return re.findall(r"^Skipped patch '(.*)'\.$", proc.stderr, re.M)
+
+
+def assert_fully_applied(top, patch):
+    """Every hunk of the patch must be in the tree: a step that exits 0 having done less than
+    asked must never lead to a verdict."""
+    proc = run_git(top, "apply", "-v", "-R", "--check", str(patch))
+    if proc.returncode != 0 or skipped(proc):
+        raise HarnessError("git reported success, but the fix patch is not fully in the tree: %s"
+                           % proc.stderr.strip())
 
 
 def tracked_dirty(root):
@@ -78,15 +113,18 @@ def gate(root, patch, cmd, timeout, red_pattern, tail_lines):
     patch = Path(patch).resolve()
     if not patch.is_file():
         raise HarnessError("patch not found: %s" % patch)
-    if run_git(root, "rev-parse", "--is-inside-work-tree").returncode != 0:
-        raise HarnessError("%s is not a git working tree" % root)
-    dirty = tracked_dirty(root)
+    # git apply run below the top level skips, with exit 0, every file outside its folder (#54).
+    # All git work happens at the top level; only the test command runs in --dir.
+    top = top_level(root)
+    dirty = tracked_dirty(top)
     if dirty:
         raise HarnessError("tracked files have uncommitted changes; commit or stash them first:\n"
                            + tail(dirty, 10))
-    check = run_git(root, "apply", "--check", str(patch))
+    check = run_git(top, "apply", "-v", "--check", str(patch))
     if check.returncode != 0:
         raise HarnessError("fix patch does not apply to the current tree: %s" % check.stderr.strip())
+    if skipped(check):
+        raise HarnessError("git would skip part of the fix patch: %s" % ", ".join(skipped(check)))
 
     code, out = run_command(cmd, root, timeout)
     if code == 0:
@@ -102,15 +140,20 @@ def gate(root, patch, cmd, timeout, red_pattern, tail_lines):
         return 1
     print("  [red]   failed on the buggy tree, as expected (exit %d)" % code)
 
-    applied = run_git(root, "apply", str(patch))
+    applied = run_git(top, "apply", str(patch))
     if applied.returncode != 0:
         raise HarnessError("could not apply the fix patch: %s" % applied.stderr.strip())
     try:
+        assert_fully_applied(top, patch)
         code, out = run_command(cmd, root, timeout)
     finally:
-        reverted = run_git(root, "apply", "-R", str(patch))
-        leftover = tracked_dirty(root)
-        if reverted.returncode != 0 or leftover:
+        reverted = run_git(top, "apply", "-R", str(patch))
+        leftover = tracked_dirty(top)
+        # A patch that never landed cannot be reverted; the tree is restored if it is clean
+        # and the patch still applies forward, as it did before.
+        untouched = (reverted.returncode != 0 and not leftover
+                     and run_git(top, "apply", "--check", str(patch)).returncode == 0)
+        if (reverted.returncode != 0 and not untouched) or leftover:
             print("RED->GREEN: harness error: the tree was NOT restored. Inspect with "
                   "'git status' and 'git diff' before doing anything else.", file=sys.stderr)
             if leftover:
@@ -142,7 +185,9 @@ def main(argv=None):
         return 2
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--fix", required=True, help="unified diff that fixes the bug")
-    ap.add_argument("--dir", default=".", help="repository root (default: current directory)")
+    ap.add_argument("--dir", default=".", help="folder to run the test command in: the repository's top level or any "
+                    "folder inside it; the patch is always applied from the top level "
+                    "(default: current directory)")
     ap.add_argument("--timeout", type=int, default=600, help="seconds per test run")
     ap.add_argument("--red-pattern", help="regex the failing output must match")
     ap.add_argument("--tail", type=int, default=20, help="output lines to show on failure")

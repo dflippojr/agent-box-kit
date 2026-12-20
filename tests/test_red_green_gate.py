@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from conftest import git, py, run, write
+from conftest import SCRIPTS, git, py, run, write
 
 BUGGY = "def avg(total, n):\n    return total // n\n"
 FIXED = "def avg(total, n):\n    if n == 0:\n        return 0\n    return total // n\n"
@@ -202,3 +202,134 @@ def test_same_size_fix_in_same_timestamp_second(repo, runner, warm_cache, monkey
     assert source.read_text() == buggy
     assert tree_is_clean(repo)
     assert {path: path.read_bytes() for path in repo.rglob("*.pyc")} == cached
+
+
+# --- --dir below the top level: the fix touches files outside it (issue #54) ---
+
+CORE_BUGGY = "VALUE = 1\n"
+CORE_FIXED = "VALUE = 2\n"
+CORE_TEST = ("import os, sys\n"
+             "sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), %r))\n"
+             "import core\n"
+             "assert core.VALUE == 2\n")
+
+
+@pytest.fixture
+def mono(repo):
+    """A repo with lib/core.py committed, a nested pkg/sub folder, and fix.patch for lib/core.py."""
+    write(repo, "lib/core.py", CORE_BUGGY)
+    write(repo, "pkg/sub/README", "package\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "buggy core")
+    write(repo, "lib/core.py", CORE_FIXED)
+    patch = repo.parent / "fix.patch"
+    patch.write_bytes(git(repo, "diff").encode("utf-8"))
+    git(repo, "checkout", "-q", "lib/core.py")
+    return repo, patch
+
+
+# Every --dir position against a fix outside it: the whole patch applies and the verdict is PASS.
+@pytest.mark.parametrize("subdir", [".", "lib", "pkg", "pkg/sub"])
+def test_fix_outside_dir_is_applied_from_the_top_level(mono, subdir):
+    repo, patch = mono
+    run_dir = repo / subdir
+    lib = os.path.relpath(str(repo / "lib"), str(run_dir))
+    write(run_dir, "check_core.py", CORE_TEST % lib)
+    r = py("red_green_gate.py", "--fix", str(patch), "--dir", str(run_dir),
+           "--", sys.executable, "check_core.py")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "RED->GREEN: PASS" in r.stdout
+    assert (repo / "lib" / "core.py").read_text() == CORE_BUGGY
+    assert tree_is_clean(repo)
+
+
+def test_new_file_outside_dir_is_applied_from_the_top_level(repo):
+    write(repo, "pkg/README", "package\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "init")
+    write(repo, "lib/core.py", CORE_FIXED)
+    git(repo, "add", "-N", "lib/core.py")
+    patch = repo.parent / "add.patch"
+    patch.write_bytes(git(repo, "diff").encode("utf-8"))
+    git(repo, "rm", "-q", "--cached", "lib/core.py")
+    (repo / "lib" / "core.py").unlink()
+    write(repo, "pkg/check_core.py", CORE_TEST % os.path.join("..", "lib"))
+    r = py("red_green_gate.py", "--fix", str(patch), "--dir", str(repo / "pkg"),
+           "--", sys.executable, "check_core.py")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "RED->GREEN: PASS" in r.stdout
+    assert not (repo / "lib" / "core.py").exists()
+    assert tree_is_clean(repo)
+
+
+# --- class-level check: a git step that exits 0 having done less than asked is a harness error ---
+
+def _gate_module():
+    sys.path.insert(0, str(SCRIPTS))
+    try:
+        import red_green_gate
+    finally:
+        sys.path.remove(str(SCRIPTS))
+    return red_green_gate
+
+
+def test_skip_detector_reads_gits_real_message(mono):
+    repo, patch = mono
+    rg = _gate_module()
+    proc = rg.run_git(repo / "pkg", "apply", "-v", "--check", str(patch))
+    assert proc.returncode == 0  # git itself reports success: that is the trap
+    assert rg.skipped(proc) == ["lib/core.py"]
+    assert rg.skipped(rg.run_git(repo, "apply", "-v", "--check", str(patch))) == []
+
+
+def test_patch_not_in_the_tree_after_apply_is_a_harness_error(mono):
+    repo, patch = mono
+    rg = _gate_module()
+    top = rg.top_level(repo / "pkg" / "sub")
+    with pytest.raises(rg.HarnessError, match="not fully in the tree"):
+        rg.assert_fully_applied(top, patch)  # git apply "succeeded" but changed nothing
+    git(repo, "apply", str(patch))
+    rg.assert_fully_applied(top, patch)
+    git(repo, "apply", "-R", str(patch))
+
+
+def _git_from_pkg(rg, repo, monkeypatch, which):
+    """Run one kind of git apply call from repo/pkg, as the old gate did: real git, real skip."""
+    real = rg.run_git
+
+    def run_git(root, *args):
+        if args[0] == "apply" and [a for a in args[1:-1]] == which:
+            root = repo / "pkg"
+        return real(root, *args)
+    monkeypatch.setattr(rg, "run_git", run_git)
+
+
+def test_gate_refuses_a_skipped_file_in_preflight(mono, monkeypatch, capsys):
+    repo, patch = mono
+    rg = _gate_module()
+    _git_from_pkg(rg, repo, monkeypatch, ["-v", "--check"])
+    with pytest.raises(rg.HarnessError, match="would skip part of the fix patch: lib/core.py"):
+        rg.gate(repo / "pkg", patch, [sys.executable, "-c", "raise SystemExit(1)"], 60, None, 5)
+    assert tree_is_clean(repo)
+
+
+def test_gate_refuses_an_apply_that_changed_nothing(mono, monkeypatch, capsys):
+    repo, patch = mono
+    rg = _gate_module()
+    _git_from_pkg(rg, repo, monkeypatch, [])  # the plain `git apply PATCH` skips lib/core.py
+    with pytest.raises(rg.HarnessError, match="not fully in the tree"):
+        rg.gate(repo / "pkg", patch, [sys.executable, "-c", "raise SystemExit(1)"], 60, None, 5)
+    out = capsys.readouterr()
+    assert "RED->GREEN: FAIL" not in out.out
+    assert "NOT restored" not in out.err  # the tree was never changed, so say nothing false
+    assert (repo / "lib" / "core.py").read_text() == CORE_BUGGY
+    assert tree_is_clean(repo)
+
+
+@pytest.mark.outside_checkout  # inside a checkout, --dir would resolve to that checkout
+def test_dir_outside_any_repository_is_a_harness_error(tmp_path):
+    patch = write(tmp_path, "fix.patch", "")
+    r = py("red_green_gate.py", "--fix", str(patch), "--dir", str(tmp_path),
+           "--", sys.executable, "-c", "pass")
+    assert r.returncode == 2
+    assert "not a git working tree" in r.stderr
