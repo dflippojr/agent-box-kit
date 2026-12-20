@@ -114,8 +114,16 @@ python scripts/skill_eval.py run --tasks <task set> --a <folder of A> --b <folde
 - Prefer a judge model other than the session model, and keep both fixed across runs you compare.
 - Exit 0: all ran. Exit 1: some sessions or judge calls failed; the report lists them (see
   Failures below). Exit 3: the run stopped early (the cost cap, a session that lowered a hard
-  resource limit of the harness's, or a record that could not be written); the report covers
-  what ran and says why.
+  resource limit of the harness's, a limit lowered between sessions, or a record that could not
+  be written), or `meta.json`, `report.md` or `results.json` could not be written. Each is said on
+  stderr. Where they could be written, the report and `meta.json` cover what ran and say why it
+  stopped; a file written in part is removed.
+- The records (`runs.jsonl`, `judgments.jsonl`) are opened once, before the first session, and
+  every row is written and read back through that handle: a session that makes them read-only or
+  renames them changes neither the rows nor the report, which then says the file was replaced. A
+  row written in part is cut back off. A `runs.jsonl` row that still cannot be written is kept
+  in `meta.json` as `lost_rows` and counted as if it were recorded. A last line with no newline is
+  named in the report and not read.
 - Budgets are whole cents of at least 0.01 USD; anything else (NaN, infinity, zero, 0.026) is
   refused. The amount reserved against `--max-cost-usd` is the amount the CLI is given.
 - `python scripts/skill_eval.py report <out>` rebuilds the report from the records.
@@ -168,12 +176,23 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
   or the file system reports inode 0 so folders cannot be told apart, the record is "workspace
   not checked", infra, never graded passed.
 - The agent runs as the harness's user, so it can lower the harness's own resource limits and
-  make it run out. The harness reads its RLIMIT_NOFILE, RLIMIT_AS, RLIMIT_DATA and RLIMIT_NPROC
-  before the agent starts, again once the session's process group is stopped, and again after
-  grading and the snapshot, before an error there is taken as infra. A limit lower than before
-  fails the session, which counts against its version: every check fails and the record names
-  the limit. A lowered soft limit is put back; a lowered hard limit is not raised, so the run stops
-  (exit 3) and the report says why. None of this exists on Windows.
+  make it, or a later session, run out. The harness reads every limit the platform has (each
+  `RLIMIT_*`) once before the first session. It compares them with that baseline before each
+  session's setup, just before the agent starts, once the session's process group is stopped,
+  after grading and the snapshot (before an error there is taken as infra), and before each
+  record is written.
+  - A limit lower than the baseline after the agent started fails the session, which counts
+    against its version: every check fails and the record names the limit.
+  - One found lower while no session runs is put back. If it is a hard limit, or it made the next
+    session's setup fail, the run stops and says a limit was lowered between sessions; that is
+    not infra, and the session that did not start is named, not recorded.
+  - A lowered soft limit is put back; a lowered hard limit is not raised, so the run stops
+    (exit 3). The report and `meta.json` name the session. When that session ran first in its
+    pair, it still counts against its version, and the judge does not run (the report says so).
+  - The agent, each `exit_zero` command and the judge start with the baseline's limits, as far as
+    the hard limits allow. The harness ignores SIGXCPU while it runs; they start with its default
+    action.
+  - None of this exists on Windows.
 - The isolation is not a filesystem sandbox. A process that leaves the session's process group
   (with `setsid`, say) and changes another run's folder is out of scope: the other run may be
   graded on files it changed, or failed as if it had replaced its own folder.
