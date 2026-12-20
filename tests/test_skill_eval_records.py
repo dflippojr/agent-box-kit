@@ -623,9 +623,12 @@ def test_a_judgments_line_that_cannot_be_read_counts_as_unread(env):
     path = out / "judgments.jsonl"
     lines = path.read_text(encoding="utf-8").splitlines(True)
     path.write_text("".join(lines[:-1]) + "{cut\n", encoding="utf-8")
-    skill_eval.main(["report", str(out)])
+    # The cut line is named in the report, not under Left out, and the exit code follows the
+    # judgments rows read, none of which is unread: 0, as before.
+    assert skill_eval.main(["report", str(out)]) == 0
     got = results(out)
     assert got["verdict"] == "inconclusive" and got["unread_judgments"] == 1, got
+    assert got["judge"]["unread"] == 0 and got["left_out"] == 0, got
 
 
 def test_tally_reads_one_unread_judgment_of_fifteen_as_inconclusive():
@@ -646,3 +649,60 @@ def test_tally_reads_one_unread_judgment_of_fifteen_as_inconclusive():
     # Worse stays worse.
     t = report.tally(same, verdicts(["A"] * 14), ["execution"], judged=True)
     assert t["verdict"] == "worse" and t["unread_judgments"] == 1
+
+
+@needs_handles
+def test_a_judge_folder_out_of_file_handles_reads_inconclusive(env, monkeypatch, capsys):
+    real, calls = skill_eval.iso.run, []
+
+    def run(folder, argv, *a, **k):
+        if "--judge" in argv:
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        return real(folder, argv, *a, **k)
+
+    monkeypatch.setattr(skill_eval.iso, "run", run)
+    code, out = run_to(env, variant(env, "b", GOOD_SKILL), "out-judge-emfile")
+    assert "the judge folder of task widget-1 repeat 1 could not be written or read" in (
+        capsys.readouterr().err)
+    assert meta_of(out)["stopped"] is None
+    assert_unread(out, 1)
+    assert code == 1
+
+
+def render_meta(**extra):
+    meta = {"skill": "s", "a": {"name": "a", "sha": "0"}, "b": {"name": "b", "sha": "1"},
+            "tasks_file": "t.json", "tasks_sha": "2", "n_tasks": 1, "n_near_miss": 0,
+            "dimensions": ["execution"], "profile": "p", "model": None, "judge_model": None,
+            "repeats": 15, "seed": 7, "run_budget": 0.5, "judge_budget": 0.25,
+            "trigger_budget": 0.15, "max_cost": 10.0, "date": "2026-12-20", "judged": True,
+            "no_judge": False, "stopped": None, "stopped_by": None, "replaced": []}
+    meta.update(extra)
+    return meta
+
+
+def verdict_line(text):
+    return [line for line in text.splitlines() if line.startswith("**Verdict:")]
+
+
+def test_render_names_unread_judgments_when_completion_already_made_it_inconclusive():
+    from test_skill_eval import paired_rows
+    rows = paired_rows(b_error=(0, 1, 2))
+    judged = [{"task": "t", "repeat": i, "verdict": None if i == 3 else {
+        "winner": "B", "reason": "", "scores": {"A": {"execution": 3}, "B": {"execution": 5}}}}
+        for i in range(3, 15)]
+    text, t = report.render(render_meta(), rows, judged)
+    assert t["verdict"] == "inconclusive" and t["inconclusive_because"] == "completion"
+    assert t["unread_judgments"] == 1 and t["judged_pairs"] == 12
+    assert verdict_line(text) == [report.VERDICT_TEXT["inconclusive"] + " 1 of the 12 judged "
+                                  "pairs' judgments could not be read as well."]
+
+
+def test_render_keeps_worse_with_unread_judgments():
+    from test_skill_eval import rec, verdicts
+    rows = [rec("t", v, ok=(v == "A"), repeat=i) for i in range(15) for v in "AB"]
+    text, t = report.render(render_meta(), rows, verdicts(["A"] * 14))
+    assert t["verdict"] == "worse" and t["inconclusive_because"] is None
+    assert t["unread_judgments"] == 1
+    assert verdict_line(text) == [report.VERDICT_TEXT["worse"]]
