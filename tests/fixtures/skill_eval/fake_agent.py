@@ -13,8 +13,9 @@ cost instead (for example nan). An installed skill whose text holds LEAVE-LINK m
 also leave a dangling symlink, .#out.txt (an editor lock file), in its working folder, and one
 holding LEAVE-FIFO leaves a named pipe, pipe; DEEP-CHAIN <n> leaves a chain of n folders, each
 named d, with deep.txt at the bottom (one folder at a time, so no recursion in the agent); ODD-NAME
-leaves a file whose name is not valid UTF-8 (the bytes odd-, 0xff, .txt); either way the work is
-done as normal. The skill
+leaves a file whose name is not valid UTF-8 (the bytes odd-, 0xff, .txt); SPARSE <file> <bytes>
+makes that file (out.txt included) that many bytes long without writing them (a sparse file);
+either way the work is done as normal. The skill
 text can also name a path after a keyword: LINK-OUT <file> leaves notes.txt, a link to that file;
 SWAP-FIXTURE <file> replaces README.md with a link to it; SWAP-SRC <folder> replaces the src
 folder with a link to it. After its reply, SWAP-WORK <folder> renames its working folder and
@@ -115,6 +116,9 @@ else:
     if "ODD-NAME" in text:
         with open(b"odd-\xff.txt", "wb") as f:
             f.write(b"odd\n")
+    for path, size in re.findall(r"\bSPARSE (\S+) (\d+)", text):
+        with open(path, "r+b" if os.path.exists(path) else "wb") as f:
+            f.truncate(int(size))
     for word, path in re.findall(r"\b(LINK-OUT|SWAP-FIXTURE|SWAP-SRC) (\S+)", text):
         if word == "LINK-OUT":
             os.symlink(path, "notes.txt")
