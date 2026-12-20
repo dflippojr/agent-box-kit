@@ -10,6 +10,7 @@ so no limit touches pytest; chmod and rename touch only the test's own temp fold
 import errno
 import json
 import os
+import signal
 
 import pytest
 
@@ -84,6 +85,10 @@ def test_a_session_that_renames_the_records_file_is_still_recorded(env, monkeypa
     assert_reads_as(out, want)
     assert "runs.jsonl was replaced during the run" in (out / "report.md").read_text(
         encoding="utf-8")
+    # Rebuilt by name, from the empty file the session left: the report says so as well.
+    skill_eval.main(["report", str(out)])
+    assert "runs.jsonl was replaced during the run" in (out / "report.md").read_text(
+        encoding="utf-8")
 
 
 @needs_handles
@@ -102,6 +107,32 @@ def test_a_session_that_caps_the_harness_file_size_soft_limit_fails_by_name(env)
             assert r["infra"] is False
     assert_reads_as(out_dir, want, keys=("verdict",))
     assert out["code"] == 1
+
+
+@needs_handles
+@needs_prlimit
+def test_a_row_lost_to_the_file_size_hard_limit_is_kept_and_counted(env):
+    # B's fifth session, the last task row: the cap is the size of nine rows, so its own row
+    # does not fit but meta.json and the report do.
+    _, want = control(env, HARMFUL)
+    out_dir = env["tmp"] / "out-fsize-last"
+    counter = env["tmp"] / "b-sessions"
+    b = variant(env, "b", HARMFUL + "NTH 5 %s\nCAP-RECORDS hard 0\n" % counter)
+    out = harness(env, argv=run_argv(env, b, out_dir, "--repeats", "1", "--no-trigger"),
+                  FAKE_OUT=str(out_dir))
+    assert out["code"] == 3, out["stderr"][-2000:]
+    assert len(whole_lines(out_dir / "runs.jsonl")) == 9
+    meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["stopped"].startswith("task widget-5 repeat 1, B: the session lowered the "
+                                      "harness's RLIMIT_FSIZE "), meta["stopped"]
+    assert [(r["task"], r["version"]) for r in meta["lost_rows"]] == [("widget-5", "B")]
+    assert "File too large" in meta["lost_rows"][0]["write_error"]
+    text = (out_dir / "report.md").read_text(encoding="utf-8")
+    failed = text.split("## Failed sessions", 1)[1].split("##", 1)[0]
+    assert "task widget-5 repeat 1, B: the session lowered" in failed
+    assert "its record could not be written" in failed
+    assert_reads_as(out_dir, want, keys=("verdict",))
+    assert "the record of task widget-5 repeat 1, B could not be written" in out["stderr"]
 
 
 @needs_handles
@@ -239,3 +270,21 @@ def test_read_rows_names_a_partial_last_record(tmp_path, data, rows, note):
     notes = []
     assert len(skill_eval.read_rows(path, notes)) == rows
     assert notes == ([] if note is None else ["runs.jsonl " + note])
+
+
+@needs_handles
+@pytest.mark.skipif(not hasattr(signal, "SIGXCPU"), reason="no SIGXCPU here")
+def test_the_harness_ignores_sigxcpu_while_it_runs_and_puts_it_back(env, monkeypatch):
+    before = signal.getsignal(signal.SIGXCPU)
+    seen = []
+    real = skill_eval.runner.harness_limits
+
+    def harness_limits():
+        seen.append(signal.getsignal(signal.SIGXCPU))
+        return real()
+
+    monkeypatch.setattr(skill_eval.runner, "harness_limits", harness_limits)
+    code, _ = run_to(env, env["a"], "out-xcpu", "--no-judge")
+    assert code == 0
+    assert seen and seen[0] == signal.SIG_IGN
+    assert signal.getsignal(signal.SIGXCPU) == before

@@ -43,7 +43,8 @@ Usage:
 Records: runs.jsonl and judgments.jsonl are created in --out before the first session and held
 open. Every row is written with one os.write and read back through that handle, so a session
 that makes either file read-only, or renames it, changes neither what is recorded nor the report
-(which then says the file was replaced). A row written in part is cut back off. A runs.jsonl row
+(which then says the file was replaced; `report` reads by name, so after a rename it rebuilds
+from whatever file now has the name, and says so too). A row written in part is cut back off. A runs.jsonl row
 that still cannot be written is kept in meta.json (lost_rows) and counted as if it were in
 runs.jsonl. A last line with no newline, or a line that is not a record, is named in the report
 and not read. The harness's resource limits are read once, before the first session (runner.py),
@@ -479,7 +480,7 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
             "trigger_budget": args.trigger_budget_usd, "max_cost": args.max_cost_usd,
             "judged": False, "no_judge": bool(args.no_judge),
             "date": args.date or datetime.date.today().isoformat(), "stopped": None,
-            "stopped_by": None, "lost_rows": []}
+            "stopped_by": None, "lost_rows": [], "replaced": []}
     sessions = len(tasks["tasks"]) * args.repeats * 2
     near = 0 if args.no_trigger else len(tasks["near_miss"]) * args.repeats * 2
     judged = 0 if args.no_judge else len(tasks["tasks"]) * args.repeats
@@ -547,6 +548,8 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
             why = "%s (%s)" % (runs.path.name, runs.error)
             with budget.lock:
                 meta["lost_rows"].append(lost(row, runs.error))
+            print("skill-eval: the record of %s could not be written; it is kept in meta.json"
+                  % name, file=sys.stderr)
             stop("the record of %s could not be written to %s" % (name, why))
 
     jobs = []
@@ -619,9 +622,8 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
     records, judged_rows = runs.rows(notes), judgments.rows(notes)
     for log in (runs, judgments):
         if log.replaced(out_fd):
-            notes.append("%s was replaced during the run; this report was made from the file "
-                         "the harness opened, which may now be under another name"
-                         % log.path.name)
+            meta["replaced"].append(log.path.name)
+            notes.append("this report was read from the %s the harness opened" % log.path.name)
     meta_ok = put(out, out_fd, "meta.json", json.dumps(meta, indent=2, sort_keys=True) + "\n")
     if not meta_ok and meta["stopped"]:
         print("skill-eval: the run stopped: %s" % meta["stopped"], file=sys.stderr)

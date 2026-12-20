@@ -120,7 +120,9 @@ python scripts/skill_eval.py run --tasks <task set> --a <folder of A> --b <folde
   stopped; a file written in part is removed.
 - The records (`runs.jsonl`, `judgments.jsonl`) are opened once, before the first session, and
   every row is written and read back through that handle: a session that makes them read-only or
-  renames them changes neither the rows nor the report, which then says the file was replaced. A
+  renames them changes neither the rows nor the report, which then says the file was replaced.
+  `report <out>` reads the files by name, so after a rename it rebuilds from whatever file now
+  has the name, and it says so too. A
   row written in part is cut back off. A `runs.jsonl` row that still cannot be written is kept
   in `meta.json` as `lost_rows` and counted as if it were recorded. A last line with no newline is
   named in the report and not read.

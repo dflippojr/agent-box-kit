@@ -280,8 +280,12 @@ def render(meta, records, judgments, notes=()):
         lines += ["**Partial run: %s.** The numbers below cover only what ran." % meta["stopped"],
                   ""]
         if not meta.get("judged") and not meta.get("no_judge"):
-            lines += ["The judge did not run: the run stopped first, so pairs with a failed "
-                      "session are not scored by rule either.", ""]
+            lines += [("The judge stopped before every pair was judged" if judgments else
+                       "The judge did not run: the run stopped first") + ", so pairs with a "
+                      "failed session are not scored by rule either.", ""]
+    notes = ["%s was replaced during the run: the file under that name is not the one the "
+             "harness wrote, which may now be under another name" % name
+             for name in meta.get("replaced") or []] + list(notes)
     if notes:
         lines += ["Not read from the record files:", ""] + ["- %s." % n for n in notes] + [""]
     lines += [verdict, ""]
