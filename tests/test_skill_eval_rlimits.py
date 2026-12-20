@@ -3,7 +3,7 @@
 grading, or poll() refusing to wait on the session's output. That is the session's doing. The
 harness reads its RLIMIT_NOFILE, RLIMIT_AS, RLIMIT_DATA and RLIMIT_NPROC before the agent starts
 and again afterwards; a lower limit fails the session, named in the record, never infra. A
-lowered soft limit is put back; a lowered hard limit cannot be, so the run stops.
+lowered soft limit is put back; a lowered hard limit is not raised, so the run stops.
 
 Every session that lowers a limit runs in a child Python of its own (the harness), so no limit
 ever touches pytest or the shell: the stand-in agent lowers only the limits of the process named
@@ -174,7 +174,7 @@ def test_a_lowered_hard_limit_fails_the_session_and_says_the_run_must_stop(env):
     out = lowering(env, "b", "LOWER-HARD NOFILE %d" % HARD_NOFILE)
     assert_session_failed(out, "RLIMIT_NOFILE")
     assert "hard" in out["record"]["error"], out["record"]["error"]
-    assert "cannot raise" in out["record"]["stop"], out["record"]
+    assert "does not raise again" in out["record"]["stop"], out["record"]
     assert out["limits"]["RLIMIT_NOFILE"] == [HARD_NOFILE, HARD_NOFILE]
 
 

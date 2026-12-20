@@ -47,8 +47,8 @@ not start, and an unreadable judge reply, are left out); 2 usage error (bad task
 skill folder, budget, unsafe --work-root or --copy-home, --out inside a skill folder); 3 the run
 stopped early (partial report written, naming why): the cost cap left too little for the next
 session, a session lowered a hard resource limit of the harness's, or a record could not be
-written to runs.jsonl or judgments.jsonl (also said on stderr). The verdict is in the report, not the exit
-code.
+written to runs.jsonl or judgments.jsonl (also said on stderr). The verdict is in the report,
+not the exit code.
 """
 import sys
 # Before any other import: box/lib gets no bytecode beside the helpers.

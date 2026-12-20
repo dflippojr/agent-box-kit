@@ -92,8 +92,8 @@ Windows) before the agent starts, and again right after the session's process gr
 and after the reads, before any error there is taken as infra. A soft or hard limit lower than
 before fails the session: every check fails, nothing is shown, and the error names the limit
 ("the session lowered the harness's RLIMIT_NOFILE soft limit"), not infra. Each lowered soft
-limit is put back as far as the hard limit allows. A lowered hard limit cannot be raised again:
-the record's "stop" says so and skill_eval.py stops the run. A limit lowered and put back
+limit is put back as far as the hard limit allows. The harness does not raise a lowered hard
+limit: the record's "stop" says so and skill_eval.py stops the run. A limit lowered and put back
 between two reads is not seen.
 
 The isolation is not a filesystem sandbox. A process the session left that escaped its process
@@ -284,7 +284,7 @@ def limits_lowered(before):
     """(why, hard) when a soft or hard limit in `before` (harness_limits()) is now lower, else
     None. The agent runs as the harness's user, so it can lower them, and the harness would then
     fail as if it had run out: the session failed. `why` names each lowered limit; `hard` is True
-    when a hard limit was lowered, which the harness cannot raise again. Each lowered soft limit
+    when a hard limit was lowered, which the harness does not raise again. Each lowered soft limit
     is put back (setrlimit), as far as the hard limit now allows. Needs no file handle."""
     lowered, hard = [], False
     for name, (soft0, hard0) in sorted(before.items()):
@@ -317,7 +317,7 @@ def limits_failed(record, checks, lowered):
     stops the run, as no later session would have the limits this one started with."""
     why, hard = lowered
     if hard:
-        record["stop"] = "%s, which the harness cannot raise again" % why
+        record["stop"] = "%s, which the harness does not raise again" % why
     return folders_failed(record, checks, why, False)
 
 

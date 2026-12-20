@@ -31,7 +31,8 @@ its reply, LOWER-LIMIT <name> <n> sets that harness limit's soft value to n (nam
 for RLIMIT_NOFILE), and LOWER-HARD <name> <n> sets its hard value to n (and the soft value to n,
 if higher). RESTORE-LIMITS-ON <marker> first starts a detached helper that waits until the folder
 <marker> exists, puts back every limit as it was before the agent lowered it, and then makes the
-folder <marker>.done.
+folder <marker>.done; if the folder does not appear within 10 seconds, it exits and changes
+nothing.
 
 Judge mode (--judge): prefers the output that shows GOOD; when both or neither do, it picks X,
 the position bias a real judge can have, so only the blind order keeps it fair.
@@ -119,8 +120,10 @@ def lower_limits(text):
     for marker in re.findall(r"\bRESTORE-LIMITS-ON (\S+)", text):
         code = ("import json, os, resource, sys, time\n"
                 "pid, marker, before = int(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3])\n"
-                "deadline = time.monotonic() + 30\n"
-                "while not os.path.isdir(marker) and time.monotonic() < deadline:\n"
+                "deadline = time.monotonic() + 10\n"
+                "while not os.path.isdir(marker):\n"
+                "    if time.monotonic() > deadline:\n"
+                "        sys.exit(0)  # never asked: touch nothing\n"
                 "    time.sleep(0.02)\n"
                 "for name, limits in before.items():\n"
                 "    resource.prlimit(pid, getattr(resource, 'RLIMIT_' + name), tuple(limits))\n"

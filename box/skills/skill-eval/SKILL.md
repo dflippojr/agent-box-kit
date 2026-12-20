@@ -172,7 +172,7 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
   before the agent starts, again once the session's process group is stopped, and again after
   grading and the snapshot, before an error there is taken as infra. A limit lower than before
   fails the session, which counts against its version: every check fails and the record names
-  the limit. A lowered soft limit is put back; a lowered hard limit cannot be, so the run stops
+  the limit. A lowered soft limit is put back; a lowered hard limit is not raised, so the run stops
   (exit 3) and the report says why. None of this exists on Windows.
 - The isolation is not a filesystem sandbox. A process that leaves the session's process group
   (with `setsid`, say) and changes another run's folder is out of scope: the other run may be
