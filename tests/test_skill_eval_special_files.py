@@ -179,7 +179,7 @@ def special_entries(work, outside):
         except (OSError, NotImplementedError):
             continue  # no symlinks without privilege on this platform
         want[rel] = "(link, not read)"
-    want.pop("to-dir", None)  # walked as a folder, never followed: nothing under it is shown
+    # "to-dir" is named as a link and never followed: nothing under it is shown
     if HAS_FIFO:
         os.mkfifo(str(work / "pipe"))
         os.mkfifo(str(work / "sub" / "pipe"))

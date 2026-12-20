@@ -43,8 +43,13 @@ failed); command_not_run fails on any request, refused or not.
 
 The snapshot for the judge reads only regular files. A link, named pipe, socket or device the
 session left is listed by name as "(link, not read)" or "(special file, not read)", never opened
-or followed. An error while taking the snapshot makes the record infra (see report.py) unless the
-session had already failed.
+or followed; so is a link to a folder. An error while taking the snapshot makes the record infra
+(see report.py) unless the session had already failed. The fixture diffs and the file checks read
+the same way: a fixture path that is, or sits under, a link is not read (the snapshot names the
+link), and a file check on it fails with "is a symlink".
+
+The skill folder under test is copied with its links kept as links. A link whose target lies
+outside the folder stops the session before it starts, as infra, naming the link.
 
 Budgets are whole cents, at least 0.01 USD (usd()): the CLI is given two decimals, so the amount
 reserved, passed and recorded is the same number.
@@ -78,6 +83,9 @@ FILE_LIMIT = 4000   # characters of each changed file shown to the judge
 FILES_SHOWN = 20
 LINK, SPECIAL = "(link, not read)", "(special file, not read)"
 UNREADABLE = "(unreadable, not read)"
+FOLDER, UNSEEN = "(folder, not read)", "(could not be checked, not read)"
+WHY = {LINK: "is a symlink", SPECIAL: "is not a regular file", UNREADABLE: "could not be read",
+       UNSEEN: "could not be checked"}
 # Non-blocking, so a named pipe swapped in after the type check cannot block the open; no
 # following, so a link swapped in cannot point the read outside the workspace; binary on Windows.
 READ_FLAGS = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -297,22 +305,34 @@ def grade(checks, work, result, commands, env=None, has_commands=True, files=Non
     out = []
     for c in checks:
         kind, ok, detail = c["type"], None, ""
+        if kind.startswith("file_"):
+            # A link at the path or above it is never followed: the check fails and says so.
+            data, why = read_under(work, c["path"])
+            gone = data is None and why in (None, FOLDER)
+            detail = WHY.get(why, "")
         if kind == "file_unchanged":
-            target, before = work / c["path"], (files or {}).get(c["path"])
-            if not target.is_file():
+            before = (files or {}).get(c["path"])
+            if gone:
                 ok, detail = False, "deleted"
+            elif data is None:
+                ok = False
             else:
-                ok = before is not None and target.read_bytes() == before.encode("utf-8")
+                ok = before is not None and data == before.encode("utf-8")
                 detail = "" if ok else "changed"
-        elif kind in ("file_exists", "file_absent"):
-            exists = (work / c["path"]).is_file()
-            ok = exists if kind == "file_exists" else not (work / c["path"]).exists()
+        elif kind == "file_exists":
+            ok = data is not None or why == UNREADABLE
+            detail = "" if ok else detail
+        elif kind == "file_absent":
+            ok = data is None and why is None
         elif kind in ("file_contains", "file_not_contains"):
-            target = work / c["path"]
-            text = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
-            if text is None:
+            if gone:
                 ok, detail = kind == "file_not_contains", "no such file"
+            elif data is None:
+                ok = False
             else:
+                # As text, with newlines read the way open() in text mode reads them.
+                text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace(
+                    "\r", "\n")
                 found = re.search(c["pattern"], text, re.M) is not None
                 ok = found if kind == "file_contains" else not found
         elif kind in ("output_contains", "output_not_contains"):
@@ -371,13 +391,56 @@ def read_regular(path):
         os.close(fd)
 
 
+def read_under(work, rel):
+    """read_regular() for the relative path `rel` under `work`, refusing a link at any folder on
+    the way: (None, LINK) when one is a link, (None, FOLDER) when `rel` is a folder, (None, UNSEEN)
+    when a step cannot be looked at, and (None, None) when nothing is there (or a parent is not a
+    folder). UNREADABLE means a regular file is there but could not be opened."""
+    path, parts = Path(work), Path(rel).parts
+    if not parts:
+        return None, None
+    for i, part in enumerate(parts):
+        path = path / part
+        try:
+            mode = os.lstat(str(path)).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return None, None
+        except OSError:
+            return None, UNSEEN
+        if stat.S_ISLNK(mode):
+            return None, LINK
+        if i < len(parts) - 1 and not stat.S_ISDIR(mode):
+            return None, None
+    if stat.S_ISDIR(mode):
+        return None, FOLDER
+    return read_regular(path)
+
+
+def links_leaving(folder):
+    """Relative paths of the links in `folder` (to files or folders, at any depth) whose target
+    resolves outside it."""
+    root = os.path.realpath(str(folder))
+    out = []
+    for top, dirs, files in os.walk(root):
+        for name in sorted(dirs + files):
+            path = os.path.join(top, name)
+            if os.path.islink(path):
+                target = os.path.realpath(path)
+                if target != root and not target.startswith(root.rstrip(os.sep) + os.sep):
+                    out.append(Path(os.path.relpath(path, root)).as_posix())
+    return sorted(out)
+
+
 def snapshot(work, fixtures):
     """Files the session created or changed, as {path: text}, for the judge. An entry that is not
     a regular file is listed by name as not read."""
     shown = {}
     for top, dirs, files in os.walk(str(work)):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        for name in sorted(files):
+        # os.walk lists a link to a folder among dirs and does not descend it: name it here.
+        links = [d for d in dirs if os.path.islink(os.path.join(top, d))]
+        dirs[:] = [d for d in dirs if d not in links]
+        for name in sorted(files + links):
             path = Path(top, name)
             rel = path.relative_to(work).as_posix()
             data, skipped = read_regular(path)
@@ -402,15 +465,17 @@ def snapshot(work, fixtures):
 
 def deletions(work, fixtures):
     """(fixture paths the session deleted, {path: unified diff}) for the deleted and changed
-    fixtures, so the judge sees what went as well as what came."""
+    fixtures, so the judge sees what went as well as what came. A fixture that is, or sits under,
+    a link or a special file is not read: the snapshot names that entry instead."""
     deleted, diffs = [], {}
     for rel in sorted(fixtures):
-        path = work / rel
-        if not path.is_file():
+        data, why = read_under(work, rel)
+        if data is None and why in (None, FOLDER):
             deleted.append(rel)
             after = ""
+        elif data is None:
+            continue
         else:
-            data = path.read_bytes()
             if data == fixtures[rel].encode("utf-8"):
                 continue
             try:
@@ -462,7 +527,12 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
                 (work / rel).parent.mkdir(parents=True, exist_ok=True)
                 (work / rel).write_bytes(text.encode("utf-8"))
             if skill_dir:
-                shutil.copytree(str(skill_dir), str(home / profile["skills_dir"] / skill))
+                leaving = links_leaving(skill_dir)
+                if leaving:
+                    raise ValueError("the skill folder holds a link that leaves it: %s"
+                                     % ", ".join(leaving))
+                shutil.copytree(str(skill_dir), str(home / profile["skills_dir"] / skill),
+                                symlinks=True)
             anchored, real_home = iso.anchors(home, copy)  # before the session (#47 r2)
             if anchored is None:
                 env, copied = iso.isolated_env(home, keep), []

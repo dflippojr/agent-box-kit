@@ -82,6 +82,8 @@ owner's live data or a real repo. `tasksets/agent-ready.json` is a worked exampl
   count), `command_not_run` (fails on any matching request, refused or not), and `exit_zero` (an
   argv run in the workspace after the session; `{python}` is the running interpreter). Patterns
   are Python regexes, case-sensitive unless they start with `(?i)`. A check may carry a `name`.
+  A file check whose `path` is a link, or sits under one, fails with "is a symlink" and never
+  reads the link's target.
 - Write checks a script can decide and a short rubric for the rest. A check the A version
   already fails tells you about the skill, not the change.
 - Guard what a session could delete or weaken to pass: a `file_unchanged` check on each
@@ -136,7 +138,9 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
 - A session the harness could not start (agent command not found, workspace error), or whose
   workspace it failed to snapshot afterwards, says nothing about the skill. It and its partner
   are left out and listed, as is an unreadable judge reply. The snapshot reads only regular files:
-  a link or special file the session left is listed by name as not read.
+  a link or special file the session left is listed by name as not read. So does the fixture
+  diff. A skill folder holding a link whose target is outside it is not started; each session
+  records the link's name as infra. Links that stay inside are copied as links.
 
 The verdict is **worse** if any signal is worse. Otherwise it is **inconclusive** when completion
 is insufficient (fewer than 80% of the planned pairs completed on both sides) or asymmetric (A and

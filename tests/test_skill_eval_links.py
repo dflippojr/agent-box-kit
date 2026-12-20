@@ -151,3 +151,30 @@ def test_file_checks_on_a_folder_and_a_missing_parent(tmp_path):
         (False, ""), (False, ""), (False, "deleted"), (True, "no such file"), (True, "")]
     deleted, diffs = runner.deletions(tmp_path, fixtures)
     assert deleted == ["dir", "plain/sub.txt"] and sorted(diffs) == ["dir", "plain/sub.txt"]
+
+
+def test_file_checks_under_a_file_or_a_locked_folder(tmp_path):
+    write(tmp_path, "afile.txt", "x\n")
+    locked = write(tmp_path, "locked/inner.txt", "x\n").parent
+    shut = write(tmp_path, "shut.txt", "x\n")
+    os.chmod(str(locked), 0)
+    os.chmod(str(shut), 0)
+    try:
+        try:
+            os.lstat(str(locked / "inner.txt"))
+            open(str(shut), "rb").close()
+            pytest.skip("modes are not enforced here (running as root?)")
+        except OSError:
+            pass
+        checks = [
+            {"type": "file_absent", "path": "afile.txt/sub.txt"},
+            {"type": "file_exists", "path": "locked/inner.txt"},
+            {"type": "file_exists", "path": "shut.txt"},
+            {"type": "file_contains", "path": "shut.txt", "pattern": "x"},
+        ]
+        got = runner.grade(checks, tmp_path, "", [])
+        assert [(g["pass"], g["detail"]) for g in got] == [
+            (True, ""), (False, "could not be checked"), (True, ""), (False, "could not be read")]
+    finally:
+        os.chmod(str(locked), 0o700)
+        os.chmod(str(shut), 0o600)
