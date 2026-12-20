@@ -19,7 +19,16 @@ from conftest import write
 from test_skill_eval import GOOD_SKILL, env, fake_profile, report, run_eval, runner, variant  # noqa: F401
 
 HAS_FIFO = hasattr(os, "mkfifo")
-HAS_UNIX_SOCKET = hasattr(socket, "AF_UNIX")
+HAS_UNIX_SOCKET = os.name == "posix" and hasattr(socket, "AF_UNIX")
+
+
+def can_symlink(tmp_path):
+    try:
+        os.symlink("probe-target", str(tmp_path / "symlink-probe"))
+    except (OSError, NotImplementedError):
+        return False
+    os.unlink(str(tmp_path / "symlink-probe"))
+    return True
 RUN = ("--no-judge", "--no-trigger", "--repeats", "1", "--timeout", "5")
 DEADLINE = 60
 
@@ -45,7 +54,7 @@ def finishes(fn, root, seconds=DEADLINE):
     def target():
         try:
             box["value"] = fn()
-        except BaseException as e:  # reported in the main thread below
+        except Exception as e:  # reported in the main thread below
             box["error"] = e
 
     worker = threading.Thread(target=target, daemon=True)
@@ -72,6 +81,8 @@ def rows(out, version=None):
 # --- end to end with the stand-in CLI -------------------------------------------------------
 
 def test_a_session_that_leaves_a_dangling_symlink_is_graded_on_its_checks(env):
+    if not can_symlink(env["tmp"]):
+        pytest.skip("no symlinks without privilege on this platform")
     b = variant(env, "link", GOOD_SKILL.replace("Write out.txt", "Write out.txt, LEAVE-LINK"))
     code, out = run_eval(env, b, *RUN)
     results = json.loads((out / "results.json").read_text())
@@ -115,6 +126,18 @@ def test_an_error_inside_the_snapshot_is_infra_and_left_out(env, monkeypatch, er
     assert record["cost_usd"] == 0.02  # the agent ran; its spend is still read
     assert [c["pass"] for c in record["checks"]] == [True]
     assert list(env["root"].iterdir()) == []  # the session folder is still deleted
+
+
+def test_a_snapshot_error_does_not_clear_a_session_that_already_failed(env, monkeypatch):
+    def broken(work, fixtures):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(runner, "snapshot", broken)
+    profile, _problems = runner.load_profile(fake_profile(env["tmp"]))
+    record = runner.session(profile, "Make a widget, but SLEEP first.", env["root"],
+                            "widget-maker", env["a"], {}, [], timeout=1)
+    assert record["timed_out"] is True and record["error"] == "timed out after 1s"
+    assert record["infra"] is False and not report.infra(record)  # still counts against it
 
 
 def test_a_snapshot_error_leaves_its_pair_out_of_the_comparison(env, monkeypatch):
@@ -169,6 +192,14 @@ def test_the_snapshot_reads_only_regular_files_and_never_blocks(tmp_path, monkey
     write(work, "real.txt", "real\n")
     write(work, "sub/new.txt", "new\n")
     want = special_entries(work, outside)
+    locked = write(work, "locked.txt", "locked\n")
+    os.chmod(str(locked), 0)
+    try:
+        open(str(locked), "rb").close()
+        os.chmod(str(locked), 0o600)
+        locked.unlink()  # still readable (running as root, or no POSIX modes): nothing to check
+    except OSError:
+        want["locked.txt"] = "(unreadable, not read)"
     sock = None
     if HAS_UNIX_SOCKET:
         monkeypatch.chdir(str(work))  # a relative name keeps under the socket path limit
@@ -180,6 +211,8 @@ def test_the_snapshot_reads_only_regular_files_and_never_blocks(tmp_path, monkey
     finally:
         if sock is not None:
             sock.close()
+        if locked.exists():
+            os.chmod(str(locked), 0o600)  # so the temp dir can be cleaned up
     assert shown == dict(want, **{"real.txt": "real\n", "sub/new.txt": "new\n"})
     assert "OUTSIDE" not in json.dumps(shown)
 

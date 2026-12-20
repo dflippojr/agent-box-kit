@@ -133,8 +133,10 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
   version: not completed, failing every check, and its pair's judge outcome goes to the side
   that completed (two failures tie). The harness cannot tell a skill that hangs the agent from
   an outage, so an outage can make a version read worse; rerun after one.
-- A session the harness could not start (agent command not found, workspace error) says nothing
-  about the skill. It and its partner are left out and listed, as is an unreadable judge reply.
+- A session the harness could not start (agent command not found, workspace error), or whose
+  workspace it failed to snapshot afterwards, says nothing about the skill. It and its partner
+  are left out and listed, as is an unreadable judge reply. The snapshot reads only regular files:
+  a link or special file the session left is listed by name as not read.
 
 The verdict is **worse** if any signal is worse. Otherwise it is **inconclusive** when completion
 is insufficient (fewer than 80% of the planned pairs completed on both sides) or asymmetric (A and
