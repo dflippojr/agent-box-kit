@@ -159,14 +159,20 @@ sessions, checks), `blind.py` (pairing, the random order, the judge's input and 
 | completion | share of task sessions that completed, B minus A | the 95% interval excludes 0 |
 | checks | share of task sessions completing and passing every check, B minus A | the 95% interval excludes 0 |
 | judge | B's share of pairwise outcomes, a tie counting half | the 95% interval excludes one half |
-| trigger | share of right picks (picked on tasks, not on near-misses), B minus A | the 95% interval excludes 0 |
+| trigger | share of right picks (picked on tasks, not on near-misses), over pairs where both sessions completed, B minus A | the 95% interval excludes 0 |
 
-Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
+Failures. Task sessions are compared in pairs (one task, one repeat, A and B), and so are
+near-miss sessions (one prompt, one repeat, A and B):
 
 - A session that failed after the agent started (timed out, crashed, no reply) counts against its
   version: not completed, failing every check, and its pair's judge outcome goes to the side
   that completed (two failures tie). The harness cannot tell a skill that hangs the agent from
   an outage, so an outage can make a version read worse; rerun after one.
+- A failed session, task or near-miss, picked nothing and declined nothing: it and its partner
+  are left out of the trigger counts, so failing on near-miss prompts cannot read as "not
+  picked". The failed session is listed under Failed sessions (exit 1), and the Trigger section
+  says how many near-miss sessions failed per version and how many were left out
+  (`results.json`: `near_miss`).
 - A session the harness could not start (agent command not found, workspace error, an OSError
   starting the agent), or whose workspace it ran out of file handles or memory (EMFILE, ENFILE,
   ENOMEM) grading or taking the snapshot of afterwards, says nothing about the skill. It and its
@@ -222,8 +228,9 @@ Failures. Task sessions are compared in pairs (one task, one repeat, A and B):
 
 The verdict is **worse** if any signal is worse. Otherwise it is **inconclusive** when completion
 is insufficient (fewer than 80% of the planned pairs completed on both sides) or asymmetric (A and
-B completed different numbers of sessions): a version cannot read better or no different by
-failing. Otherwise it is **better** if at least one signal is better, and **no detectable
+B completed different numbers of sessions), and likewise when near-miss sessions are: fewer
+than 80% of the near-miss pairs completed on both sides, or A and B completed different numbers
+of them. A version cannot read better or no different by failing. Otherwise it is **better** if at least one signal is better, and **no detectable
 difference** if none is. A run that stopped before the judge saw every pair (and was not run
 with `--no-judge`) reads **inconclusive** instead of better or no detectable difference: the
 pairs not judged could have read worse. So does a run whose judge saw every pair but left
@@ -233,7 +240,8 @@ instruction file), its reply could not be parsed, its judge folder ran out of fi
 memory, or no `judgments.jsonl` row for the pair could be read. An unread judgment could have
 read worse. Worse stays worse. The verdict line says how many of the judged pairs' judgments
 could not be read; `results.json` holds that count as `unread_judgments` and the reason a run
-is inconclusive as `inconclusive_because` (`completion`, `stopped`, `unread judgments`, or null
+is inconclusive as `inconclusive_because` (`completion`, `near-miss sessions`, `stopped`,
+`unread judgments`, or null
 when it is not); `meta.json` holds `unread_judgments` as the run counted it at its end, which
 `report <out>` does not change. Read it as follows:
 
