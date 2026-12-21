@@ -322,7 +322,7 @@ def check(text):
             out.append("%s: ### Proposed issues missing" % dim)
             continue
         if mark != "★" and not any(d == dim for d, _, _ in filed) and \
-                not re.search(r"^No issue:\s*\S", issues, re.M):
+                not re.search(r"^No issue:[ \t]*\S", issues, re.M):
             out.append("%s: below ★ needs a proposed issue or a `No issue:` line" % dim)
     out += check_proposed(filed)
     if marks and row:
