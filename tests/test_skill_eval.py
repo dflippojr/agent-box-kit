@@ -24,6 +24,12 @@ import report  # noqa: E402
 import runner  # noqa: E402
 import skill_eval  # noqa: E402
 
+# The runner reads a session's workspace only through folder handles. Where the platform has
+# none (Windows), every session is recorded as "workspace not checked", infra, and the readers
+# cannot open a folder: tests that need a graded session or a reader skip there.
+needs_handles = pytest.mark.skipif(not runner.handles_ok(), reason="no folder handles here, so "
+                                   "every session is infra (workspace not checked)")
+
 GOOD_SKILL = """---
 name: widget-maker
 description: Makes widgets. triggers: widget
@@ -163,6 +169,7 @@ def test_argv_adds_the_budget_model_and_allowed_tools(tmp_path):
     assert runner.argv_for(profile, None, 0.25, judge=True)[2:] == ["--budget", "0.25", "--judge"]
 
 
+@needs_handles
 def test_each_check_type_passes_and_fails(tmp_path):
     write(tmp_path, "out.txt", "GOOD line\n")
     checks = [
@@ -189,6 +196,7 @@ def test_each_check_type_passes_and_fails(tmp_path):
     assert unknown[0]["pass"] is None
 
 
+@needs_handles
 def test_snapshot_shows_new_and_changed_files_only(tmp_path):
     fixtures = {"same.txt": "x\n", "changed.txt": "old\n"}
     write(tmp_path, "same.txt", "x\n")
@@ -343,6 +351,7 @@ def test_judge_reply_parsing():
 
 # --- end to end with the stand-in CLI -------------------------------------------------------
 
+@needs_handles
 def test_harmful_change_is_reported_worse(env):
     b = variant(env, "harmful", GOOD_SKILL.replace("Write out.txt", "HARMFUL: skip the work"))
     code, out = run_eval(env, b, "--jobs", "2")
@@ -366,6 +375,7 @@ def test_harmful_change_is_reported_worse(env):
     assert 0 < sum(order) < 15  # B was shown first in some pairs and second in others
 
 
+@needs_handles
 def test_noop_change_is_reported_no_detectable_difference(env):
     b = variant(env, "noop", GOOD_SKILL.replace("\n\n# widget", "\n\n\n# widget") + "\n")
     code, out = run_eval(env, b)
@@ -379,6 +389,7 @@ def test_noop_change_is_reported_no_detectable_difference(env):
     assert "no detectable difference** between A and B at N=3" in (out / "report.md").read_text()
 
 
+@needs_handles
 def test_description_change_that_stops_the_skill_being_picked_is_worse(env):
     b = variant(env, "renamed", GOOD_SKILL.replace("triggers: widget", "triggers: gadget"))
     code, out = run_eval(env, b, "--no-judge")
@@ -407,6 +418,7 @@ def test_sessions_are_isolated_and_cannot_tell_the_versions_apart(env):
     assert list(env["root"].iterdir()) == []  # session folders deleted
 
 
+@needs_handles
 def test_cost_cap_stops_the_run_and_the_report_says_so(env):
     b = variant(env, "same", GOOD_SKILL)
     code, out = run_eval(env, b, "--run-budget-usd", "0.05", "--max-cost-usd", "0.10")
@@ -428,6 +440,7 @@ def test_a_session_with_no_readable_cost_is_charged_its_cap(env, monkeypatch):
         out / "report.md").read_text()
 
 
+@needs_handles
 def test_failed_sessions_count_against_their_version_and_are_listed(env, tmp_path):
     tasks = task_set()
     tasks["tasks"][0]["prompt"] = "Make a widget, then CRASH."
@@ -444,6 +457,7 @@ def test_failed_sessions_count_against_their_version_and_are_listed(env, tmp_pat
     assert results["verdict"] == "no detectable difference"  # 4 of 5 pairs, the same for both
 
 
+@needs_handles
 def test_a_session_that_runs_too_long_is_stopped_and_counted_as_failed(env, tmp_path):
     tasks = task_set()
     tasks["tasks"][2]["prompt"] = "Make a widget, but SLEEP first."
@@ -505,6 +519,7 @@ def test_usage_errors_exit_2(env, capsys):
     assert skill_eval.main(["report", str(env["tmp"])]) == 2
 
 
+@needs_handles
 def test_report_rebuilds_from_the_records(env):
     code, out = run_eval(env, env["a"], "--no-trigger", "--repeats", "1")
     first = (out / "report.md").read_text()
@@ -569,6 +584,7 @@ def test_infrastructure_failures_are_left_out_and_too_many_make_it_inconclusive(
     assert t["verdict"] == "inconclusive"
 
 
+@needs_handles
 def test_a_change_whose_skill_crashes_the_agent_reads_worse_end_to_end(env):
     b = variant(env, "crashing", GOOD_SKILL.replace("Write out.txt", "CRASH"))
     code, out = run_eval(env, b)
@@ -646,6 +662,7 @@ def test_an_executed_failing_test_is_credited_as_run_and_shows_its_outcome():
     assert "`python -m unittest -v`: ran and failed" in text and "FAILED (failures=1)" in text
 
 
+@needs_handles
 def test_deleting_the_test_suite_fails_the_inventory_check_and_the_judge_sees_it(env):
     tasks = json.loads((SKILL / "tasksets" / "agent-ready.json").read_text(encoding="utf-8"))
     fix = next(t for t in tasks["tasks"] if t["id"] == "fix-bug")
@@ -666,6 +683,7 @@ def test_deleting_the_test_suite_fails_the_inventory_check_and_the_judge_sees_it
     assert list(env["root"].iterdir()) == []
 
 
+@needs_handles
 def test_file_unchanged_checks_against_the_fixture(tmp_path):
     fixtures = {"same.txt": "x\n", "edited.txt": "old\n", "gone.txt": "y\n"}
     write(tmp_path, "same.txt", "x\n")
@@ -694,6 +712,7 @@ def test_invalid_budgets_are_refused(env, capsys, amount):
         assert flag in capsys.readouterr().err
 
 
+@needs_handles
 def test_budgets_are_normalized_once_and_used_everywhere(env, tmp_path):
     assert [runner.usd(x) for x in ("0.01", "0.1", "0.50", "10", 0.3, "1e1")] == [
         0.01, 0.1, 0.5, 10.0, 0.3, 10.0]

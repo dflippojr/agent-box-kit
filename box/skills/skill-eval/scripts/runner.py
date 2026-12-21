@@ -41,10 +41,78 @@ Each command in a record has a status: "ran", "failed" (ran, and its result was 
 (refused, never ran) or "no result". command_run counts only commands that ran (or ran and
 failed); command_not_run fails on any request, refused or not.
 
+The run folder and the workspace are opened as folder handles before the session. Every read
+after it goes through those handles, one folder at a time with no link followed: the file
+checks, the snapshot and the fixture diffs. exit_zero starts inside the workspace from its
+handle (fchdir), never by its path. The agent runs in its own process group, killed when it
+returns or times out. The snapshot walks folders without recursion, down to MAX_DEPTH (64)
+levels: a folder below that is named as "(too deep, not read)" and no file check under it passes.
+It holds one handle per level of the path it is on, so at most MAX_DEPTH besides the workspace's.
+A name that is not valid UTF-8 is shown with the bad bytes escaped (\\xff).
+
+Every read is capped by the file's size (fstat) before it starts, and never reads more than one
+byte past the cap. A file check reads up to CHECK_LIMIT (1 MiB): a larger file fails the check
+with "is too large", as a folder too deep does. The snapshot reads up to SNAPSHOT_LIMIT
+(FILE_LIMIT * 4 + 1 bytes, or a fixture's own length if longer) and names a larger file as
+"(too large, not read)"; the fixture diffs name a fixture over CHECK_LIMIT the same way.
+
 The snapshot for the judge reads only regular files. A link, named pipe, socket or device the
 session left is listed by name as "(link, not read)" or "(special file, not read)", never opened
-or followed. An error while taking the snapshot makes the record infra (see report.py) unless the
-session had already failed.
+or followed; so is a link to a folder, and a folder it cannot list is named as "(folder, could
+not be listed)". Only an OSError with errno EMFILE, ENFILE or ENOMEM (no file handle or memory
+left) raised while grading the checks or taking the snapshot, at any open, listing or exit_zero
+start, makes the record infra (see report.py), unless the session had already failed or the
+harness's limits are found lowered (below); after one while grading, every check is undecided.
+Any other error there (MemoryError, ValueError, KeyError, RecursionError, another OSError)
+counts against the version: the check it was grading fails with "grading error: <type>" (every
+check, if it left grade() itself), and one in the snapshot adds a failed check "snapshot" with
+"snapshot error: <type>". Of the agent's own process, only an OSError from starting it (Popen)
+is infra, "could not start"; one while reading its output (communicate()) is the session's,
+"the session's output could not be read". The fixture diffs
+and the file checks read the same way: a fixture path that is, or sits under, a link is not
+read (the snapshot names the link), and a file check on it fails with "is a symlink"; one under
+a folder that cannot be opened fails.
+
+The skill folder under test is copied with its links kept as links. A link whose copy would not
+stay inside the copy (an absolute target, one with a drive or root, a relative one that climbs
+above the folder, or one that resolves outside it) stops the session before it starts, as infra,
+naming the link.
+
+A session that renames its workspace folder, or the run folder above it, and leaves something
+else in its place is caught by comparing the device and inode at each path with the handle's,
+after the session, before each exit_zero, and after the reads, so a process the session left
+running is caught too; a swap after the last comparison changes nothing read, since every read
+went through the handles. Nothing in that place is read, no check passes, and the record's error
+names the folder: the session failed, so a replaced folder counts against its version.
+
+The agent runs as the harness's user, so it can lower the harness's own resource limits
+(prlimit), and the harness, or a later session, would then fail as if it had run out. The limits
+read are every RLIMIT_* the platform has (LIMITS; none on Windows). skill_eval.py reads them once,
+before the first session: the run's baseline (`baseline`; without one, session() reads its own
+when it begins). session() compares the limits with it before the setup and again just before the
+agent starts. A lower one there was lowered while no session ran: a lowered soft limit is put back
+and the session runs; a lowered hard limit, or a lowered limit with the setup failing, gives
+not_started(), a record holding "between", never infra. The limits are compared again right after
+the session's process group is stopped and after the reads, before any error there is taken as
+infra. A soft or hard limit lower than the baseline there fails the session: every check fails,
+nothing is shown, and the error names the limit ("the session lowered the harness's RLIMIT_NOFILE
+soft limit"), not infra. Each lowered soft limit is put back as far as the hard limit allows. The
+harness does not raise a lowered hard limit: the record's "stop" says so and skill_eval.py stops
+the run. The agent starts with the harness's limits just after the check before it starts, with
+no preexec_fn (no Python code runs in its child before exec); each exit_zero command is given
+the baseline's limits (child_start(), as far as the hard limits allow). Both start with
+SIGXCPU's default action: skill_eval.py catches it, and a caught signal is reset on exec. A
+limit lowered and put back between two reads is not seen; one lowered between the last read
+before the agent starts and its start counts as the session's.
+
+The isolation is not a filesystem sandbox. A process the session left that escaped its process
+group (setsid) and changes another run's folder is out of scope: the other run may be graded on
+files it changed, or failed as if it had replaced its own folder.
+
+Where folder handles are missing (handles_ok(): Windows), or the file system reports inode 0,
+the workspace cannot be checked: the record's error is "workspace not checked: work (...)", it
+is infra and its checks are undecided. Both are found before the agent starts, so no session
+runs.
 
 Budgets are whole cents, at least 0.01 USD (usd()): the CLI is given two decimals, so the amount
 reserved, passed and recorded is the same number.
@@ -58,19 +126,28 @@ from pathlib import Path  # noqa: E402
 # box/lib, in the checkout this file sits in, holds the helpers box scripts share (issue #36).
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lib"))
 
+import contextlib  # noqa: E402
 import difflib  # noqa: E402
+import errno  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
+import signal  # noqa: E402
 import stat  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
 from decimal import Decimal, InvalidOperation  # noqa: E402
 
+try:
+    import resource  # noqa: E402
+except ImportError:  # Windows: no resource limits to read
+    resource = None
+
 import isolation as iso  # noqa: E402  box-audit's isolation: empty home, reduced env, safe work root
+import paths  # noqa: E402  link detection and containment, shared with box-audit
 
 PREFIX = "skill-eval-run-"
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".pytest_cache", ".venv"}
@@ -78,10 +155,46 @@ FILE_LIMIT = 4000   # characters of each changed file shown to the judge
 FILES_SHOWN = 20
 LINK, SPECIAL = "(link, not read)", "(special file, not read)"
 UNREADABLE = "(unreadable, not read)"
+FOLDER, UNSEEN = "(folder, not read)", "(could not be checked, not read)"
+UNLISTED = "(folder, could not be listed)"
+TOO_DEEP, TOO_LARGE = "(too deep, not read)", "(too large, not read)"
+MAX_DEPTH = 64  # folder levels below the workspace that are read; see _walk
+CHECK_LIMIT = 1 << 20  # bytes a file check reads; a larger file fails it, "is too large"
+SNAPSHOT_LIMIT = FILE_LIMIT * 4 + 1  # bytes the snapshot reads: FILE_LIMIT characters of UTF-8
+WHY = {LINK: "is a symlink", SPECIAL: "is not a regular file", UNREADABLE: "could not be read",
+       UNSEEN: "could not be checked", TOO_DEEP: "is too deep", TOO_LARGE: "is too large"}
+# The only errors after the session that are the harness's (infra): no file handle or memory
+# left for an open, a listing or a command. Every other error counts against the version.
+HARNESS_ERRNOS = frozenset((errno.EMFILE, errno.ENFILE, errno.ENOMEM))
+
+
+def _platform_limits():
+    """Every RLIMIT_* this platform has, one name per limit (an alias, such as RLIMIT_OFILE for
+    RLIMIT_NOFILE, shares its number and is left out); none on Windows."""
+    names, seen = [], set()
+    for name in sorted(n for n in dir(resource) if n.startswith("RLIMIT_")) if resource else ():
+        if getattr(resource, name) not in seen:
+            seen.add(getattr(resource, name))
+            names.append(name)
+    return tuple(names)
+
+
+# The harness's own limits that a session, running as the same user, can lower (prlimit) to make
+# the harness, or a later session, fail: every one the platform has, read before the run and
+# compared before and after each session.
+LIMITS = _platform_limits()
+LOWERED = "the session lowered the harness's %s"
+BETWEEN = "a limit of the harness's was lowered between sessions (%s)"
+NOT_CHECKED = "workspace not checked: %s (%s)"
+NO_HANDLES = "this platform cannot read a folder through a handle"
+NO_INODE = "the file system reports no inode for it"
 # Non-blocking, so a named pipe swapped in after the type check cannot block the open; no
-# following, so a link swapped in cannot point the read outside the workspace; binary on Windows.
+# following at the last component, where the platform has O_NOFOLLOW (Windows has not; there the
+# session's workspace is not read at all, see handles_ok); binary on Windows. Every open after
+# the session is relative to a folder handle, so no folder on the way is followed either.
 READ_FLAGS = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
               | getattr(os, "O_BINARY", 0))
+DIR_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | paths.DIRECTORY | paths.NOFOLLOW
 OUTPUT_LIMIT = 1500  # characters of each command's output kept, from the end
 EXECUTED = ("ran", "failed")
 CENT = Decimal("0.01")
@@ -161,7 +274,112 @@ def cost_ok(value):
 
 def rel_ok(path):
     p = Path(path)
-    return bool(path) and not p.is_absolute() and ".." not in p.parts and not p.drive
+    return (bool(path) and "\0" not in path and not p.is_absolute() and ".." not in p.parts
+            and not p.drive)
+
+
+def harness_error(e):
+    """True for an OSError with errno EMFILE, ENFILE or ENOMEM (no file handle or memory left).
+    One raised while grading or taking the snapshot makes the record infra, unless the session
+    had already failed or limits_lowered() finds a limit the session lowered. Any other error
+    there counts against the version."""
+    return isinstance(e, OSError) and e.errno in HARNESS_ERRNOS
+
+
+def harness_limits():
+    """{name: (soft, hard)}: the harness's own limits, every one in LIMITS (none on Windows).
+    skill_eval.py reads them once, before the first session: the run's baseline, which
+    limits_lowered() compares with and child_start() gives each exit_zero command."""
+    out = {}
+    for name in LIMITS:
+        which = getattr(resource, name)
+        try:
+            out[name] = resource.getrlimit(which)
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def _amount(value):
+    return math.inf if value == resource.RLIM_INFINITY else value
+
+
+def limits_lowered(before, text=LOWERED):
+    """(why, hard) when a soft or hard limit in `before` (harness_limits()) is now lower, else
+    None. The agent runs as the harness's user, so it can lower them, and the harness would then
+    fail as if it had run out. `why` is `text` naming each lowered limit: LOWERED, the session
+    failed, or BETWEEN, found when no session was running. `hard` is True when a hard limit was
+    lowered, which the harness does not raise again. Each lowered soft limit is put back
+    (setrlimit), as far as the hard limit now allows. Needs no file handle."""
+    lowered, hard = [], False
+    for name, (soft0, hard0) in sorted(before.items()):
+        which = getattr(resource, name)
+        try:
+            soft1, hard1 = resource.getrlimit(which)
+        except (OSError, ValueError):
+            continue
+        low = [kind for kind, now, then in (("soft", soft1, soft0), ("hard", hard1, hard0))
+               if _amount(now) < _amount(then)]
+        if not low:
+            continue
+        hard = hard or "hard" in low
+        lowered.append("%s %s" % (name, "soft and hard limits" if len(low) == 2
+                                  else low[0] + " limit"))
+        if "soft" in low:
+            back = soft0 if _amount(soft0) <= _amount(hard1) else hard1
+            try:
+                resource.setrlimit(which, (back, hard1))
+            except (OSError, ValueError):
+                pass
+    if not lowered:
+        return None
+    return text % ", ".join(lowered), hard
+
+
+def child_start(before):
+    """What exit_zero's preexec_fn runs: it gives the command the limits in `before` (the run's
+    baseline), as far as the hard limits now allow, and SIGXCPU's default action; None when there
+    are none to give (Windows, where preexec_fn does not exist)."""
+    if not before:
+        return None
+
+    def start():
+        for name, (soft, hard) in before.items():
+            which = getattr(resource, name)
+            try:
+                resource.setrlimit(which, (soft, hard))
+            except (OSError, ValueError):
+                with contextlib.suppress(OSError, ValueError):
+                    hard1 = resource.getrlimit(which)[1]
+                    resource.setrlimit(which, (soft if _amount(soft) <= _amount(hard1)
+                                               else hard1, hard1))
+        if hasattr(signal, "SIGXCPU"):
+            signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+    return start
+
+
+def not_started(record, lowered):
+    """The record of a session that did not start because a limit was lowered while no session
+    ran (limits_lowered(..., BETWEEN)): not the session's, and not an outage. It holds "between":
+    skill_eval.py stops the run and does not keep the record."""
+    record.update(error="not started: %s" % lowered[0], infra=False, between=lowered[0])
+    return record
+
+
+def limits_failed(record, checks, lowered):
+    """The record of a session that lowered the harness's limits: it failed, every check fails
+    and the error names the limits. A lowered hard limit also sets record["stop"]: skill_eval.py
+    stops the run, as no later session would have the limits this one started with."""
+    why, hard = lowered
+    if hard:
+        record["stop"] = "%s, which the harness does not raise again" % why
+    return folders_failed(record, checks, why, False)
+
+
+def grading_error(c, e, stage="grading"):
+    """A failed check naming the error that `stage` raised: it counts against the version."""
+    return {"check": check_name(c) if c else stage, "pass": False,
+            "detail": "%s error: %s" % (stage, type(e).__name__)}
 
 
 def argv_for(profile, model=None, budget=None, allow=None, judge=False):
@@ -291,137 +509,544 @@ def read_session(stdout, profile, skill):
     return result, cost, commands, used
 
 
-def grade(checks, work, result, commands, env=None, has_commands=True, files=None):
-    """One {"check", "pass", "detail"} per check. pass is None when it cannot be decided.
-    `commands` are read_commands() entries; `files` are the task's fixtures."""
-    out = []
-    for c in checks:
-        kind, ok, detail = c["type"], None, ""
-        if kind == "file_unchanged":
-            target, before = work / c["path"], (files or {}).get(c["path"])
-            if not target.is_file():
-                ok, detail = False, "deleted"
-            else:
-                ok = before is not None and target.read_bytes() == before.encode("utf-8")
-                detail = "" if ok else "changed"
-        elif kind in ("file_exists", "file_absent"):
-            exists = (work / c["path"]).is_file()
-            ok = exists if kind == "file_exists" else not (work / c["path"]).exists()
-        elif kind in ("file_contains", "file_not_contains"):
-            target = work / c["path"]
-            text = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
-            if text is None:
-                ok, detail = kind == "file_not_contains", "no such file"
-            else:
-                found = re.search(c["pattern"], text, re.M) is not None
-                ok = found if kind == "file_contains" else not found
-        elif kind in ("output_contains", "output_not_contains"):
-            found = re.search(c["pattern"], result or "", re.M) is not None
-            ok = found if kind == "output_contains" else not found
-        elif kind in ("command_run", "command_not_run"):
-            if has_commands:
-                hits = [cmd for cmd in commands if re.search(c["pattern"], cmd["command"])]
-                if kind == "command_run":
-                    ok = any(cmd["status"] in EXECUTED for cmd in hits)
-                    detail = "" if ok or not hits else "requested, never ran: %s" % ", ".join(
-                        sorted({cmd["status"] for cmd in hits}))
-                else:
-                    ok = not hits
-            else:
-                detail = "the profile cannot see commands"
-        elif kind == "exit_zero":
-            argv = [sys.executable if a == "{python}" else a for a in c["command"]]
+def grade(checks, work, result, commands, env=None, has_commands=True, files=None, guard=None,
+          start=None):
+    """One {"check", "pass", "detail"} per check. pass is None when it cannot be decided. An
+    error grading a check fails it ("grading error: ValueError"), except harness_error(), which
+    is raised: the caller makes the record infra.
+    `commands` are read_commands() entries; `files` are the task's fixtures. `work` is a folder
+    handle or a path, opened only when a check needs the workspace. `guard`, when given, returns
+    why the workspace is no longer the session's, or None; exit_zero does not run while it says
+    so. `start`, when given (child_start()), also runs in exit_zero's child before the command."""
+    with contextlib.ExitStack() as stack:
+        top = []
+
+        def folder():
+            if not top:
+                top.append(stack.enter_context(held(work)))
+            return top[0]
+
+        out = []
+        for c in checks:
             try:
-                p = subprocess.run(argv, cwd=str(work), env=env, capture_output=True,
-                                   timeout=int(c.get("timeout", 120)))
+                out.append(_grade_one(c, folder, result, commands, env, has_commands, files,
+                                      guard, start))
+            except Exception as e:  # noqa: BLE001  the version's, unless the harness ran out
+                if harness_error(e):
+                    raise
+                out.append(grading_error(c, e))
+        return out
+
+
+def _grade_one(c, folder, result, commands, env, has_commands, files, guard, start=None):
+    kind, ok, detail = c["type"], None, ""
+    if kind.startswith("file_"):
+        # A link at the path or above it is never followed: the check fails and says so.
+        data, why = read_under(folder(), c["path"])
+        gone = data is None and why in (None, FOLDER)
+        detail = WHY.get(why, "")
+    if kind == "file_unchanged":
+        before = (files or {}).get(c["path"])
+        if gone:
+            ok, detail = False, "deleted"
+        elif data is None:
+            ok = False
+        else:
+            ok = before is not None and data == before.encode("utf-8")
+            detail = "" if ok else "changed"
+    elif kind == "file_exists":
+        ok = data is not None or why == UNREADABLE
+        detail = "" if ok else detail
+    elif kind == "file_absent":
+        ok = data is None and why is None
+    elif kind in ("file_contains", "file_not_contains"):
+        if gone:
+            ok, detail = kind == "file_not_contains", "no such file"
+        elif data is None:
+            ok = False
+        else:
+            # As text, with newlines read the way open() in text mode reads them.
+            text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace(
+                "\r", "\n")
+            found = re.search(c["pattern"], text, re.M) is not None
+            ok = found if kind == "file_contains" else not found
+    elif kind in ("output_contains", "output_not_contains"):
+        found = re.search(c["pattern"], result or "", re.M) is not None
+        ok = found if kind == "output_contains" else not found
+    elif kind in ("command_run", "command_not_run"):
+        if has_commands:
+            hits = [cmd for cmd in commands if re.search(c["pattern"], cmd["command"])]
+            if kind == "command_run":
+                ok = any(cmd["status"] in EXECUTED for cmd in hits)
+                detail = "" if ok or not hits else "requested, never ran: %s" % ", ".join(
+                    sorted({cmd["status"] for cmd in hits}))
+            else:
+                ok = not hits
+        else:
+            detail = "the profile cannot see commands"
+    elif kind == "exit_zero":
+        argv = [sys.executable if a == "{python}" else a for a in c["command"]]
+        moved = guard() if guard else None
+        if moved:
+            ok, detail = False, moved
+        else:
+            fd = folder()
+
+            def enter():
+                # Into the workspace through its handle, never by its path: a folder put in
+                # its place is not where the command runs. With the run's limits (child_start).
+                os.fchdir(fd)
+                if start is not None:
+                    start()
+
+            try:
+                p = subprocess.run(argv, preexec_fn=enter, env=env,
+                                   capture_output=True, timeout=int(c.get("timeout", 120)))
                 ok, detail = p.returncode == 0, "exit %d" % p.returncode
-            except (OSError, subprocess.TimeoutExpired) as e:
+            except (OSError, subprocess.SubprocessError) as e:  # TimeoutExpired too
+                if harness_error(e):
+                    raise
                 ok, detail = False, type(e).__name__
-        out.append({"check": c.get("name") or "%s %s" % (kind, c.get("path") or c.get("pattern")
-                                                          or " ".join(c.get("command", []))),
-                    "pass": ok, "detail": detail})
-    return out
+    return {"check": check_name(c), "pass": ok, "detail": detail}
 
 
-def read_regular(path):
-    """(bytes, None) for a regular file, else (None, why it was not read): a link, a named pipe,
-    a socket or a device is never opened or followed, so a session's leftovers cannot block or
-    fail the snapshot (#67). (None, None) when the entry has gone."""
+def check_name(c):
+    return c.get("name") or "%s %s" % (c["type"], c.get("path") or c.get("pattern")
+                                       or " ".join(c.get("command", [])))
+
+
+def handles_ok():
+    """True where every read after the session can go through folder handles: a folder opened
+    without following a link (O_DIRECTORY, O_NOFOLLOW), entries looked at and opened relative to
+    it, a folder listed from its handle, and a command started inside it (fchdir). Windows has
+    none of these, so there the workspace is not checked and the run is infra."""
+    return bool(paths.DIRECTORY and paths.NOFOLLOW and hasattr(os, "fchdir")
+                and os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
+                and os.listdir in os.supports_fd)
+
+
+def open_folder(name, dir_fd=None, st=None):
+    """A handle for folder `name` (relative to `dir_fd` when given), never through a link. With
+    `st`, the folder opened must be the one that stat described. Raises OSError."""
+    fd = os.open(name, DIR_FLAGS, dir_fd=dir_fd)
     try:
-        mode = os.lstat(str(path)).st_mode
-        if not stat.S_ISREG(mode):
-            return None, LINK if stat.S_ISLNK(mode) else SPECIAL
-        fd = os.open(str(path), READ_FLAGS)
-    except FileNotFoundError:
-        return None, None
+        got = os.fstat(fd)
+        if not stat.S_ISDIR(got.st_mode) or (
+                st is not None and (got.st_dev, got.st_ino) != (st.st_dev, st.st_ino)):
+            raise OSError("%s changed between its look and its open" % name)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+@contextlib.contextmanager
+def held(work):
+    """`work` as a folder handle: a handle is used as given (and left open), a path is opened."""
+    if isinstance(work, int):
+        yield work
+        return
+    fd = open_folder(str(work))
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def identity(fd):
+    """(device, inode) of the folder a handle holds."""
+    st = os.fstat(fd)
+    return st.st_dev, st.st_ino
+
+
+def same_folder(path, before):
+    try:
+        st = os.lstat(str(path))
     except OSError:
-        return None, LINK if os.path.islink(str(path)) else UNREADABLE
+        return False
+    return (not paths.is_link_stat(st) and stat.S_ISDIR(st.st_mode)
+            and (st.st_dev, st.st_ino) == before)
+
+
+def no_inode(root, work, ids):
+    """Before the session: why the folders cannot be told apart (a file system that reports
+    inode 0 for a handle or a path), or None. Afterwards inode 0 at a path is only a mismatch."""
+    for path in (root, work):
+        try:
+            if os.lstat(str(path)).st_ino == 0:
+                return NOT_CHECKED % (work.name, NO_INODE)
+        except OSError:
+            pass
+    if 0 in (ids[0][1], ids[1][1]):
+        return NOT_CHECKED % (work.name, NO_INODE)
+    return None
+
+
+def folder_state(root, work, ids):
+    """(why, False) when the run or workspace folder at its path is no longer the one held open
+    since before the session, else None. A session can rename either and leave a link or
+    another folder in its place: the folder was replaced, its own doing."""
+    if not same_folder(root, ids[0]):
+        return "the run folder was replaced: <run>", False
+    if not same_folder(work, ids[1]):
+        return "the workspace folder was replaced: %s" % work.name, False
+    return None
+
+
+def end_group(proc):
+    """Stop every process left in the session's process group. A process that started its own
+    session escapes this; the readers after the session do not depend on it."""
+    killpg = getattr(os, "killpg", None)
+    if killpg is not None and proc is not None:
+        try:
+            killpg(proc.pid, signal.SIGKILL)
+        except OSError:  # the group has gone, or was never ours
+            pass
+
+
+def remove_run(root, work_root, ids, pin):
+    """Delete the run folder, also when the session renamed it within work_root and left a link
+    or another entry under its name. `pin` holds the folder open, so its inode is not reused."""
+    if ids is not None and ids[0][1] and not same_folder(root, ids[0]):  # no inode: no scan
+        try:
+            if paths.is_link(root) or root.is_file():
+                os.unlink(str(root))
+            for entry in os.listdir(str(work_root)):
+                if same_folder(Path(work_root, entry), ids[0]):
+                    shutil.rmtree(str(Path(work_root, entry)), ignore_errors=True)
+        except OSError:
+            pass
+    shutil.rmtree(str(root), ignore_errors=True)
+    if pin is not None:
+        os.close(pin)
+
+
+def _read_open(fd, limit=CHECK_LIMIT):
+    """The bytes of open file `fd`, which must be a regular file of at most `limit` bytes, then
+    close it. A larger one is TOO_LARGE, by its size before the read or, if it grew since, by
+    the read itself: never more than limit + 1 bytes are read."""
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             return None, SPECIAL
-        chunks = []
-        while True:
-            chunk = os.read(fd, 1 << 16)
+        if st.st_size > limit:
+            return None, TOO_LARGE
+        chunks, left = [], limit + 1
+        while left > 0:
+            chunk = os.read(fd, min(left, 1 << 16))
             if not chunk:
                 return b"".join(chunks), None
             chunks.append(chunk)
-    except OSError:
+            left -= len(chunk)
+        return None, TOO_LARGE
+    except OSError as e:
+        if harness_error(e):
+            raise
         return None, UNREADABLE
     finally:
         os.close(fd)
 
 
-def snapshot(work, fixtures):
-    """Files the session created or changed, as {path: text}, for the judge. An entry that is not
-    a regular file is listed by name as not read."""
-    shown = {}
-    for top, dirs, files in os.walk(str(work)):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        for name in sorted(files):
+def read_regular(path, limit=CHECK_LIMIT):
+    """(bytes, None) for a regular file, else (None, why it was not read): a link, a named pipe,
+    a socket or a device is never opened or followed, so a session's leftovers cannot block or
+    fail the snapshot. (None, None) when the entry has gone. By path: for files read
+    before a session (SKILL.md); the workspace is read through read_at. Over `limit` bytes it is
+    (None, TOO_LARGE)."""
+    try:
+        st = os.lstat(str(path))
+        if paths.is_link_stat(st):  # a symlink, or on Windows any reparse point (a junction)
+            return None, LINK
+        if not stat.S_ISREG(st.st_mode):
+            return None, SPECIAL
+        fd = os.open(str(path), READ_FLAGS)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, LINK if os.path.islink(str(path)) else UNREADABLE
+    return _read_open(fd, limit)
+
+
+def look(dir_fd, name):
+    """lstat of entry `name` in folder handle `dir_fd`."""
+    return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+
+def is_link_at(dir_fd, name):
+    try:
+        return paths.is_link_stat(look(dir_fd, name))
+    except OSError:
+        return False
+
+
+def read_at(dir_fd, name, st, limit=CHECK_LIMIT):
+    """read_regular() for entry `name` of folder handle `dir_fd`, which `st` (its lstat)
+    describes: opened relative to the handle, never following a link. harness_error() is
+    raised."""
+    if paths.is_link_stat(st):
+        return None, LINK
+    if not stat.S_ISREG(st.st_mode):
+        return None, SPECIAL
+    try:
+        fd = os.open(name, READ_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, None
+    except OSError as e:  # a link swapped in since the look is refused by O_NOFOLLOW
+        if harness_error(e):
+            raise
+        return None, LINK if is_link_at(dir_fd, name) else UNREADABLE
+    return _read_open(fd, limit)
+
+
+def read_under(work, rel):
+    """The file at relative path `rel` in workspace `work` (a folder handle or a path), reached
+    one folder at a time from the handle and never through a link: (bytes, None), (None, LINK)
+    when a step is a link, (None, FOLDER) when `rel` is a folder, (None, UNSEEN) when a step
+    cannot be looked at or opened, (None, TOO_DEEP) when it sits in a folder more than MAX_DEPTH
+    levels down (as the snapshot does not read it), (None, TOO_LARGE) for a file over CHECK_LIMIT
+    bytes, and (None, None) when nothing is there (or a parent is not a folder). UNREADABLE means
+    a regular file is there but could not be opened. It holds one handle at a time besides
+    `work`'s. No file handle or memory left (harness_error(), at the copy of `work`'s handle or
+    any open) is the harness's and is raised: the caller makes the record infra."""
+    parts = Path(rel).parts
+    if not parts:
+        return None, None
+    with held(work) as top:
+        fd = None
+        try:
+            fd = os.dup(top)
+            for i, part in enumerate(parts):
+                try:
+                    st = look(fd, part)
+                except (FileNotFoundError, NotADirectoryError):
+                    return None, None
+                except OSError as e:
+                    if harness_error(e):
+                        raise
+                    return None, UNSEEN
+                if paths.is_link_stat(st):
+                    return None, LINK
+                if i == len(parts) - 1:
+                    break
+                if not stat.S_ISDIR(st.st_mode):
+                    return None, None
+                if i >= MAX_DEPTH:
+                    return None, TOO_DEEP
+                try:
+                    nxt = open_folder(part, fd, st)
+                except FileNotFoundError:
+                    return None, None
+                except OSError as e:  # a link swapped in since the look, or no permission
+                    if harness_error(e):
+                        raise
+                    return None, LINK if is_link_at(fd, part) else UNSEEN
+                os.close(fd)
+                fd = nxt
+            if stat.S_ISDIR(st.st_mode):
+                return None, FOLDER
+            return read_at(fd, parts[-1], st)
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
+def links_leaving(folder):
+    """Relative paths of the links in `folder` (to files or folders, at any depth) whose copy
+    would not stay inside the copy: an absolute target, a relative one that climbs above the
+    folder on the way, or one that resolves outside it. An entry that cannot be checked counts
+    as one."""
+    root = Path(folder).resolve()
+    out = []
+    for top, dirs, files in os.walk(str(root)):
+        for name in dirs + files:
             path = Path(top, name)
-            rel = path.relative_to(work).as_posix()
-            data, skipped = read_regular(path)
-            if data is None and skipped is None:
+            try:
+                leaves = paths.is_link(path) and (
+                    climbs(path.parent.relative_to(root), os.readlink(str(path)))
+                    or not paths.inside(path, root))
+            except (OSError, RuntimeError):  # RuntimeError: a link loop, on older Pythons
+                leaves = True
+            if leaves:
+                out.append(path.relative_to(root).as_posix())
+    return sorted(out)
+
+
+def climbs(where, target):
+    """A link at folder `where` (relative to the skill folder) with this target is absolute, or
+    climbs above the skill folder at some step."""
+    # Path.anchor holds a drive, a root or a UNC share: from Python 3.13, Windows reads a target
+    # with a root but no drive (\\docs) as not absolute, yet it still leaves the copy.
+    if Path(target).anchor or os.path.isabs(target) or os.path.splitdrive(target)[0]:
+        return True
+    depth = len(Path(where).parts)
+    for part in Path(target).parts:
+        depth += -1 if part == os.pardir else 0 if part == os.curdir else 1
+        if depth < 0:
+            return True
+    return False
+
+
+def _show(shown, rel, data, why, fixtures):
+    """Add one entry to the snapshot; False once it is full."""
+    if data is None and why is None:
+        return True
+    if data is not None and fixtures.get(rel, None) is not None and fixtures[
+            rel].encode("utf-8") == data:
+        return True
+    if len(shown) >= FILES_SHOWN:
+        shown["..."] = "(more files not shown)"
+        return False
+    if data is None:
+        shown[rel] = why
+        return True
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = "(binary, %d bytes)" % len(data)
+    shown[rel] = text if len(text) <= FILE_LIMIT else text[:FILE_LIMIT] + "\n(cut)"
+    return True
+
+
+def shown_name(name):
+    """A name from a listing as the snapshot shows it: bytes that are not valid UTF-8 escaped
+    (\\xff), so the record and the judge's prompt stay valid text."""
+    return os.fsencode(name).decode("utf-8", "backslashreplace")
+
+
+def _entries(fd, prefix, fixtures, shown, folders):
+    """Show the entries of the folder held by handle `fd` in name order, and add each folder in
+    it, as (name, lstat), to `folders`. Every entry is looked at and opened relative to the
+    handle, never through a link. A file is read up to SNAPSHOT_LIMIT bytes (or a fixture's own
+    length, if longer, so an unchanged fixture is still recognised); a larger one is TOO_LARGE.
+    False once the snapshot is full. A listing error, and harness_error(), are raised."""
+    for name in sorted(os.listdir(fd)):
+        rel = prefix + shown_name(name)
+        try:
+            st = look(fd, name)
+        except FileNotFoundError:
+            continue
+        except OSError as e:  # its folder lets it be listed, not looked at
+            if harness_error(e):
+                raise
+            data, why = None, UNREADABLE
+        else:
+            if stat.S_ISDIR(st.st_mode) and not paths.is_link_stat(st):
+                if name not in SKIP_DIRS:
+                    folders.append((name, st))
                 continue
-            if data is not None and fixtures.get(rel, None) is not None and fixtures[
-                    rel].encode("utf-8") == data:
+            fixture = fixtures.get(rel)
+            limit = max(SNAPSHOT_LIMIT, len(fixture.encode("utf-8")) if fixture else 0)
+            data, why = read_at(fd, name, st, limit)
+        if not _show(shown, rel, data, why, fixtures):
+            return False
+    return True
+
+
+def _walk(top, fixtures, shown):
+    """Snapshot the folder held by handle `top`: its entries in name order, then each folder in
+    it, depth first, in the same order. Iterative, so a deep chain cannot exhaust the stack:
+    folders down to MAX_DEPTH levels below `top` are read, and one below that is named as
+    TOO_DEEP, not opened. It holds at most one handle per level of the path it is on (MAX_DEPTH
+    at most, besides `top`, which the caller owns), never one per folder visited, and closes
+    every handle it opened. A folder below `top` that cannot be listed is named as UNLISTED; an
+    error listing `top`, and harness_error() anywhere, are raised. False once the snapshot is
+    full."""
+    folders = []
+    if not _entries(top, "", fixtures, shown, folders):
+        return False
+    # (the handle opened for this level, None for top; its prefix; its folders not yet walked)
+    stack = [(None, "", iter(folders))]
+    try:
+        while stack:
+            owned, prefix, left = stack[-1]
+            fd = top if owned is None else owned
+            nxt = next(left, None)
+            if nxt is None:
+                stack.pop()
+                if owned is not None:
+                    os.close(owned)
                 continue
-            if len(shown) >= FILES_SHOWN:
-                shown["..."] = "(more files not shown)"
-                return shown
-            if data is None:
-                shown[rel] = skipped
+            name, st = nxt
+            rel = prefix + shown_name(name)
+            if len(stack) > MAX_DEPTH:  # this folder is len(stack) levels below top
+                if not _show(shown, rel, None, TOO_DEEP, fixtures):
+                    return False
                 continue
             try:
-                text = data.decode("utf-8")
-            except UnicodeDecodeError:
-                text = "(binary, %d bytes)" % len(data)
-            shown[rel] = text if len(text) <= FILE_LIMIT else text[:FILE_LIMIT] + "\n(cut)"
+                sub = open_folder(name, fd, st)
+            except FileNotFoundError:
+                continue
+            except OSError as e:  # a link swapped in since the look, or a folder it cannot open
+                if harness_error(e):
+                    raise
+                why = LINK if is_link_at(fd, name) else UNLISTED
+                if not _show(shown, rel, None, why, fixtures):
+                    return False
+                continue
+            inner = []
+            try:
+                more = _entries(sub, rel + "/", fixtures, shown, inner)
+            except OSError as e:  # opened, but cannot be listed
+                os.close(sub)
+                if harness_error(e):
+                    raise
+                if not _show(shown, rel, None, UNLISTED, fixtures):
+                    return False
+                continue
+            except BaseException:
+                os.close(sub)
+                raise
+            stack.append((sub, rel + "/", iter(inner)))
+            if not more:
+                return False
+    finally:
+        for owned, _prefix, _left in stack:
+            if owned is not None:
+                os.close(owned)
+    return True
+
+
+def snapshot(work, fixtures):
+    """Files the session created or changed, as {path: text}, for the judge. `work` is a folder
+    handle or a path. An entry that is not a regular file is listed by name as not read, and so
+    is a folder that cannot be listed."""
+    shown = {}
+    with held(work) as fd:
+        _walk(fd, fixtures, shown)
     return shown
 
 
 def deletions(work, fixtures):
     """(fixture paths the session deleted, {path: unified diff}) for the deleted and changed
-    fixtures, so the judge sees what went as well as what came."""
+    fixtures, so the judge sees what went as well as what came. A fixture that is, or sits under,
+    a link or a special file is not read: the snapshot names that entry instead. One under a
+    folder that cannot be looked into, too deep, or over CHECK_LIMIT bytes is listed here by name
+    as not read."""
     deleted, diffs = [], {}
-    for rel in sorted(fixtures):
-        path = work / rel
-        if not path.is_file():
-            deleted.append(rel)
-            after = ""
-        else:
-            data = path.read_bytes()
-            if data == fixtures[rel].encode("utf-8"):
+    with held(work) as fd:
+        for rel in sorted(fixtures):
+            data, why = read_under(fd, rel)
+            if data is None and why in (None, FOLDER):
+                deleted.append(rel)
+                after = ""
+            elif data is None:
+                if why not in (UNSEEN, TOO_DEEP, TOO_LARGE):
+                    continue  # the snapshot names the link or special file
+                # The snapshot cannot walk into that folder either: say so here.
+                diffs[rel] = why
                 continue
-            try:
-                after = data.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-        if len(diffs) < FILES_SHOWN:
-            diff = "".join(difflib.unified_diff(
-                fixtures[rel].splitlines(True), after.splitlines(True), "before/" + rel,
-                "after/" + rel))
-            diffs[rel] = diff if len(diff) <= FILE_LIMIT else diff[:FILE_LIMIT] + "\n(cut)"
+            else:
+                if data == fixtures[rel].encode("utf-8"):
+                    continue
+                try:
+                    after = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+            if len(diffs) < FILES_SHOWN:
+                diff = "".join(difflib.unified_diff(
+                    fixtures[rel].splitlines(True), after.splitlines(True), "before/" + rel,
+                    "after/" + rel))
+                diffs[rel] = diff if len(diff) <= FILE_LIMIT else diff[:FILE_LIMIT] + "\n(cut)"
     return deleted, diffs
 
 
@@ -430,29 +1055,61 @@ def scrub(text, root):
     if not text:
         return text
     for raw, name in ((root / "work", "."), (root / "home", "~"), (root, "<run>")):
-        for form in {str(raw), str(raw.resolve()), raw.as_posix(), raw.resolve().as_posix()}:
+        try:
+            real = raw.resolve()
+        except (OSError, RuntimeError):  # a link loop the session left; RuntimeError before 3.13
+            real = raw
+        for form in {str(raw), str(real), raw.as_posix(), real.as_posix()}:
             text = text.replace(form, name)
     return text
 
 
+def folders_failed(record, checks, why, infra):
+    """The record of a session whose workspace is not read: every check fails (or, when the
+    workspace could not be checked, is undecided), nothing in it is shown, and the error says
+    why. A replaced folder is the session's own doing and counts against its version; a
+    workspace that could not be checked is infra."""
+    record.update(error=why, infra=infra, files={}, deleted=[], diffs={})
+    record["checks"] = [{"check": check_name(c), "pass": None if infra else False, "detail": why}
+                        for c in checks]
+    return record
+
+
 def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, checks=(),
-            allow=None, model=None, budget=0.5, timeout=600, keep=(), copy=()):
-    """Run one session and return its record. `copy` must already be checked."""
+            allow=None, model=None, budget=0.5, timeout=600, keep=(), copy=(), baseline=None):
+    """Run one session and return its record. `copy` must already be checked. `baseline` is the
+    run's harness_limits(), read before its first session (default: read now). A limit found
+    lower than it before the agent starts was lowered while no session ran: a lowered soft limit
+    is put back and the session runs; a lowered hard limit, or a lowered limit with the setup
+    failing, gives not_started(), never infra."""
     files = files or {}
     record = {"exit": None, "timed_out": False, "seconds": 0.0, "cost_usd": None, "result": None,
               "commands": [], "skill_used": None, "files": {}, "deleted": [], "diffs": {},
               "checks": [], "error": None, "infra": False}
+    limits = harness_limits() if baseline is None else baseline
+
+    def could_not_start(e):
+        lowered = limits_lowered(limits, BETWEEN)
+        if lowered:  # the setup ran out because a limit was lowered: not an outage
+            return not_started(record, lowered)
+        record.update(error="could not start: %s: %s" % (type(e).__name__, e), infra=True)
+        return record
+
+    lowered = limits_lowered(limits, BETWEEN)
+    if lowered and lowered[1]:
+        return not_started(record, lowered)
     try:
         iso.sweep(work_root, max(iso.STALE_SECONDS, 2 * timeout), prefix=PREFIX)
         root = Path(tempfile.mkdtemp(prefix=PREFIX, dir=str(work_root)))
     except OSError as e:
-        record.update(error="could not start: %s: %s" % (type(e).__name__, e), infra=True)
-        return record
-    anchored = real_home = None
+        return could_not_start(e)
+    anchored = real_home = ids = pin = work_fd = None
     try:
         # Until the agent starts, a failure is the harness's (infra): it says nothing about the
-        # skill, and the report leaves it out instead of counting it against a version. So is a
-        # failure of the snapshot after it ends (below).
+        # skill, and the report leaves it out instead of counting it against a version. After it
+        # ends, only no file handle or memory left while grading or taking the snapshot is
+        # (harness_error(), below), unless the session lowered the harness's limits
+        # (limits_lowered()); any other error there counts against the version.
         try:
             (root / iso.OWN_MARK).write_text("made by skill-eval runner.py; deleted when stale\n")
             home, work = root / "home", root / "work"
@@ -462,7 +1119,12 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
                 (work / rel).parent.mkdir(parents=True, exist_ok=True)
                 (work / rel).write_bytes(text.encode("utf-8"))
             if skill_dir:
-                shutil.copytree(str(skill_dir), str(home / profile["skills_dir"] / skill))
+                leaving = links_leaving(skill_dir)
+                if leaving:
+                    raise ValueError("the skill folder holds a link that leaves it: %s"
+                                     % ", ".join(leaving))
+                shutil.copytree(str(skill_dir), str(home / profile["skills_dir"] / skill),
+                                symlinks=True)
             anchored, real_home = iso.anchors(home, copy)  # before the session (#47 r2)
             if anchored is None:
                 env, copied = iso.isolated_env(home, keep), []
@@ -473,44 +1135,125 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
             if not exe:
                 record["error"], record["infra"] = "command not found: %s" % argv[0], True
                 return record
+            if not handles_ok():
+                # Nothing after the session could be read without following a path the session
+                # can change, so no session runs: the harness's limit, not the version's.
+                return folders_failed(record, checks, NOT_CHECKED % (work.name, NO_HANDLES), True)
+            # Held open from here on, so the run folder's inode is not reused, and every read
+            # after the session goes through these handles, never through a path.
+            pin = open_folder(str(root))
+            work_fd = open_folder("work", pin)
+            ids = identity(pin), identity(work_fd)  # compared with the paths after the session
+            why = no_inode(root, work, ids) or (folder_state(root, work, ids) or (None,))[0]
+            if why:
+                return folders_failed(record, checks, why, True)
         except (OSError, ValueError) as e:
-            record.update(error="could not start: %s: %s" % (type(e).__name__, e), infra=True)
-            return record
-        start = time.monotonic()
+            return could_not_start(e)
+        # Once more before the agent starts: from here on a limit lower than `limits` is the
+        # session's (limits_lowered()).
+        lowered = limits_lowered(limits, BETWEEN)
+        if lowered and lowered[1]:
+            return not_started(record, lowered)
+        start, proc, lost, stdout, stderr = time.monotonic(), None, None, b"", b""
         try:
-            p = subprocess.run([exe] + argv[1:], input=prompt.encode("utf-8"), cwd=str(work),
-                               env=env, capture_output=True, timeout=timeout)
-            stdout, record["exit"] = p.stdout, p.returncode
-            stderr = p.stderr
-        except subprocess.TimeoutExpired as e:
-            stdout, stderr, record["timed_out"] = e.stdout or b"", e.stderr or b"", True
-        except OSError as e:
-            record.update(error="could not start: %s: %s" % (type(e).__name__, e), infra=True)
-            return record
+            try:
+                # Its own process group, stopped as soon as the session returns or times out.
+                # It starts with the harness's limits, which the check just above compared
+                # with `limits`, putting back a lowered soft limit; no code runs in the child.
+                proc = subprocess.Popen([exe] + argv[1:], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        cwd=str(work), env=env, start_new_session=True)
+            except OSError as e:  # only the start itself is the harness's
+                return could_not_start(e)
+            try:
+                try:
+                    stdout, stderr = proc.communicate(prompt.encode("utf-8"), timeout=timeout)
+                    record["exit"] = proc.returncode
+                except subprocess.TimeoutExpired:
+                    record["timed_out"] = True
+                    end_group(proc)
+                    proc.kill()
+                    try:
+                        stdout, stderr = proc.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:  # a process outside the group holds a pipe
+                        stdout, stderr = b"", b""
+            except OSError as e:  # the session's: it can lower the limit that poll() needs
+                lost, stdout, stderr = e, b"", b""
+                end_group(proc)
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    proc.kill()
+                    proc.wait(timeout=10)
         finally:
+            end_group(proc)
+            # Before anything below opens a file: a lowered soft limit is put back here.
+            lowered = limits_lowered(limits)
             record["seconds"] = round(time.monotonic() - start, 1)
             for original, dst, before in copied:
                 iso.write_back(original, dst, before, anchored, real_home)
-        text = stdout.decode("utf-8", errors="replace")
+        state = folder_state(root, work, ids)
+        text = (stdout or b"").decode("utf-8", errors="replace")
         result, cost, commands, used = read_session(text, profile, skill or "")
         record.update(result=scrub(result, root), cost_usd=cost, skill_used=used,
                       commands=[dict(c, command=scrub(c["command"], root),
                                      output=scrub(c["output"], root)) for c in commands])
         if record["timed_out"]:
             record["error"] = "timed out after %ss" % timeout
+        elif lost is not None:
+            record["error"] = "the session's output could not be read: %s: %s" % (
+                type(lost).__name__, lost)
         elif result is None:
             record["error"] = "exit %s and no reply: %s" % (
-                record["exit"], stderr.decode("utf-8", errors="replace")[-500:].strip())
-        record["checks"] = grade(checks, work, result, commands, env,
-                                 has_commands=bool(profile.get("commands")), files=files)
+                record["exit"], (stderr or b"").decode("utf-8", errors="replace")[-500:].strip())
+        if lowered:
+            return limits_failed(record, checks, lowered)
+        if state:
+            return folders_failed(record, checks, *state)
+
+        def guard():
+            moved = folder_state(root, work, ids)
+            return moved[0] if moved else None
+
+        failure = None
         try:
-            shown = snapshot(work, files)
-            deleted, diffs = deletions(work, files)
-        except Exception as e:  # noqa: BLE001  any error here is the harness's, never the agent's
-            # The harness failed reading the workspace after a session that otherwise finished:
-            # infra, left out of the comparison. A session that already failed keeps its failure.
+            record["checks"] = grade(checks, work_fd, result, commands, env,
+                                     has_commands=bool(profile.get("commands")), files=files,
+                                     guard=guard, start=child_start(limits))
+        except Exception as e:  # noqa: BLE001  the version's, unless the harness ran out
+            if harness_error(e):  # no handle left, say: no check is decided
+                failure = "grading", e
+                record["checks"] = [{"check": check_name(c), "pass": None,
+                                     "detail": "could not be checked"} for c in checks]
+            else:
+                record["checks"] = [grading_error(c, e) for c in checks] or [
+                    grading_error(None, e)]
+        if failure is None:
+            try:
+                shown = snapshot(work_fd, files)
+                deleted, diffs = deletions(work_fd, files)
+            except Exception as e:  # noqa: BLE001  the version's, unless the harness ran out
+                shown, deleted, diffs = {}, [], {}
+                if harness_error(e):
+                    failure = "snapshot", e
+                else:
+                    record["checks"].append(grading_error(None, e, "snapshot"))
+        # Once more after every read, before an error there is taken as infra: a process the
+        # session left can lower a limit while grading, and that is the session's failure.
+        lowered = limits_lowered(limits)
+        if lowered:
+            return limits_failed(record, checks, lowered)
+        # Once more after every read: they went through the handles, so nothing outside was
+        # read, but a folder swapped meanwhile still fails the session.
+        state = folder_state(root, work, ids)
+        if state:
+            return folders_failed(record, checks, *state)
+        if failure is not None:
+            # The harness ran out of handles or memory reading the workspace after a session that
+            # otherwise finished: infra, left out of the comparison. A session that already
+            # failed keeps its failure.
+            stage, e = failure
             if record["error"] is None:
-                record.update(error="snapshot failed: %s: %s" % (type(e).__name__, e), infra=True)
+                record.update(error="%s failed: %s: %s" % (stage, type(e).__name__, e),
+                              infra=True)
             return record
         record["files"] = {k: scrub(v, root) for k, v in shown.items()}
         record["deleted"] = deleted
@@ -518,4 +1261,6 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
         return record
     finally:
         iso.close(anchored, real_home)
-        shutil.rmtree(str(root), ignore_errors=True)
+        if work_fd is not None:
+            os.close(work_fd)
+        remove_run(root, work_root, ids, pin)
