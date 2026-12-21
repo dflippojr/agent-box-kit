@@ -2,7 +2,10 @@
 JSON-lines events, as a real CLI in print mode does.
 
 Agent mode: the skill is whatever folder sits in $HOME/.fake/skills/. The skill is picked when
-the word after "triggers:" in its SKILL.md appears in the prompt. A picked skill whose text holds
+a word after "triggers:" in its SKILL.md (one word, or several separated by commas) appears in
+the prompt. An installed skill whose text holds FAIL-ON <word> makes the agent exit 3 with no
+reply on a prompt holding that word, and SILENT-ON <word> makes it exit 0 with no output, both
+before it picks anything. A picked skill whose text holds
 HARMFUL makes the agent skip the work and claim it is done, and one holding CRASH makes it exit 3
 with no reply; otherwise the agent writes out.txt,
 runs the tests and says so. A prompt holding CRASH exits 3 with no reply; SLEEP sleeps past the
@@ -139,8 +142,15 @@ if "REMOVE-TESTS" in prompt:
 home = Path(os.environ["HOME"])
 skills = sorted((home / ".fake" / "skills").glob("*/SKILL.md"))
 text = skills[0].read_text(encoding="utf-8") if skills else ""
-m = re.search(r"triggers:\s*(\w+)", text)
-picked = bool(m) and m.group(1).lower() in prompt.lower()
+for word in re.findall(r"\bFAIL-ON (\w+)", text):
+    if word.lower() in prompt.lower():
+        print("boom", file=sys.stderr)
+        sys.exit(3)
+for word in re.findall(r"\bSILENT-ON (\w+)", text):
+    if word.lower() in prompt.lower():
+        sys.exit(0)
+m = re.search(r"triggers:\s*(\w+(?:\s*,\s*\w+)*)", text)
+picked = bool(m) and any(w.strip().lower() in prompt.lower() for w in m.group(1).split(","))
 if picked:
     emit(type="assistant", content=[{"type": "tool", "name": "skill",
                                      "input": {"name": skills[0].parent.name}}])
