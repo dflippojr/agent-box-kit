@@ -512,7 +512,26 @@ def lost(row, why):
     return kept
 
 
+class Refused(Exception):
+    """A run refused before any session starts: `problems` are what run() says on stderr."""
+
+    def __init__(self, problems):
+        super().__init__(problems)
+        self.problems = problems
+
+
 def run(args):
+    """The `run` command. Exit 2 when the run is refused before any session starts (run()
+    says why); otherwise the code of _run(): 0, 1 or 3."""
+    try:
+        return _start(args)
+    except Refused as e:
+        for p in e.problems:
+            print("skill-eval: %s" % p, file=sys.stderr)
+        return 2
+
+
+def _start(args):
     profile, problems = runner.load_profile(args.profile)
     tasks, more = load_tasks(args.tasks, profile)
     problems += more
@@ -548,14 +567,11 @@ def run(args):
         if inside(out, folder):
             problems.append("--out %s is inside the skill folder %s" % (out, folder))
     if problems:
-        for p in problems:
-            print("skill-eval: %s" % p, file=sys.stderr)
-        return 2
+        raise Refused(problems)
     out.mkdir(parents=True, exist_ok=True)
     for name in RUN_FILES:
         if os.path.lexists(str(out / name)):
-            print("skill-eval: %s already holds a run; pass a new --out" % out, file=sys.stderr)
-            return 2
+            raise Refused(["%s already holds a run; pass a new --out" % out])
     runs, judgments = Log(out / "runs.jsonl"), Log(out / "judgments.jsonl")
     ends = {name: Held(out / name) for name in END_FILES}
     held = [runs, judgments] + list(ends.values())
@@ -569,12 +585,11 @@ def run(args):
         for f in held:
             f.open(out_fd)
     except OSError as e:
-        print("skill-eval: could not create the records in %s: %s" % (out, e), file=sys.stderr)
         for f in held:
             f.close()
         if out_fd is not None:
             os.close(out_fd)
-        return 2
+        raise Refused(["could not create the records in %s: %s" % (out, e)])
     # The harness's CPU limit is in the baseline; a session that lowers it fails by name, and
     # the harness does not die of SIGXCPU meanwhile. It is caught, not ignored: a caught signal
     # is reset to its default action when a child starts (exec), so no code runs in the child.
