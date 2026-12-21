@@ -27,6 +27,10 @@ and its length, with CRLF read as LF so a Windows checkout gives the same value.
 `- Standard:` line is optional (audit.py writes it); when present, `check` requires 12 lowercase
 hex digits, and `check` notes `standard: unknown` on stderr when it is absent. It is a content
 hash, so it works from a copied kit as well as a checkout.
+
+The `- Repo:` to `- Standard:` lines are header lines: they are read, and audit.py stamps
+Proven and Standard, only before the card's first `## ` heading outside fenced code, so an
+evidence bullet that starts with the same words is left alone (issue #66).
 """
 import sys
 # Before any other import: box/lib sits in the kit, which may be the audited checkout.

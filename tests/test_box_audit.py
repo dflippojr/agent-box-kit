@@ -2766,3 +2766,24 @@ def test_stamping_header_split_edges(edge):
             "fence\n```\n" in stamped
         assert "→ 8`\n- Proven: 5.0\n- Standard: 0123456789ab\n\n## Summary" in stamped
     assert scorecard.stamp_standard(scorecard.stamp_proven(stamped), "0123456789ab") == stamped
+
+
+@pytest.mark.parametrize("key", scorecard.HEADER + ["Proven", "Standard"])
+def test_header_line_words_in_every_evidence_list_change_no_reader_or_stamp(key):
+    """Class-level check for issue #66: every reader and stamper of a header line reads only the
+    header. A bullet starting `- KEY: ` for any header key, in every dimension's evidence, leaves
+    the check, the Standard value and both stamps exactly as they are without it."""
+    bullet = "- %s: `G ✓ · R ✓ · J ✓ · W ✓ · P ✓ · D ✓ → 9` 9.9 fedcba987654\n" % key
+    base = scorecard.stamp_standard(scorecard.stamp_proven(make_card(
+        ["✓", "~", "✗", "~", "–", "~"])), "0123456789ab")
+    for card in (base, base.replace("- Proven: 5.0\n- Standard: 0123456789ab\n", "")):
+        salted = card.replace("**Verified**\n", "**Verified**\n" + bullet)
+        assert salted.count(bullet) == 5  # every dimension that is not n/a
+        assert scorecard.check(salted) == scorecard.check(card) == []
+        assert scorecard.card_standard(salted) == scorecard.card_standard(card)
+        stamped = scorecard.stamp_standard(scorecard.stamp_proven(salted), "0123456789ab")
+        assert split_body(stamped) == (split_body(base)[0], split_body(salted)[1])
+    no_score = base.replace("**Verified**\n", "**Verified**\n" + bullet).replace(
+        "- Score: ", "- Scored: ", 1)
+    assert scorecard.stamp_standard(scorecard.stamp_proven(no_score), "x") == no_score
+

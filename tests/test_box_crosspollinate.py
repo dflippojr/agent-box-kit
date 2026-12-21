@@ -601,3 +601,17 @@ def test_skill_is_vendor_neutral_and_stdlib_only():
                 assert not re.search(r"\b%s\b" % name, text), (path, name)
     if sys.version_info >= (3, 10):  # scorecard is box/lib's, loaded from the checkout
         assert [p for p in non_stdlib_imports(COMPARE) if "'scorecard'" not in p] == []
+
+
+def test_compare_reads_the_header_score_not_an_evidence_bullet(tmp_path):
+    """Issue #66: a card's evidence bullets that start like header lines are not read as them."""
+    text = ALPHA.read_text(encoding="utf-8")
+    want = compare.read_card(ALPHA)
+    salted = text.replace("**Verified**\n", "**Verified**\n- Score: `G ★ · R ★ · J ★ · W ★ · "
+                          "P ★ · D ★ → 10`\n- Proven: 10.0\n- Standard: fedcba987654\n")
+    assert salted != text
+    path = tmp_path / ALPHA.name
+    path.write_text(salted, encoding="utf-8")
+    card = compare.read_card(path)
+    assert (card["marks"], card["score"], card["proven"], card["standard"]) == \
+        (want["marks"], want["score"], want["proven"], want["standard"])
