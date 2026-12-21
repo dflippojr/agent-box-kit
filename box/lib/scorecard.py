@@ -190,6 +190,15 @@ def check_parts(where, names, positions, dependencies):
     return []
 
 
+def open_decisions(body):
+    """The `Open decisions:` block of an issue body, stripped: the text after the key on its
+    line and every line under it, up to the next part label or the end. None when there is no
+    key. The card check and the filer both read this block, so they cannot disagree (issue #61)."""
+    stop = "|".join(re.escape(p) for p in ISSUE_PARTS)
+    m = re.search(r"^Open decisions:(.*?)(?=^(?:%s)[ \t]*$|\Z)" % stop, body, re.M | re.S)
+    return m.group(1).strip() if m else None
+
+
 def check_issue(dim, title, body):
     out = []
     where = "%s issue %r" % (dim, title)
@@ -197,11 +206,15 @@ def check_issue(dim, title, body):
     labels = [l.strip() for l in m.group(1).split(",")] if m else []
     if not m:
         out.append("%s: no Labels: line" % where)
-    d = re.search(r"^Open decisions:(.*)$", body, re.M)  # group stripped below
-    open_ = not re.match(r"^none\.?$", d.group(1).strip(), re.I) if d else None
-    out += check_labels(where, labels, open_)
-    if not d:
+    decisions = open_decisions(body)
+    open_ = None
+    if decisions is None:
         out.append("%s: no Open decisions: line" % where)
+    elif not decisions:
+        out.append("%s: Open decisions: is empty; write `none` or the questions" % where)
+    else:
+        open_ = not re.match(r"^none\.?$", decisions, re.I)
+    out += check_labels(where, labels, open_)
     positions = [body.find(p) for p in ISSUE_PARTS]
     dep = body[positions[3] + len(ISSUE_PARTS[3]):positions[4]].strip()
     return out + check_parts(where, ISSUE_PARTS, positions, dep)
@@ -309,7 +322,7 @@ def check(text):
             out.append("%s: ### Proposed issues missing" % dim)
             continue
         if mark != "★" and not any(d == dim for d, _, _ in filed) and \
-                not re.search(r"^No issue:\s*\S", issues, re.M):
+                not re.search(r"^No issue:[ \t]*\S", issues, re.M):
             out.append("%s: below ★ needs a proposed issue or a `No issue:` line" % dim)
     out += check_proposed(filed)
     if marks and row:
