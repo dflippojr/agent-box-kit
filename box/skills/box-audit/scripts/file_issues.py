@@ -62,8 +62,8 @@ def proposed(text, source="a box audit"):
     `source` names what proposed them in each body's last line."""
     issues = []
     for dim, title, ibody in scorecard.proposals(text):
-        labels = re.search(r"^Labels:\s*(.+)$", ibody, re.M)
-        decisions = re.search(r"^Open decisions:\s*(.*)$", ibody, re.M)
+        labels = re.search(r"^Labels:[ \t]*(.+)$", ibody, re.M)
+        decisions = scorecard.open_decisions(ibody)
         out = []
         for name in PARTS:
             m = re.search(r"^\*\*%s\*\*\s*$(.*?)(?=^\*\*(%s)\*\*|\Z)" % (
@@ -73,8 +73,8 @@ def proposed(text, source="a box audit"):
                 content = content if content.lower().startswith("dependencies:") \
                     else "Dependencies: none"
             out += ["## %s" % name, content, ""]
-        if decisions and not re.match(r"^none\.?$", decisions.group(1).strip(), re.I):
-            out += ["## Open questions", decisions.group(1).strip(), ""]
+        if decisions and not re.match(r"^none\.?$", decisions, re.I):
+            out += ["## Open questions", decisions, ""]
         out.append("_Proposed by %s (dimension %s)._" % (source, dim))
         issues.append({"dimension": dim, "title": title,
                        "labels": [l.strip() for l in labels.group(1).split(",")]
