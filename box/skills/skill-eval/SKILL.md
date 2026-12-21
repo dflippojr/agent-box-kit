@@ -229,8 +229,8 @@ near-miss sessions (one prompt, one repeat, A and B):
 The verdict is **worse** if any signal is worse. Otherwise it is **inconclusive** when completion
 is insufficient (fewer than 80% of the planned pairs completed on both sides) or asymmetric (A and
 B completed different numbers of sessions), and likewise when near-miss sessions are: fewer
-than 80% of the near-miss pairs completed on both sides, or A and B completed different numbers
-of them. A version cannot read better or no different by failing. Otherwise it is **better** if at least one signal is better, and **no detectable
+than 80% of the near-miss pairs completed on both sides, or A and B failed different numbers of
+them (only where the profile can see which skill was picked). A version cannot read better or no different by failing. Otherwise it is **better** if at least one signal is better, and **no detectable
 difference** if none is. A run that stopped before the judge saw every pair (and was not run
 with `--no-judge`) reads **inconclusive** instead of better or no detectable difference: the
 pairs not judged could have read worse. So does a run whose judge saw every pair but left

@@ -138,3 +138,42 @@ def test_a_profile_that_cannot_see_the_skill_is_not_inconclusive_for_it():
     t = report.tally(rows, [], ["execution"], planned=15)
     assert "trigger" not in t["signals"] and t["near_miss"]["left_out"] == 0
     assert t["verdict"] == "no detectable difference"
+
+
+def test_a_failed_near_miss_session_whose_partner_never_ran_still_counts():
+    # The run stopped (say, at the cost cap) after B's session and before A's partner.
+    rows = [r for r in baseline() if not (r["kind"] == "near_miss" and r["version"] == "A"
+                                          and r["task"] == "near-miss-3" and r["repeat"] == 2)]
+    rows = [dict(r, error="exit 3 and no reply: boom", skill_used=False)
+            if r["kind"] == "near_miss" and r["version"] == "B" and r["task"] == "near-miss-3"
+            and r["repeat"] == 2 else r for r in rows]
+    t = report.tally(rows, [], ["execution"], planned=15)
+    assert t["near_miss"]["A"] == (8, 8) and t["near_miss"]["B"] == (8, 9)
+    assert t["near_miss"]["asymmetric"] and t["verdict"] == "inconclusive"
+
+
+def test_near_miss_failures_do_not_matter_where_the_profile_cannot_see_the_skill():
+    rows = fail([dict(r, skill_used=None) for r in baseline()], "B", "near_miss", 9, None)
+    t = report.tally(rows, [], ["execution"], planned=15)
+    assert not t["near_miss"]["asymmetric"] and not t["near_miss"]["insufficient"]
+    assert t["verdict"] == "no detectable difference" and len(t["failed"]) == 9
+
+
+@needs_handles
+def test_b_failing_some_near_miss_sessions_does_not_read_better(env, tmp_path):
+    tasks = json.loads(env["tasks"].read_text())
+    tasks["near_miss"] = ["Tell me about gadgets.", "Compare gadgets and gizmos.",
+                          "List some gadgets."]
+    path = tmp_path / "some.json"
+    path.write_text(json.dumps(tasks), encoding="utf-8")
+    eager_a(env)
+    b = variant(env, "b", EAGER + "\nFAIL-ON gizmos\n")  # one prompt of three
+    code, out = run_eval(env, b, "--repeats", "3", "--no-judge", tasks=path)
+    assert code == 1
+    results = json.loads((out / "results.json").read_text())
+    assert results["near_miss"]["A"] == [9, 9] and results["near_miss"]["B"] == [6, 9]
+    assert results["trigger"]["A"]["near_miss_picked"] == [6, 6]
+    assert results["trigger"]["B"]["near_miss_picked"] == [6, 6]
+    assert results["signals"]["trigger"]["reading"] == "same"
+    assert results["verdict"] == "inconclusive" and results["failed"] == 3
+    assert results["inconclusive_because"] == "near-miss sessions"

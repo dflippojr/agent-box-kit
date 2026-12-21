@@ -36,11 +36,13 @@ A signal is worse or better only when its whole 95% interval is on one side (of 
 for the judge). The verdict is worse if any signal is worse. Otherwise it is inconclusive when
 completion is insufficient (fewer than MIN_COMPLETE of the planned pairs had both sessions
 complete) or asymmetric (A and B completed different numbers of sessions), and then when
-near-miss sessions are insufficient or asymmetric in the same way (against the near-miss pairs
-seen), and then when unread_judgments is at least one. Otherwise it is better if any signal is
-better, and no detectable difference if none is. render() reads a run that stopped before the judge saw every
-pair (meta.json's stopped, judged false, no_judge false) as inconclusive instead of better or no
-detectable difference. tally()'s inconclusive_because says which rule made it inconclusive:
+near-miss sessions are insufficient (fewer than MIN_COMPLETE of the near-miss pairs seen had
+both sessions complete) or asymmetric (A and B failed different numbers of near-miss sessions,
+a failure whose partner never ran included), where the profile can see which skill was picked,
+and then when unread_judgments is at least one. Otherwise it is better if any signal is
+better, and no detectable difference if none is. render() reads a run that stopped before the
+judge saw every pair (meta.json's stopped, judged false, no_judge false) as inconclusive
+instead of better or no detectable difference. tally()'s inconclusive_because says which rule made it inconclusive:
 "completion", "near-miss sessions", "unread judgments" or (set by render()) "stopped"; None
 otherwise.
 """
@@ -201,16 +203,20 @@ def tally(records, judgments, dimensions, planned=None, judged=None):
     # than worse: a version that fails on near-miss prompts gives the trigger signal fewer
     # chances to see it pick the skill where it should not.
     near = [p for (kind, _, _), p in obs.items() if kind == "near_miss"]
-    near_pairs = [p for p in near if all(v in p and not infra(p[v]) for v in "AB")]
-    near_complete = [p for p in near_pairs if not failed(p["A"]) and not failed(p["B"])]
-    nm = {v: (sum(1 for p in near_pairs if not failed(p[v])), len(near_pairs)) for v in "AB"}
+    near_complete = [p for p in near if all(v in p and not failed(p[v]) for v in "AB")]
+    # Per version over every near-miss session that started, a failure whose partner never ran
+    # included. Only where the profile can see which skill was picked: otherwise the near-miss
+    # sessions feed no signal.
+    seen = any(r.get("skill_used") is not None for r in records)
+    nm = {v: (sum(1 for p in near if v in p and not failed(p[v])),
+              sum(1 for p in near if v in p and not infra(p[v]))) for v in "AB"}
     out["near_miss"] = {
-        "A": nm["A"], "B": nm["B"], "planned": len(near), "complete_pairs": len(near_complete),
+        "A": nm["A"], "B": nm["B"], "pairs": len(near), "complete_pairs": len(near_complete),
         # Near-miss sessions not in the trigger counts because a session of their pair failed,
         # did not run or was not started (infra sessions are listed under Left out as well).
         "left_out": sum(len(p) for p in near) - 2 * len(near_complete),
-        "insufficient": len(near_complete) < MIN_COMPLETE * len(near),
-        "asymmetric": nm["A"][0] != nm["B"][0]}
+        "insufficient": seen and len(near_complete) < MIN_COMPLETE * len(near),
+        "asymmetric": seen and nm["A"][1] - nm["A"][0] != nm["B"][1] - nm["B"][0]}
 
     planned = len(keys) if planned is None else planned
     complete = sum(1 for t, i in pairs if not failed(paired[(t, i, "A")])
@@ -300,7 +306,7 @@ VERDICT_TEXT = {
                "finished (see above), so what ran is too little to call it better or no "
                "different.",
     "near-miss sessions": "**Verdict: inconclusive.** Nothing read worse, but too few near-miss "
-                          "prompts completed on both sides, or A and B completed different "
+                          "prompts completed on both sides, or A and B failed different "
                           "numbers of near-miss sessions, to call it better or no different: a "
                           "failed near-miss session is no pick either way. See Trigger.",
     "unread judgments": "**Verdict: inconclusive.** Nothing read worse, but %d of the %d judged "
@@ -395,7 +401,7 @@ def render(meta, records, judgments, notes=()):
             d, score(t["dims"][d]["A"]), score(t["dims"][d]["B"])))
     c = t["completion"]
     lines += ["", "Completion: %d of %d planned task pairs completed on both sides (a verdict "
-              "other than worse needs %s, and the same number of completed sessions for A and B)."
+              "other than worse needs %s, and the same number of failed sessions for A and B)."
               "%s%s" % (c["complete_pairs"], c["planned"], pct(MIN_COMPLETE),
                         " **Insufficient.**" if c["insufficient"] else "",
                         " **Asymmetric.**" if c["asymmetric"] else "")]
@@ -421,14 +427,14 @@ def render(meta, records, judgments, notes=()):
                   "| Picked on near-miss prompts | %s | %s |" % (
             frac(t["trigger"]["A"]["near_miss_picked"]),
             frac(t["trigger"]["B"]["near_miss_picked"]))]
-    if nm["planned"]:
+    if nm["pairs"]:
         lines.append("| Near-miss sessions failed | %s | %s |" % tuple(
             frac((nm[v][1] - nm[v][0], nm[v][1])) for v in ("A", "B")))
-        lines += ["", "Only pairs (one prompt, one repeat, A and B) where both sessions completed "
-                  "are counted. Near-miss: %d of %d pairs completed on both sides (a verdict other "
-                  "than worse needs %s, and the same number of completed sessions for A and B)."
+        lines += ["", "Only pairs (one prompt, one repeat, A and B) where both sessions "
+                  "completed are counted. Near-miss: %d of %d pairs completed on both sides (a "
+                  "verdict other than worse needs %s, and the same number of failed sessions for A and B)."
                   "%s%s%s" % (
-                      nm["complete_pairs"], nm["planned"], pct(MIN_COMPLETE),
+                      nm["complete_pairs"], nm["pairs"], pct(MIN_COMPLETE),
                       " %d near-miss sessions (each failed one and its partner) are left out of "
                       "the trigger counts." % nm["left_out"] if nm["left_out"] else "",
                       " **Insufficient.**" if nm["insufficient"] else "",
