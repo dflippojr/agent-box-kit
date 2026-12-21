@@ -118,10 +118,15 @@ print(json.dumps(out))
 """
 
 
-def harness(env, expect_ok=True, **args):
-    """Run CHILD as the harness and return what it printed, with its stderr."""
+def harness(env, expect_ok=True, *, measured=True, **args):
+    """Run CHILD as the harness and return what it printed, with its stderr. measured=False
+    runs it without coverage's subprocess hook: for a session that lowers the harness's hard
+    RLIMIT_FSIZE, which coverage could not write its data under when the child exits."""
     args.update(tmp=str(env["tmp"]), root=str(env["root"]))
     child_env = dict(os.environ, HOME=str(env["home"]), PYTHONDONTWRITEBYTECODE="1")
+    if not measured:
+        child_env.pop("COVERAGE_PROCESS_CONFIG", None)
+        child_env.pop("COVERAGE_PROCESS_START", None)
     p = subprocess.run([sys.executable, "-c", CHILD, str(TESTS), str(SCRIPTS), json.dumps(args)],
                        capture_output=True, text=True, env=child_env, timeout=300)
     if expect_ok:

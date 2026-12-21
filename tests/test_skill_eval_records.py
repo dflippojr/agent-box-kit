@@ -120,7 +120,7 @@ def test_a_row_lost_to_the_file_size_hard_limit_is_kept_and_counted(env):
     counter = env["tmp"] / "b-sessions"
     b = variant(env, "b", HARMFUL + "NTH 5 %s\nCAP-RECORDS hard 0\n" % counter)
     out = harness(env, argv=run_argv(env, b, out_dir, "--repeats", "1", "--no-trigger"),
-                  FAKE_OUT=str(out_dir))
+                  FAKE_OUT=str(out_dir), measured=False)
     assert out["code"] == 3, out["stderr"][-2000:]
     assert len(whole_lines(out_dir / "runs.jsonl")) == 9
     meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
@@ -145,7 +145,7 @@ def test_a_session_that_caps_the_harness_file_size_hard_limit_is_named(env):
     counter = env["tmp"] / "b-sessions"
     b = variant(env, "b", HARMFUL + "NTH 1 %s\nCAP-RECORDS hard 0\n" % counter)
     out = harness(env, argv=run_argv(env, b, out_dir, "--repeats", "1", "--no-trigger"),
-                  FAKE_OUT=str(out_dir))
+                  FAKE_OUT=str(out_dir), measured=False)
     assert out["code"] == 3
     assert [(r["task"], r["version"]) for r in whole_lines(out_dir / "runs.jsonl")] == [
         ("widget-1", "A")]
@@ -226,7 +226,7 @@ def test_a_row_cut_short_by_the_file_size_limit_is_cut_back_off(env):
     counter = env["tmp"] / "b-sessions"
     b = variant(env, "b", GOOD_SKILL + "\nNTH 1 %s\nCAP-RECORDS hard 100\n" % counter)
     out = harness(env, argv=run_argv(env, b, out_dir, "--repeats", "1", "--no-trigger"),
-                  FAKE_OUT=str(out_dir))
+                  FAKE_OUT=str(out_dir), measured=False)
     assert out["code"] == 3
     assert [(r["task"], r["version"]) for r in whole_lines(out_dir / "runs.jsonl")] == [
         ("widget-1", "A")]
@@ -239,7 +239,8 @@ def test_a_meta_file_that_cannot_be_written_exits_3_on_stderr(env):
     out_dir = env["tmp"] / "out-fsize-1"
     counter = env["tmp"] / "b-sessions"
     b = variant(env, "b", GOOD_SKILL + "\nNTH 1 %s\nLOWER-HARD FSIZE 1\n" % counter)
-    out = harness(env, argv=run_argv(env, b, out_dir, "--repeats", "1", "--no-trigger"))
+    out = harness(env, argv=run_argv(env, b, out_dir, "--repeats", "1", "--no-trigger"),
+                  measured=False)
     assert out["code"] == 3
     assert "skill-eval: could not write meta.json" in out["stderr"], out["stderr"][-2000:]
     assert "skill-eval: could not write report.md" in out["stderr"]
