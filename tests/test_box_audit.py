@@ -1482,6 +1482,19 @@ def test_card_problems_are_caught(mutate, problem):
     assert any(problem in p for p in problems), problems
 
 
+def test_no_issue_reason_must_be_on_its_line():
+    """`No issue:` with its reason on the next line has no reason: the same newline-crossing
+    capture as issue #61's Open decisions key."""
+    marks = ["✓", "~", "✗", "~", "–", "~"]
+    sections = [dimension(d, m, issues=0 if d == "R" else 1) for d, m in
+                zip(scorecard.DIMENSIONS, marks)]
+    text = make_card(marks, sections=sections)
+    assert scorecard.check(text) == []
+    bad = text.replace("No issue: an external blocker.\n", "No issue:\nan external blocker.\n")
+    assert any("R: below ★ needs a proposed issue" in p for p in scorecard.check(bad)), \
+        scorecard.check(bad)
+
+
 def test_read_only_evidence_cannot_meet_the_bar():
     marks = ["✓", "~", "✗", "~", "–", "~"]
     sections = [dimension("G", "✓", verified=False)] + [
@@ -2423,11 +2436,12 @@ def test_empty_open_decisions_is_refused_and_never_filed_as_a_question(tmp_path)
 
 
 def test_line_anchored_key_captures_do_not_cross_a_newline():
-    """A `^Key:` capture written as `:\\s*(` reads the next line when the key's value is empty
-    (issue #61). Box's scripts capture with `[ \\t]*`, which stays on the key's line. Checked by
-    text, so a new capture of this shape in box/ or agent-ready/scripts/ fails here."""
+    """A `^Key:` written with `:\\s*` reads the next line when the key's value is empty (issue
+    #61: `Open decisions:`, and the `No issue:` check that took the next line's text as its
+    reason). Box's scripts use `[ \\t]*`, which stays on the key's line. Checked by text, so a
+    new `^Key:\\s*` in box/ or agent-ready/scripts/ fails here."""
     root = Path(__file__).resolve().parent.parent
-    shape = re.compile(r"\^[A-Za-z][A-Za-z ]*:\\s\*\(")
+    shape = re.compile(r"\^[A-Za-z][A-Za-z ]*:\\s\*")
     files = sorted((root / "box").rglob("*.py"))
     files += sorted((root / "agent-ready" / "scripts").glob("*.py"))
     hits = [f"{p.relative_to(root)}:{n}" for p in files
