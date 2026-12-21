@@ -2369,6 +2369,73 @@ def test_proposed_issues_become_host_issue_bodies():
     assert "(dimension G)" in body
 
 
+def card_with_decisions(block):
+    """The test card with one more proposed issue, `Pick a store`, whose `Open decisions:` block
+    is `block`: the key's line and any lines under it, as a card writes them."""
+    issue = ISSUE.format(title="Pick a store").replace(
+        "Labels: tier:standard, ready, P1", "Labels: tier:frontier, needs-refinement").replace(
+        "Open decisions: none", block)
+    return make_card(["✓", "~", "✗", "~", "–", "~"]).replace(
+        "## R: Real-thing tests", issue + "\n## R: Real-thing tests")
+
+
+# Issue #61: the filer read only the key's own line, so every later bullet or wrapped line of
+# the block was dropped without a word, and an empty key took the next line as its question.
+@pytest.mark.parametrize("block,questions", [
+    ("Open decisions:\n- Which database, Postgres or SQLite?\n- Who owns the migration?",
+     "- Which database, Postgres or SQLite?\n- Who owns the migration?"),
+    ("Open decisions: Which database, Postgres\nor SQLite, and who pays for it?",
+     "Which database, Postgres\nor SQLite, and who pays for it?"),
+    ("Open decisions: Which database?\n- Who owns the migration?",
+     "Which database?\n- Who owns the migration?"),
+])
+def test_open_decisions_reach_the_filed_issue_whole(block, questions):
+    text = card_with_decisions(block)
+    assert scorecard.check(text) == []
+    body = next(i["body"] for i in file_issues.proposed(text) if i["title"] == "Pick a store")
+    assert "## Open questions\n%s\n" % questions in body, body
+
+
+def test_open_decisions_bullets_reach_the_folder_issue(tmp_path):
+    path = tmp_path / "card.md"
+    path.write_text(card_with_decisions(
+        "Open decisions:\n- Which database, Postgres or SQLite?\n- Who owns the migration?"),
+        encoding="utf-8")
+    folder = tmp_path / "q2"
+    folder.mkdir()
+    r = script("file_issues.py", path, "--folder", folder, "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    filed = [p.read_text(encoding="utf-8") for p in folder.glob("*.md")]
+    assert any("## Open questions\n- Which database, Postgres or SQLite?\n"
+               "- Who owns the migration?\n" in f for f in filed), filed
+
+
+def test_empty_open_decisions_is_refused_and_never_filed_as_a_question(tmp_path):
+    text = card_with_decisions("Open decisions:")
+    assert any("Open decisions" in p and "empty" in p for p in scorecard.check(text))
+    path = tmp_path / "card.md"
+    path.write_text(text, encoding="utf-8")
+    folder = tmp_path / "q2"
+    folder.mkdir()
+    r = script("file_issues.py", path, "--folder", folder, "--apply")
+    assert r.returncode == 1 and "CARD_INVALID" in r.stdout, r.stdout + r.stderr
+    assert not list(folder.glob("*.md"))
+
+
+def test_line_anchored_key_captures_do_not_cross_a_newline():
+    """A `^Key:` capture written as `:\\s*(` reads the next line when the key's value is empty
+    (issue #61). Box's scripts capture with `[ \\t]*`, which stays on the key's line. Checked by
+    text, so a new capture of this shape in box/ or agent-ready/scripts/ fails here."""
+    root = Path(__file__).resolve().parent.parent
+    shape = re.compile(r"\^[A-Za-z][A-Za-z ]*:\\s\*\(")
+    files = sorted((root / "box").rglob("*.py"))
+    files += sorted((root / "agent-ready" / "scripts").glob("*.py"))
+    hits = [f"{p.relative_to(root)}:{n}" for p in files
+            for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
+            if shape.search(line)]
+    assert hits == []
+
+
 FAKE_GH = r'''
 import json, os, re, sys
 args = sys.argv[1:]
