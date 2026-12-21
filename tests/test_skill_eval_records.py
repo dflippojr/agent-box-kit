@@ -487,6 +487,25 @@ def test_an_out_folder_holding_a_run_file_is_refused(env, capsys, name):
     assert sorted(p.name for p in out.iterdir()) == [name]
 
 
+def test_records_that_cannot_be_created_refuse_the_run_with_exit_2(env, capsys, monkeypatch):
+    """A run whose records cannot be created in --out is refused before any session starts:
+    exit 2 through main(), the reason on stderr, and --out left empty."""
+    started = []
+    real = skill_eval.runner.session
+    monkeypatch.setattr(skill_eval.runner, "session",
+                        lambda *a, **k: started.append(a) or real(*a, **k))
+
+    def refuse(self, dir_fd=None):
+        raise OSError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(skill_eval.Held, "open", refuse)
+    code, out = run_to(env, env["a"], "out-no-records", "--no-judge")
+    assert code == 2
+    assert "skill-eval: could not create the records in %s: " % out in capsys.readouterr().err
+    assert started == []
+    assert list(out.iterdir()) == []
+
+
 @needs_handles
 def test_report_keeps_a_file_it_cannot_open(env, capsys):
     code, out = run_to(env, env["a"], "out-keep", "--no-judge")
