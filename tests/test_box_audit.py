@@ -2787,3 +2787,18 @@ def test_header_line_words_in_every_evidence_list_change_no_reader_or_stamp(key)
         "- Score: ", "- Scored: ", 1)
     assert scorecard.stamp_standard(scorecard.stamp_proven(no_score), "x") == no_score
 
+
+
+def test_no_box_script_reads_a_card_header_line_with_a_whole_text_regex():
+    """Source guard for issue #66: a card's header lines are read through scorecard.header_values,
+    which reads only the header. A `^- KEY` regex over the whole card would read an evidence
+    bullet that starts with the same words. audit.py reads `- Remote:` from collect.py's
+    evidence file, not from a card."""
+    allowed = {("skills/box-audit/scripts/audit.py", "^- Remote: ")}
+    pattern = re.compile(r"\^- (?:%s):[ ]?" % "|".join(
+        re.escape(k) for k in scorecard.HEADER + ["Proven", "Standard"]))
+    root = Path(scorecard.__file__).resolve().parents[1]
+    found = {(p.relative_to(root).as_posix(), m.group(0))
+             for p in root.rglob("*.py") for m in pattern.finditer(p.read_text(encoding="utf-8"))}
+    assert found - allowed == set()
+    assert found & allowed == allowed  # the allowance names a reader that still exists
