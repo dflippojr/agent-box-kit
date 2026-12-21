@@ -355,9 +355,11 @@ def test_a_skill_folder_holding_an_absolute_link_to_itself_is_refused(env, outsi
     skill = variant(env, "skill-" + form, GOOD_SKILL + "\nSHOW-HOME\n")
     write(skill, "docs/notes.md", "inner notes\n")
     docs = (skill / "docs").resolve()
+    # The climbing form goes up exactly to the root and back down. One step more is clamped at
+    # the root on POSIX, but on Windows it makes a link that cannot be followed (WinError 4392).
     target = str(docs) if form == "absolute" else os.path.join(
-        *([os.pardir] * len(docs.parts)) + [str(docs.relative_to(docs.anchor))])
-    os.symlink(target, str(skill / "ref"))
+        *([os.pardir] * (len(docs.parent.parts) - 1)) + [str(docs.relative_to(docs.anchor))])
+    os.symlink(target, str(skill / "ref"), target_is_directory=True)
     assert (skill / "ref").resolve() == docs
     before = sorted(p.relative_to(skill).as_posix() for p in skill.rglob("*"))
     record = skill_session(env, skill)
