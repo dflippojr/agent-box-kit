@@ -25,7 +25,6 @@ KIT = Path(__file__).resolve().parents[1]  # box/: lib -> box
 # Paths in the kit, in hashing order. Moving or renaming one changes the value too.
 RUBRIC = ["STANDARD.md", "skills/box-audit/judge-prompt.md", "skills/box-audit/card-format.md",
           "skills/box-audit/scripts/collect.py"]
-STANDARD_LINE = re.compile(r"^- Standard:[^\n]*\n?", re.M)
 
 
 def parse_row(row):
@@ -61,20 +60,53 @@ def proven(marks):
     return "%d.%d" % divmod(tenths, 10)
 
 
-PROVEN = re.compile(r"^- Proven:[^\n]*\n?", re.M)
+def header(text):
+    """(head, rest): the card's header block, the text before its first `## ` heading outside
+    fenced code, and the rest. A card with no such heading is all header. The header lines
+    (`- Score:`, `- Proven:`, `- Standard:` ...) are read and stamped only in the head, so an
+    evidence bullet that starts with the same words is never read, removed or moved (issue #66)."""
+    start = next((at for level, _, at, _ in md.headings(text) if level == 2), len(text))
+    return text[:start], text[start:]
+
+
+def header_values(text, prefix):
+    """The rest of each header line that starts with `prefix` (such as `- Score: `), outside
+    fenced code, in order, without its line ending."""
+    return [line[len(prefix):] for _, _, line, fenced, _ in md.lines(header(text)[0])
+            if not fenced and line.startswith(prefix)]
+
+
+def restamp(text, key, value, anchors):
+    """`text` with one `- key: value` line in its header, right after the first header line
+    that starts with one of `anchors` (tried in order), in place of every `- key:` header line.
+    Unchanged when the header has none of the anchors. Lines in fenced code and everything
+    after the header stay as they are; the new line takes its anchor's line ending."""
+    head, rest = header(text)
+    lines = [(raw, line, fenced) for raw, (_, _, line, fenced, _)
+             in zip(md.raw_lines(head), md.lines(head))]
+    stamp = "- %s:" % key
+    lines = [l for l in lines if l[2] or not l[1].startswith(stamp)]
+    at = next((i for a in anchors for i, (_, line, fenced) in enumerate(lines)
+               if not fenced and line.startswith(a)), None)
+    if at is None:
+        return text
+    raw, line, _ = lines[at]
+    ending = raw[len(line):]
+    out = [l[0] for l in lines]
+    out[at:at + 1] = [line + (ending or "\n"), "%s %s%s" % (stamp, value, ending)]
+    return "".join(out) + rest
 
 
 def stamp_proven(text):
-    """`text` with its `- Proven:` line computed from the score row, right after `- Score:`,
-    replacing any Proven line the judge wrote. Unchanged when the score row is malformed."""
-    score = re.search(r"^- Score: (.*)$", text, re.M)
-    row = ROW.search(score.group(1)) if score else None
+    """`text` with its `- Proven:` header line computed from the score row, right after
+    `- Score:`, replacing any Proven header line the judge wrote. Unchanged when the score row
+    is malformed."""
+    scores = header_values(text, "- Score: ")
+    row = ROW.search(scores[0]) if scores else None
     marks = parse_row(row.group(1)) if row else None
     if not marks:
         return text
-    text = PROVEN.sub("", text)
-    score = re.search(r"^- Score: .*$", text, re.M)
-    return "%s\n- Proven: %s%s" % (text[:score.end()], proven(marks), text[score.end():])
+    return restamp(text, "Proven", proven(marks), ["- Score: "])
 
 
 def standard_hash(kit=KIT, standard_text=None):
@@ -95,19 +127,18 @@ def standard_hash(kit=KIT, standard_text=None):
 
 
 def stamp_standard(text, value):
-    """`text` with one `- Standard: value` line, right after `- Proven:` (or `- Score:`),
-    replacing any Standard line the judge wrote. Unchanged when the card has no Score line."""
-    if not re.search(r"^- Score: .*$", text, re.M):
+    """`text` with one `- Standard: value` header line, right after `- Proven:` (or
+    `- Score:`), replacing any Standard header line the judge wrote. Unchanged when the header
+    has no Score line."""
+    if not header_values(text, "- Score: "):
         return text
-    text = STANDARD_LINE.sub("", text)
-    anchor = re.search(r"^- Proven: .*$", text, re.M) or re.search(r"^- Score: .*$", text, re.M)
-    return "%s\n- Standard: %s%s" % (text[:anchor.end()], value, text[anchor.end():])
+    return restamp(text, "Standard", value, ["- Proven: ", "- Score: "])
 
 
 def card_standard(text):
-    """The card's Standard value, or None when it has no `- Standard:` line."""
-    m = re.search(r"^- Standard: (.*)$", text, re.M)
-    return m.group(1).strip() if m else None
+    """The card's Standard value, or None when its header has no `- Standard:` line."""
+    values = header_values(text, "- Standard: ")
+    return values[0].strip() if values else None
 
 
 DIMENSION_HEADING = re.compile(r"([A-Z]): (.*)$")
@@ -258,18 +289,18 @@ def check(text):
                     if text.strip() else ""):
         out.append("first line must be `# Box audit: <repo> (<YYYY-MM-DD>)`")
     for field in HEADER:
-        if not re.search(r"^- %s: \S" % re.escape(field), text, re.M):
+        if not any(re.match(r"\S", v) for v in header_values(text, "- %s: " % field)):
             out.append("header line `- %s:` missing" % field)
-    score = re.search(r"^- Score: (.*)$", text, re.M)
-    row = ROW.search(score.group(1)) if score else None
+    scores = header_values(text, "- Score: ")
+    row = ROW.search(scores[0]) if scores else None
     marks = parse_row(row.group(1)) if row else None
-    if score and not marks:
+    if scores and not marks:
         out.append("Score must look like `G ✓ · R ~ · J ✗ · W ~ · P – · D ~ → 8`")
-    given = re.search(r"^- Proven: (.*)$", text, re.M)
-    if given and marks and given.group(1).strip() != proven(marks):
+    given = header_values(text, "- Proven: ")
+    if given and marks and given[0].strip() != proven(marks):
         out.append("Proven %s does not follow the standard: the score row gives %s" % (
-            given.group(1).strip(), proven(marks)))
-    standards = re.findall(r"^- Standard:(.*)$", text, re.M)
+            given[0].strip(), proven(marks)))
+    standards = header_values(text, "- Standard:")
     if len(standards) > 1:
         out.append("more than one `- Standard:` line")
     elif standards and not re.match(r"^ [0-9a-f]{12}$", standards[0].rstrip()):

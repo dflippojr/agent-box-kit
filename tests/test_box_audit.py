@@ -2693,3 +2693,112 @@ def test_other_ci_script_lines_are_still_read(tmp_path):
     ctx = {"repo": tmp_path, "files": [".gitlab-ci.yml"], "links": set()}
     lines = [i["claim"] for i in collect.ci_config(ctx)["items"] if ".gitlab-ci.yml" in i["claim"]]
     assert lines == [".gitlab-ci.yml present; script lines: make lint; make test; not an item"]
+
+
+EVIDENCE_BULLETS = "- Proven: the gate blocked PR 3 (link)\n- Standard: CONTRIBUTING requires two reviews\n"
+
+
+def card_with_bullets(marks=("✓", "~", "✗", "~", "–", "~")):
+    """A valid card whose G evidence holds bullets that start like the header stamps (issue #66)."""
+    text = make_card(list(marks))
+    text = text.replace("- API shows it. (api rules)\n", "- API shows it. (api rules)\n" +
+                        EVIDENCE_BULLETS, 1)
+    assert text.count(EVIDENCE_BULLETS) == 1
+    return text
+
+
+def split_body(text):
+    i = text.index("\n## ") + 1
+    return text[:i], text[i:]
+
+
+def test_stamping_keeps_evidence_bullets_that_start_like_the_stamps():
+    """Issue #66: stamping touches only the header block, before the first `## ` section."""
+    card = card_with_bullets()
+    assert not scorecard.check(card)
+    stamped = scorecard.stamp_standard(scorecard.stamp_proven(card), "0123456789ab")
+    head, body = split_body(stamped)
+    assert body == split_body(card)[1]  # every evidence line unchanged and in place
+    assert head.count("- Proven: ") == 1 and head.count("- Standard: ") == 1
+    assert "→ 8`\n- Proven: 5.0\n- Standard: 0123456789ab\n\n" in head
+    assert scorecard.card_standard(stamped) == "0123456789ab" and not scorecard.check(stamped)
+    assert scorecard.stamp_standard(scorecard.stamp_proven(stamped), "0123456789ab") == stamped
+
+
+def test_standard_stamp_stays_in_the_header_when_the_score_row_is_malformed():
+    card = card_with_bullets().replace("→ 8`", "→ eight`")
+    assert scorecard.stamp_proven(card) == card
+    stamped = scorecard.stamp_standard(card, "0123456789ab")
+    head, body = split_body(stamped)
+    assert body == split_body(card)[1]
+    assert "→ eight`\n- Standard: 0123456789ab\n" in head
+
+
+def test_card_readers_ignore_evidence_bullets_that_start_like_the_stamps():
+    card = card_with_bullets()
+    assert scorecard.card_standard(card) is None  # the evidence bullet is not the card's value
+    stamped = scorecard.stamp_proven(card).replace("- Proven: 5.0", "- Proven: 8.0")
+    assert any("Proven 8.0 does not follow" in p for p in scorecard.check(stamped))
+
+
+@pytest.mark.parametrize("edge", ["no_section", "crlf", "fenced_heading"])
+def test_stamping_header_split_edges(edge):
+    card = card_with_bullets()
+    if edge == "no_section":
+        # No `## ` heading: the whole card is the header, so a line is stamped once.
+        card = card[:card.index("\n## ") + 1]
+        stamped = scorecard.stamp_standard(scorecard.stamp_proven(card), "0123456789ab")
+        assert stamped.count("- Proven: ") == 1 and stamped.count("- Standard: ") == 1
+    elif edge == "crlf":
+        card = card.replace("\n", "\r\n")
+        stamped = scorecard.stamp_standard(scorecard.stamp_proven(card), "0123456789ab")
+        assert EVIDENCE_BULLETS.replace("\n", "\r\n") in stamped
+        assert stamped.count("- Proven: ") == 2 and stamped.count("- Standard: ") == 2
+        assert "→ 8`\r\n- Proven: 5.0\r\n- Standard: 0123456789ab\r\n\r\n## Summary" in stamped
+        assert scorecard.card_standard(stamped) == "0123456789ab"
+        assert "\n" not in stamped.replace("\r\n", "")  # one line ending throughout
+    else:
+        # A `## ` line inside fenced code in the header does not end the header.
+        card = card.replace("- Remote: none\n", "- Remote: none\n\n```\n## not a section\n"
+                            "- Standard: inside a fence\n```\n\n", 1)
+        stamped = scorecard.stamp_standard(scorecard.stamp_proven(card), "0123456789ab")
+        assert EVIDENCE_BULLETS in stamped and "```\n## not a section\n- Standard: inside a " \
+            "fence\n```\n" in stamped
+        assert "→ 8`\n- Proven: 5.0\n- Standard: 0123456789ab\n\n## Summary" in stamped
+    assert scorecard.stamp_standard(scorecard.stamp_proven(stamped), "0123456789ab") == stamped
+
+
+@pytest.mark.parametrize("key", scorecard.HEADER + ["Proven", "Standard"])
+def test_header_line_words_in_every_evidence_list_change_no_reader_or_stamp(key):
+    """Class-level check for issue #66: every reader and stamper of a header line reads only the
+    header. A bullet starting `- KEY: ` for any header key, in every dimension's evidence, leaves
+    the check, the Standard value and both stamps exactly as they are without it."""
+    bullet = "- %s: `G ✓ · R ✓ · J ✓ · W ✓ · P ✓ · D ✓ → 9` 9.9 fedcba987654\n" % key
+    base = scorecard.stamp_standard(scorecard.stamp_proven(make_card(
+        ["✓", "~", "✗", "~", "–", "~"])), "0123456789ab")
+    for card in (base, base.replace("- Proven: 5.0\n- Standard: 0123456789ab\n", "")):
+        salted = card.replace("**Verified**\n", "**Verified**\n" + bullet)
+        assert salted.count(bullet) == 5  # every dimension that is not n/a
+        assert scorecard.check(salted) == scorecard.check(card) == []
+        assert scorecard.card_standard(salted) == scorecard.card_standard(card)
+        stamped = scorecard.stamp_standard(scorecard.stamp_proven(salted), "0123456789ab")
+        assert split_body(stamped) == (split_body(base)[0], split_body(salted)[1])
+    no_score = base.replace("**Verified**\n", "**Verified**\n" + bullet).replace(
+        "- Score: ", "- Scored: ", 1)
+    assert scorecard.stamp_standard(scorecard.stamp_proven(no_score), "x") == no_score
+
+
+
+def test_no_box_script_reads_a_card_header_line_with_a_whole_text_regex():
+    """Source guard for issue #66: a card's header lines are read through scorecard.header_values,
+    which reads only the header. A `^- KEY` regex over the whole card would read an evidence
+    bullet that starts with the same words. audit.py reads `- Remote:` from collect.py's
+    evidence file, not from a card."""
+    allowed = {("skills/box-audit/scripts/audit.py", "^- Remote: ")}
+    pattern = re.compile(r"\^- (?:%s):[ ]?" % "|".join(
+        re.escape(k) for k in scorecard.HEADER + ["Proven", "Standard"]))
+    root = Path(scorecard.__file__).resolve().parents[1]
+    found = {(p.relative_to(root).as_posix(), m.group(0))
+             for p in root.rglob("*.py") for m in pattern.finditer(p.read_text(encoding="utf-8"))}
+    assert found - allowed == set()
+    assert found & allowed == allowed  # the allowance names a reader that still exists

@@ -120,7 +120,7 @@ def read_card(path):
     except ValueError:
         raise ValueError("%s: CARD_INVALID\n- date %s in the first line is not a calendar date"
                          % (path, date))
-    row = scorecard.ROW.search(re.search(r"^- Score: (.*)$", text, re.M).group(1))
+    row = scorecard.ROW.search(scorecard.header_values(text, "- Score: ")[0])
     marks = scorecard.parse_row(row.group(1))
     dims = {}
     for dim, _, body in scorecard.sections(text):
