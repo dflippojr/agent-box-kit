@@ -824,7 +824,8 @@ def write_report(out, code=None, meta=None, records=None, judgments=None, notes=
     records = report.with_lost(meta, records)
     text, t = report.render(meta, records, judgments, notes)
     results = {k: t[k] for k in ("verdict", "signals", "completion", "checks", "judge",
-                                 "trigger", "dims", "unread_judgments", "inconclusive_because")}
+                                 "trigger", "near_miss", "dims", "unread_judgments",
+                                 "inconclusive_because")}
     results["tasks"] = t["tasks"]
     results["failed"] = len(t["failed"])
     results["left_out"] = len(t["infra"]) + len(t["unpaired"]) + t["judge"]["unread"]

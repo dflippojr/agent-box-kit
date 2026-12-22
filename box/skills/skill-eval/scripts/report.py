@@ -27,16 +27,24 @@ Four signals compare version B (the change) with version A (the current skill):
   checks      share of task sessions passing every deterministic check, B minus A, Newcombe
   judge       B's share of pairwise outcomes, a tie counting half, with a Wilson score interval
   trigger     share of trigger observations that were right (picked on a task prompt, not
-              picked on a near-miss prompt), B minus A, Newcombe
+              picked on a near-miss prompt), B minus A, Newcombe. Observations are paired too
+              (one prompt, one repeat, A and B) and a pair counts only when both sessions
+              completed: a failed session picked nothing and declined nothing, and counted as
+              "not picked" it read right on a near-miss prompt (#68). tally()'s near_miss says
+              how many near-miss sessions completed per version and how many were left out.
 A signal is worse or better only when its whole 95% interval is on one side (of 0, or of a half
 for the judge). The verdict is worse if any signal is worse. Otherwise it is inconclusive when
 completion is insufficient (fewer than MIN_COMPLETE of the planned pairs had both sessions
 complete) or asymmetric (A and B completed different numbers of sessions), and then when
-unread_judgments is at least one. Otherwise it is better if any signal is better, and no
-detectable difference if none is. render() reads a run that stopped before the judge saw every
-pair (meta.json's stopped, judged false, no_judge false) as inconclusive instead of better or no
-detectable difference. tally()'s inconclusive_because says which rule made it inconclusive:
-"completion", "unread judgments" or (set by render()) "stopped"; None otherwise.
+near-miss sessions are insufficient (fewer than MIN_COMPLETE of the near-miss pairs seen had
+both sessions complete) or asymmetric (A and B failed different numbers of near-miss sessions,
+a failure whose partner never ran included), where the profile can see which skill was picked,
+and then when unread_judgments is at least one. Otherwise it is better if any signal is
+better, and no detectable difference if none is. render() reads a run that stopped before the
+judge saw every pair (meta.json's stopped, judged false, no_judge false) as inconclusive
+instead of better or no detectable difference. tally()'s inconclusive_because says which rule made it inconclusive:
+"completion", "near-miss sessions", "unread judgments" or (set by render()) "stopped"; None
+otherwise.
 """
 import math
 
@@ -168,13 +176,21 @@ def tally(records, judgments, dimensions, planned=None, judged=None):
     out["dims"] = {d: {v: mean([j["verdict"]["scores"][v][d] for j in verdicts])
                        for v in ("A", "B")} for d in dimensions}
 
-    ok = [r for r in records if not infra(r)]
+    # Trigger observations come in pairs too: one prompt (a task or a near-miss prompt), one
+    # repeat, A and B. A pair counts only when both sessions completed and both say whether the
+    # skill was picked. A failed session read no prompt to the end, so it is no pick and no
+    # "not picked": counted, a failed near-miss session would read right (#68). It counts against
+    # its version through completion (task sessions) or the near-miss rule below.
+    obs = {}
+    for r in records:
+        obs.setdefault((r["kind"], r["task"], r["repeat"]), {})[r["version"]] = r
+    usable = [p for p in obs.values() if all(v in p and not failed(p[v])
+                                             and p[v].get("skill_used") is not None
+                                             for v in "AB")]
     trig = {}
     for v in ("A", "B"):
-        pos = [r["skill_used"] for r in ok if r["kind"] == "task" and r["version"] == v
-               and r.get("skill_used") is not None]
-        neg = [r["skill_used"] for r in ok if r["kind"] == "near_miss" and r["version"] == v
-               and r.get("skill_used") is not None]
+        pos = [p[v]["skill_used"] for p in usable if p[v]["kind"] == "task"]
+        neg = [p[v]["skill_used"] for p in usable if p[v]["kind"] == "near_miss"]
         trig[v] = {"picked": (sum(pos), len(pos)), "near_miss_picked": (sum(neg), len(neg)),
                    "right": (sum(pos) + len(neg) - sum(neg), len(pos) + len(neg))}
     out["trigger"] = trig
@@ -182,6 +198,25 @@ def tally(records, judgments, dimensions, planned=None, judged=None):
     if na and nb:
         d, lo, hi = newcombe(ka, na, kb, nb)
         out["signals"]["trigger"] = {"value": d, "lo": lo, "hi": hi, "reading": direction(lo, hi)}
+
+    # Near-miss sessions, like task sessions, must complete on both sides for a verdict other
+    # than worse: a version that fails on near-miss prompts gives the trigger signal fewer
+    # chances to see it pick the skill where it should not.
+    near = [p for (kind, _, _), p in obs.items() if kind == "near_miss"]
+    near_complete = [p for p in near if all(v in p and not failed(p[v]) for v in "AB")]
+    # Per version over every near-miss session that started, a failure whose partner never ran
+    # included. Only where the profile can see which skill was picked: otherwise the near-miss
+    # sessions feed no signal.
+    seen = any(r.get("skill_used") is not None for r in records)
+    nm = {v: (sum(1 for p in near if v in p and not failed(p[v])),
+              sum(1 for p in near if v in p and not infra(p[v]))) for v in "AB"}
+    out["near_miss"] = {
+        "A": nm["A"], "B": nm["B"], "pairs": len(near), "complete_pairs": len(near_complete),
+        # Near-miss sessions not in the trigger counts because a session of their pair failed,
+        # did not run or was not started (infra sessions are listed under Left out as well).
+        "left_out": sum(len(p) for p in near) - 2 * len(near_complete),
+        "insufficient": seen and len(near_complete) < MIN_COMPLETE * len(near),
+        "asymmetric": seen and nm["A"][1] - nm["A"][0] != nm["B"][1] - nm["B"][0]}
 
     planned = len(keys) if planned is None else planned
     complete = sum(1 for t, i in pairs if not failed(paired[(t, i, "A")])
@@ -201,6 +236,8 @@ def tally(records, judgments, dimensions, planned=None, judged=None):
     c = out["completion"]
     out["inconclusive_because"] = (None if "worse" in readings
                                    else "completion" if c["insufficient"] or c["asymmetric"]
+                                   else "near-miss sessions" if out["near_miss"]["insufficient"]
+                                   or out["near_miss"]["asymmetric"]
                                    else "unread judgments" if out["unread_judgments"] else None)
     out["verdict"] = ("worse" if "worse" in readings
                       else "inconclusive" if out["inconclusive_because"]
@@ -268,6 +305,10 @@ VERDICT_TEXT = {
     "stopped": "**Verdict: inconclusive.** Nothing read worse, but the run stopped before it "
                "finished (see above), so what ran is too little to call it better or no "
                "different.",
+    "near-miss sessions": "**Verdict: inconclusive.** Nothing read worse, but too few near-miss "
+                          "prompts completed on both sides, or A and B failed different "
+                          "numbers of near-miss sessions, to call it better or no different: a "
+                          "failed near-miss session is no pick either way. See Trigger.",
     "unread judgments": "**Verdict: inconclusive.** Nothing read worse, but %d of the %d judged "
                         "pairs' judgments could not be read, and an unread judgment may have "
                         "read worse.",
@@ -290,6 +331,8 @@ def render(meta, records, judgments, notes=()):
         verdict %= meta["repeats"]
     elif t["inconclusive_because"] == "unread judgments":
         verdict = VERDICT_TEXT["unread judgments"] % (t["unread_judgments"], t["judged_pairs"])
+    elif t["inconclusive_because"] == "near-miss sessions":
+        verdict = VERDICT_TEXT["near-miss sessions"]
     elif t["verdict"] == "inconclusive" and by:
         verdict = VERDICT_TEXT["stopped by a session"] % (
             "%s %s repeat %d, %s" % (by["kind"], by["task"], by["repeat"] + 1, by["version"]))
@@ -358,7 +401,7 @@ def render(meta, records, judgments, notes=()):
             d, score(t["dims"][d]["A"]), score(t["dims"][d]["B"])))
     c = t["completion"]
     lines += ["", "Completion: %d of %d planned task pairs completed on both sides (a verdict "
-              "other than worse needs %s, and the same number of completed sessions for A and B)."
+              "other than worse needs %s, and the same number of failed sessions for A and B)."
               "%s%s" % (c["complete_pairs"], c["planned"], pct(MIN_COMPLETE),
                         " **Insufficient.**" if c["insufficient"] else "",
                         " **Asymmetric.**" if c["asymmetric"] else "")]
@@ -375,7 +418,8 @@ def render(meta, records, judgments, notes=()):
     lines.append("")
 
     lines += ["## Trigger", "", "| | A | B |", "|---|---|---|"]
-    if all(t["trigger"][v]["right"][1] == 0 for v in ("A", "B")):
+    nm = t["near_miss"]
+    if not any(r.get("skill_used") is not None for r in records):
         lines += ["| (not measured: the profile cannot see which skill was picked) | | |"]
     else:
         lines += ["| Picked on task prompts | %s | %s |" % (
@@ -383,6 +427,18 @@ def render(meta, records, judgments, notes=()):
                   "| Picked on near-miss prompts | %s | %s |" % (
             frac(t["trigger"]["A"]["near_miss_picked"]),
             frac(t["trigger"]["B"]["near_miss_picked"]))]
+    if nm["pairs"]:
+        lines.append("| Near-miss sessions failed | %s | %s |" % tuple(
+            frac((nm[v][1] - nm[v][0], nm[v][1])) for v in ("A", "B")))
+        lines += ["", "Only pairs (one prompt, one repeat, A and B) where both sessions "
+                  "completed are counted. Near-miss: %d of %d pairs completed on both sides (a "
+                  "verdict other than worse needs %s, and the same number of failed sessions for A and B)."
+                  "%s%s%s" % (
+                      nm["complete_pairs"], nm["pairs"], pct(MIN_COMPLETE),
+                      " %d near-miss sessions (each failed one and its partner) are left out of "
+                      "the trigger counts." % nm["left_out"] if nm["left_out"] else "",
+                      " **Insufficient.**" if nm["insufficient"] else "",
+                      " **Asymmetric.**" if nm["asymmetric"] else "")]
     lines.append("")
 
     parts = spend(records, judgments)
@@ -402,8 +458,13 @@ def render(meta, records, judgments, notes=()):
                                               why)
 
     if t["failed"]:
-        lines += ["## Failed sessions", "", "Counted above as not completed and failing every "
-                  "check; a failed task session loses its judged pair.", ""]
+        lines += ["## Failed sessions", "", "A failed task session counts above as not "
+                  "completed and failing every check, and loses its judged pair. A failed "
+                  "session of either kind is left out of the trigger counts with its partner; "
+                  "near-miss failures on too many prompts, or in different numbers for A and B, "
+                  "make the run inconclusive where it would read better or no detectable "
+                  "difference.",
+                  ""]
         lines += [item(r, r["error"] + (" (its record could not be written: %s)"
                                         % r.get("write_error") if r.get("lost") else ""))
                   for r in t["failed"]] + [""]
@@ -420,7 +481,9 @@ def render(meta, records, judgments, notes=()):
               "A session that failed after the agent started counts against its version; one the "
               "harness could not start is left out with its partner. A judgment that could not "
               "be read is left out, and a run with one cannot read better or no detectable "
-              "difference. "
+              "difference. A failed session is no trigger observation: it and its partner are "
+              "left out of the trigger counts, and near-miss failures, like task failures, "
+              "cannot make a version read better or no different. "
               "Intervals are 95%: Newcombe's hybrid score interval for the differences, Wilson's "
               "for the judge's share. A signal reads worse or better only when its whole interval "
               "is on one side. Runs of the same task are treated as independent, which they are "
