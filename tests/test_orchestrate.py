@@ -1236,7 +1236,10 @@ def test_local_mode_an_expired_owner_key_does_not_count(branch, tmp_path, gpg_ho
     expired = [k for k in re.findall(r"^fpr:+([0-9A-F]{40}):", listing, re.M)
                if k != keys["owner"]][0]
     created = key_created(env, expired)
-    raw = gpg_signed_tag(repo, head, env, expired, *then)
+    # Sign an hour after the key's creation, not in the same second: each gpg process starts its
+    # own pretended clock, and one that runs behind the key's creation time refuses to sign.
+    later = ["--faked-system-time", "20200101T010000"]
+    raw = gpg_signed_tag(repo, head, env, expired, *later)
     signed = int(re.search(r"VALIDSIG \S+ \S+ (\d+)", raw.stderr).group(1))
     assert created + 3600 <= signed < created + 86400, (created, signed)
     assert "] EXPKEYSIG " in raw.stderr and "VALIDSIG " + expired in raw.stderr, raw.stderr
