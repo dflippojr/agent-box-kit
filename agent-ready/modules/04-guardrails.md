@@ -46,8 +46,8 @@ Both modes read every file as text, whatever its size, content, git attributes o
 config. If a binary file gives false positives, add it to `ignore_paths`. `--staged` reads the
 added lines that git will commit; `--tree` reads the files on disk. A tracked path that was not
 read (a link, a submodule, a missing file, a merge conflict) is named, and the last line counts
-them. Covered are values written out on one line, in plain, UTF-16 or UTF-32 text; not compressed,
-encrypted or encoded data.
+them. Covered are values written out on one line, in plain text, and in UTF-16 or UTF-32 text next
+to ASCII characters; not compressed, encrypted or encoded data.
 
 Behavior to keep if you write your own:
 
