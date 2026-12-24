@@ -203,6 +203,71 @@ def test_invalid_config_values_exit_2_not_1(repo, config):
     assert "Traceback" not in r.stderr
 
 
+LISTS = ("allow_substrings", "ignore_paths")
+NOT_LISTS = ["text", "", 7, 0, True, False, None, {}, {"a": "b"}]
+NOT_TEXT = [7, 0, True, None, "", ["x"], {"a": "b"}]
+GOOD_PATTERN = {"label": "x", "regex": "zzz"}
+BAD_SHAPES = (
+    [(key, bad) for key in LISTS for bad in NOT_LISTS]
+    + [(key, [bad]) for key in LISTS for bad in NOT_TEXT]
+    + [(key, ["fine", bad]) for key in LISTS for bad in NOT_TEXT]
+    + [("extra_patterns", bad) for bad in NOT_LISTS]
+    + [("extra_patterns", [bad]) for bad in NOT_TEXT + ["text", {}]]
+    + [("extra_patterns", [GOOD_PATTERN, bad]) for bad in NOT_TEXT]
+    + [("extra_patterns", [{k: v for k, v in GOOD_PATTERN.items() if k != part}])
+       for part in GOOD_PATTERN]
+    + [("extra_patterns", [dict(GOOD_PATTERN, **{part: bad})])
+       for part in GOOD_PATTERN for bad in NOT_TEXT if bad != ""])
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+def test_every_wrongly_shaped_config_value_exits_2_and_names_its_key(repo, monkeypatch, capsys,
+                                                                     mode):
+    """The class of bug: a config value of the wrong type ends in exit 1, "findings", or is
+    accepted without a word. Every key is given every wrong shape, with a finding in the repo."""
+    guard = secret_guard_module()
+    stage(repo, "a.txt", "k = " + AWS + "\n")
+    wrong = []
+    for key, value in BAD_SHAPES:
+        write(repo, ".secret-guard.json", json.dumps({key: value}))
+        try:
+            code = guard.main([mode, "--dir", str(repo)])
+        except SystemExit as exc:
+            code = exc.code
+        except Exception as exc:  # noqa: BLE001  a crash is exit 1, which means "findings"
+            code = type(exc).__name__
+        err = capsys.readouterr().err
+        if code != 2 or key not in err or ".secret-guard.json" not in err:
+            wrong.append((key, value, code))
+    assert len(BAD_SHAPES) > 70 and wrong == []
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+@pytest.mark.parametrize("text,needle", [
+    ('{"allow_substrings": [123]}', "allow_substrings"),
+    ('{"ignore_paths": [1]}', "ignore_paths"),
+    ("[" * 100000, "nested too deeply"),
+], ids=["allow_substrings", "ignore_paths", "deep"])
+def test_a_bad_config_prints_no_traceback(repo, mode, text, needle):
+    """As a user runs it. Exit 1 would read as "potential secrets found"."""
+    write(repo, ".secret-guard.json", text)
+    stage(repo, "a.txt", "k = " + AWS + "\n")
+    r = py("secret_guard.py", mode, "--dir", str(repo))
+    assert r.returncode == 2, r.stdout + r.stderr[-500:]
+    assert needle in r.stderr and "Traceback" not in r.stderr and r.stdout == ""
+
+
+@pytest.mark.parametrize("config", [
+    {}, {"allow_substrings": [], "ignore_paths": [], "extra_patterns": []},
+    {"allow_substrings": ["nope"], "ignore_paths": ["nope/*"], "extra_patterns": [GOOD_PATTERN]},
+    {"extra_patterns": [dict(GOOD_PATTERN, note="why")]}, {"unknown": 1}])
+def test_a_valid_config_scans_as_before(repo, config):
+    write(repo, ".secret-guard.json", json.dumps(config))
+    stage(repo, "a.txt", "k = " + AWS + "\n")
+    r = py("secret_guard.py", "--staged", "--dir", str(repo))
+    assert r.returncode == 1 and "a.txt:1: AWS access key id" in r.stdout
+
+
 # The repository is untrusted input to the guard. With a one-character extra pattern, a file
 # read through a link would print in full, one character per finding. None of these characters
 # may reach the output: none of them is in "secret_guard: clean".
