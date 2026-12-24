@@ -98,8 +98,8 @@ class UsageError(Exception):
 # ----- PR body: proof table and closing reference --------------------------------------------
 
 def strip_comments(text):
-    """text without HTML comments. One left open hides the rest of the text, as on the host."""
-    return re.sub(r"<!--.*?(?:-->|\Z)", "", (text or "").replace("\r\n", "\n"), flags=re.S)
+    """text without HTML comments (md.without_comments): one left open hides the rest."""
+    return md.without_comments((text or "").replace("\r\n", "\n"))
 
 
 def cells(line):

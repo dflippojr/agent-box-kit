@@ -75,6 +75,57 @@ def lines(body):
         pos += len(raw)
 
 
+COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
+OPENS = re.compile(r"^ {0,3}<!--(?!-*>)")
+TAG = re.compile(r"~~~|<[A-Za-z/!?]")
+MASK = "\0!--"
+
+
+def beside_code(line):
+    """A line without its code spans, or None when a run of backticks is left over or follows a
+    backslash. A span runs up to the next run as long."""
+    runs, out, at, i = [m.span() for m in re.finditer("`+", line)], "", 0, 0
+    while i < len(runs):
+        start, end = runs[i]
+        close = next((k for k in range(i + 1, len(runs))
+                      if runs[k][1] - runs[k][0] == end - start), None)
+        if close is None or line[start - 1:start] == "\\":
+            return None
+        out += line[at:start]
+        at, i = runs[close][1], close + 1
+    return out + line[at:]
+
+
+def mask_code(body):
+    """body with each `<!--` that a host surely shows as code written as MASK. The reading stops at
+    the first line that could be something else, so what follows it is left as it is: a fence that
+    lines() does not read exactly; outside a fence, a backtick or `<` of a tag that is left over
+    beside the code spans of its line; a `<!--` in a line whose code spans hold a `|`, which may
+    end a table cell; anything after a comment on its last line."""
+    raw, comment = raw_lines(body), False
+    for n, (_, _, line, fenced, problem) in enumerate(lines(body)):
+        if problem or comment and fenced:
+            break
+        if comment or not fenced and OPENS.match(line):
+            if "-->" in line.rstrip(" \t")[:-3]:
+                break
+            comment = "-->" not in line
+            continue
+        if not fenced:
+            rest = beside_code(line)
+            if rest is None or TAG.search(rest) or (
+                    "<!--" in line and rest.count("|") != line.count("|")):
+                break
+        raw[n] = raw[n].replace("<!--", MASK)
+    return "".join(raw)
+
+
+def without_comments(body):
+    """body without HTML comments. One left open hides the rest, and so does a `<!--` in code when
+    mask_code() is not sure of it."""
+    return COMMENT.sub("", mask_code(body)).replace(MASK, "<!--")
+
+
 def heading_text(rest):
     """A heading line's text after its marker. As in CommonMark, a closing run of `#` is dropped
     only after a space or tab, or when there is nothing else: `C#` keeps its `#`."""

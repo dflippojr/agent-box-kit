@@ -4,7 +4,7 @@
 Usage:
   python scripts/pr_body_lint.py FILE     Read the description from FILE, or stdin for `-`.
 
-The description passes when it has, outside HTML comments (one left open hides the rest), with no `<placeholder>` left in
+The description passes when it has, outside HTML comments, with no `<placeholder>` left in
 these parts (a link in <>, a common HTML tag such as <br>, and code in backticks are not one):
   - a `## Proof` section holding a table with at least one row: criterion, how verified,
     evidence, each filled in;
@@ -13,6 +13,10 @@ these parts (a link in <>, a common HTML tag such as <br>, and code in backticks
     a closing-reference line inside either section does not count as its content;
   - a closing reference: a line starting `Closes`, `Fixes` or `Resolves` and naming the issue
     (`#12`, `owner/repo#12`, `PROJ-12` or the issue's URL).
+
+A comment left open hides the rest. `<!--` in code is no comment, but only where that is certain:
+in a fence at column 0, or in a code span on one line, with no unread HTML, backtick or fence
+before it. Everywhere else it counts as a comment, though a host may show it.
 
 Exit codes: 0 the description passes; 1 it does not (a verdict; each problem is printed);
 2 usage error, or FILE unreadable.
@@ -33,6 +37,7 @@ CLOSING = re.compile(r"^[ \t]*(closes|fixes|resolves):?[ \t]+([\w./-]*#\d+|[A-Z]
                      r"https?://\S+|#?<[^<>\n]+>)", re.I | re.M)
 # A code fence's run and the rest of its line. It may open in a list item or a quote.
 FENCE = re.compile(r"[ \t>]*((?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}|~{3,})(.*)")
+
 
 
 def section(text, heading):
@@ -87,8 +92,49 @@ def without_code(line):
     return "".join(out)
 
 
+def certain_code(line):
+    """Whether every `<!--` in a line outside fences is in a code span: nothing beside the spans is
+    a backtick, a fence or the start of a tag, and beside a `<!--` no span holds a `|`, which may end a
+    cell."""
+    parts, rest, i = re.split(r"(`+)", line), "", 0  # every odd part is a run of backticks
+    while i < len(parts):
+        rest += parts[i]
+        i += 1
+        if i < len(parts):  # a span, up to the next run as long
+            if parts[i] not in parts[i + 2::2] or rest.endswith("\\"):
+                return False
+            i = parts.index(parts[i], i + 1) + 1
+    return not (re.search(r"~~~|<[A-Za-z/!?]", rest)
+                or "<!--" in line and rest.count("|") != line.count("|"))
+
+
+def without_comments(text):
+    """The text without its comments. It is read from the top for `<!--` in code, up to the first
+    line that is not certain; from there on each one is a comment."""
+    read, fence, comment = text.split("\n"), "", False
+    for i, line in enumerate(read):
+        m = FENCE.match(line)
+        if m:
+            run, rest = m.group(2), m.group(3)
+            if comment or not line.startswith(run) or not fence and run[0] == "`" and "`" in rest:
+                break
+            if not fence:
+                fence = run
+            elif run.startswith(fence) and not rest.strip(" \t"):
+                fence = ""
+        elif comment or not fence and re.match(r" {0,3}<!--(?!-*>)", line):
+            if "-->" in line.rstrip(" \t")[:-3]:
+                break  # more follows the comment on its last line
+            comment = "-->" not in line
+            continue
+        elif not fence and not certain_code(line):
+            break
+        read[i] = line.replace("<!--", "\0!--")
+    return re.sub(r"<!--.*?(?:-->|\Z)", "", "\n".join(read), flags=re.S).replace("\0!--", "<!--")
+
+
 def problems(body):
-    text = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.S)
+    text = without_comments(body)
     found, checked = [], []
     proof = section(text, "## Proof")
     if proof is None:
