@@ -274,6 +274,28 @@ def test_input_larger_than_a_pipe_arrives_whole(live):
         now.done(proc)
 
 
+# Ends a thread the way Python 3.8 ends each of its own, while no file can be opened.
+LAST_THREAD = """import ctypes, os, resource, sys, threading, time
+sys.path.insert(0, sys.argv[1])
+import live
+end = ctypes.CDLL(None).pthread_exit
+resource.setrlimit(resource.RLIMIT_NOFILE, (3, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+threading.Thread(target=end, args=(None,), daemon=True).start()
+time.sleep(0.5)
+os._exit(0)
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="glibc loads a library for this")
+def test_a_thread_can_end_while_the_file_limit_is_lowered(live):
+    """A session can lower the harness's limit, and communicate()'s thread ends before it is put
+    back: the C library must not need a file then, or it aborts the harness."""
+    done = subprocess.run([sys.executable, "-c", LAST_THREAD, os.path.dirname(live.__file__)],
+                          capture_output=True, text=True, timeout=30)
+    assert (done.returncode, done.stderr) == (0, "")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="subprocess itself reads the output in threads there")
 def test_without_a_thread_to_wait_in_the_output_is_still_read(live, monkeypatch):
     def start(self):
         raise RuntimeError("can't start new thread")
