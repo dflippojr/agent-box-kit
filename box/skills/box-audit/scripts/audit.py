@@ -149,7 +149,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     repo = collect.checkout_root(args.repo)
     if repo is None:
-        print("audit: %s is not in a git checkout" % args.repo, file=sys.stderr)
+        print("audit: %s" % collect.refusal(args.repo), file=sys.stderr)
         return 2
     if startup_bytecode(repo):
         print("audit: %s" % startup_bytecode(repo), file=sys.stderr)

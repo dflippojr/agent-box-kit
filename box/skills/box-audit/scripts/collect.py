@@ -169,18 +169,30 @@ def item(claim, source, basis="read"):
 
 # ----- local access (read-only) -------------------------------------------------------------
 
-def git(repo, *args):
-    """Run a read-only git command. Returns stdout, with non-ASCII paths unquoted whatever the
-    user's core.quotepath says, or None if git failed."""
+def run_git(repo, *args):
+    """Run a read-only git command: (stdout or None if it failed, what git said about that)."""
     env = git_env()
     try:
         p = subprocess.run(["git", "-C", str(repo), "-c", "core.fsmonitor=false",
                             "-c", "core.quotepath=off"] + list(args),
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
                            env=env)
-    except OSError:
-        return None
-    return p.stdout if p.returncode == 0 else None
+    except OSError as e:
+        return None, "cannot run git: %s" % e
+    return p.stdout if p.returncode == 0 else None, p.stderr.strip()
+
+
+def git(repo, *args):
+    """A read-only git command's stdout, with non-ASCII paths unquoted whatever the user's
+    core.quotepath says, or None if git failed."""
+    return run_git(repo, *args)[0]
+
+
+def refusal(path):
+    """Why path cannot be audited, with git's own reason: no checkout, or one git does not trust
+    because another user owns it."""
+    return "cannot use %s as a git checkout; git says: %s" % (
+        path, run_git(Path(path).resolve(), "rev-parse", "--show-toplevel")[1])
 
 
 def tracked_files(repo):
@@ -381,10 +393,18 @@ def strip_comment(value):
     return rest[:c.start()].rstrip() if c else rest
 
 
-def strip_shell_comment(command):
-    """A shell command line without its comment: a # that starts a word, outside shell quotes and
-    not escaped."""
-    quote, escaped, word_start = None, False, True
+HEREDOC = re.compile(r"<<-?\s*[\"'\\]?([A-Za-z_][\w-]*)")
+# A command that reads its text as a script, so a here-document given to it holds commands.
+SHELL = re.compile(r"(?<![\w.-])(ba|z|da|k|s|pw)?sh\b")
+# A line that runs nothing: `:` on its own, or a comment of the Windows shells.
+NOTHING = re.compile(r"(:|::|@?rem)(\s(?!.*[;&|])|$)", re.I)
+
+
+def scan_shell(command, quote=None, word_start=True):
+    """Read one line of shell. Returns (the line without its comment, the quote still open at its
+    end, whether a word would start next, the end words of its here-documents). A comment is a #
+    that starts a word, outside shell quotes and not escaped."""
+    ends, escaped = [], False
     for i, ch in enumerate(command):
         if escaped:
             escaped, word_start = False, False
@@ -392,15 +412,85 @@ def strip_shell_comment(command):
             quote = None if ch == "'" else quote
         elif ch == "\\":
             escaped = True
-        elif quote == '"':
-            quote = None if ch == '"' else quote
+        elif quote:  # `"`, or `$'`, in which a backslash escapes too
+            quote = None if ch == quote[-1] else quote
         elif ch in "'\"":
-            quote, word_start = ch, False
+            quote = "$'" if ch == "'" and command[max(i - 1, 0)] == "$" else ch
+            word_start = False
         elif ch == "#" and word_start:
-            return command[:i].rstrip()
+            return command[:i].rstrip(), None, True, ends
         else:
             word_start = ch in " \t;&|()<>"
-    return command
+            m = ch == "<" and command[max(i - 1, 0)] != "<" and HEREDOC.match(command, i)
+            if m:
+                ends.append(m.group(1))
+    return command, quote, word_start if escaped else True, ends
+
+
+def strip_shell_comment(command):
+    """A shell command line without its comment."""
+    return scan_shell(command)[0]
+
+
+def shell_commands(body, folded, over_lines=True):
+    """(line number, command) for what a shell runs of a script, given as (line number, line)
+    pairs. Comments go, also where a folded scalar joins the next line to one. So does the text
+    of a here-document, unless a shell reads it. A quote may stay open over several lines; one
+    that never closes was misread, and then each line is read alone."""
+    indents = [len(line) - len(line.lstrip()) for _, line in body if line.strip()]
+    base, out, ends = min(indents or [0]), [], []
+    last = {line.strip(): i for i, (_, line) in enumerate(body)}
+    quote, word_start, comment, flat, fed, nothing, remark = None, True, False, False, False, \
+        False, False
+    for i, (n, line) in enumerate(body):
+        text, deeper = line.strip(), len(line) - len(line.lstrip()) > base
+        if ends:
+            if text == ends[0]:
+                ends.pop(0)
+            elif fed and strip_shell_comment(text):
+                out.append((n, strip_shell_comment(text)))
+            continue
+        # Folding joins neighbours at the scalar's own indentation with a space.
+        joined, flat = folded and flat and bool(text) and not deeper, bool(text) and not deeper
+        comment = comment and joined
+        remark = remark or text.startswith("<#")
+        if remark:
+            remark = "#>" not in text
+            continue
+        if not text or comment:
+            continue
+        nothing = nothing if quote else bool(NOTHING.match(text))
+        code, quote, word_start, found = scan_shell(text, quote, word_start or deeper)
+        comment = len(code) < len(text)
+        if code and not nothing:
+            out.append((n, code))
+        if not over_lines:
+            quote = None
+        # `<<` with no such end line is something else, a shift for one.
+        ends, fed = [e for e in found if last.get(e, 0) > i], bool(SHELL.search(code))
+    if quote:
+        return shell_commands(body, folded, over_lines=False)
+    return out
+
+
+FALSY = {"false", "!true", "0", "-0", "!1", "null", "''"}
+
+
+def never(condition):
+    """Whether an `if:` value is false whatever the run is: a false constant, or one joined to
+    anything by `&&`. Text around a `${{ }}` makes the whole a string, which is true."""
+    value = strip_comment(condition.strip()).strip()
+    m = re.match(r"^\$\{\{(.*)\}\}$", value)
+    if m:
+        value = m.group(1).strip()
+    elif value in ("", "null"):
+        return False  # as if there were no `if`
+    if "${{" in value:
+        return False
+    if re.match(r"^\([^()]*\)$", value):
+        value = value[1:-1]
+    return all(any(part.strip().lower() in FALSY for part in either.split("&&"))
+               for either in value.split("||"))
 
 
 # Job ids and event names are letters, digits, `-` and `_`, so a quoted key needs no escapes.
@@ -438,30 +528,54 @@ def flow_names(value):
     return [strip_comment(e.strip()) for e in names if e and e.strip()]
 
 
+class Place:
+    """Where a workflow line stands: its job and its step, by indentation. `key` is the line's
+    own key if it is one of the job's or the step's, not one nested deeper."""
+
+    def __init__(self):
+        self.job = self.step = self.job_keys = self.dash = self.step_keys = None
+
+    def new_job(self, name):
+        self.__init__()
+        self.job = name
+
+    def key(self, n, indent, stripped):
+        if self.job is None:
+            return None
+        self.job_keys = indent if self.job_keys is None else self.job_keys
+        dash = re.match(r"-\s+", stripped)
+        if dash and self.dash in (-1, indent):  # -1: the first entry after `steps:`
+            self.dash, self.step, self.step_keys = indent, n, indent + dash.end()
+            return yaml_key(stripped[dash.end():])
+        if indent == self.job_keys and not dash:
+            self.step, self.step_keys = None, None
+            self.dash = -1 if yaml_key(stripped) == "steps" else None
+            return yaml_key(stripped)
+        return yaml_key(stripped) if indent == self.step_keys else None
+
+
+KEY_VALUE = re.compile(r"^(-\s+)?[\"']?(run|if)[\"']?\s*:\s*(\S.*)$")
+
+
 def parse_workflow(text):
     """Line-based facts from a GitHub Actions workflow. Not a YAML parser; enough for evidence.
     The triggers and jobs are the keys one level under `on:` and `jobs:`, at whatever indentation
     that section's first line uses; keys may be quoted, and a one-line `on:` or `jobs:` value
-    may be a flow sequence or mapping."""
+    may be a flow sequence or mapping. `runs` holds the commands that can run: no comments, and
+    nothing of a job or step whose `if` is always false; `disabled` lists those."""
     lines = text.splitlines()
     facts = {"triggers": [], "jobs": [], "runs": [], "uses": [], "cancel_in_progress": [],
              "continue_on_error": 0, "soft_fail": [], "secret_conditions": [], "images": [],
-             "schedules": [], "runners": [],
-             "opens_issues": bool(re.search(r"gh issue create|issues\.create|create-issue", text))}
-    section, job, block_indent, child = None, None, None, None
+             "schedules": [], "runners": [], "disabled": []}
+    section, job, child, place, skip = None, None, None, Place(), 0
+    owner, runs, off = {}, [], set()  # line -> (job, step); commands; what never runs
     for n, raw in enumerate(lines, 1):
         line = raw.rstrip()
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        owner[n] = (place.job, place.step)
+        if n <= skip or not stripped or stripped.startswith("#"):
             continue
         indent = len(line) - len(line.lstrip())
-        if block_indent is not None:
-            if indent > block_indent:
-                facts["runs"].append((n, job, stripped[:200]))
-                if SOFT_FAIL.search(stripped):
-                    facts["soft_fail"].append((n, stripped[:120]))
-                continue
-            block_indent = None
         if indent == 0 and section == "on" and re.match(r"-(\s|$)", stripped):
             # A block sequence of triggers may sit at its key's own column.
             facts["triggers"] += flow_names(stripped[1:])
@@ -485,16 +599,30 @@ def parse_workflow(text):
             if key is not None:
                 job = key
                 facts["jobs"].append(job)
-        m = re.match(r"^(-\s*)?run:\s*(.*)$", stripped)
-        if m:
-            if BLOCK_SCALAR.match(m.group(2)):
-                # The body ends at the run key's own column, so sibling step keys after a
-                # "- run:" line are parsed, not read as commands.
-                block_indent = indent + len(m.group(1) or "")
-            else:
-                facts["runs"].append((n, job, m.group(2)[:200]))
-                if SOFT_FAIL.search(strip_shell_comment(strip_comment(m.group(2)))):
-                    facts["soft_fail"].append((n, m.group(2)[:120]))
+                place.new_job(job)
+        own_key = place.key(n, indent, stripped) if section == "jobs" and indent > child else None
+        owner[n] = (place.job, place.step)
+        m = KEY_VALUE.match(stripped)
+        value, body = m.group(3) if m else "", [(n, m.group(3) if m else "")]
+        if m and BLOCK_SCALAR.match(value):
+            # The body ends at the key's own column, so sibling step keys after a "- run:" line
+            # are parsed, not read as commands.
+            column, skip = indent + len(m.group(1) or ""), n
+            while skip < len(lines) and (not lines[skip].strip() or
+                                         len(lines[skip]) - len(lines[skip].lstrip()) > column):
+                skip += 1
+            body = [(k, lines[k - 1]) for k in range(n + 1, skip + 1)]
+            commands = shell_commands(body, value[0] == ">")
+        else:
+            commands = [(n, strip_shell_comment(strip_comment(value)))]
+        if m and m.group(2) == "run":
+            runs += [(k, job, cmd) for k, cmd in commands if cmd]
+        if own_key == "if" and m:
+            value = " ".join(text.strip() for _, text in body)
+            if never(value):
+                off.add(owner[n])
+                facts["disabled"].append((n, "a step of job %s" % job if place.step else
+                                          "job %s" % job, strip_comment(value)[:120]))
         m = re.match(r"^-?\s*uses:\s*(\S+)", stripped)
         if m:
             facts["uses"].append((n, m.group(1)))
@@ -519,6 +647,16 @@ def parse_workflow(text):
         if m:
             facts["schedules"].append(m.group(1).strip("'\""))
     facts["triggers"] = sorted(set(facts["triggers"]))
+
+    def live(k):
+        return owner[k] not in off and (owner[k][0], None) not in off
+    facts["runs"] = [(k, j, cmd[:200]) for k, j, cmd in runs if live(k)]
+    facts["soft_fail"] = [(k, cmd[:120]) for k, _, cmd in runs if live(k) and
+                          SOFT_FAIL.search(cmd)]
+    can_run = "\n".join(line for k, line in enumerate(lines, 1)
+                        if live(k) and not line.lstrip().startswith("#"))
+    facts["opens_issues"] = bool(re.search(r"gh issue create|issues\.create|create-issue", can_run))
+    facts["reads_pr_body"] = bool(re.search(r"Proof|Not verified|pr[-_ ]body", can_run))
     return facts
 
 
@@ -546,6 +684,9 @@ def ci_config(ctx):
                 items.append(item("uses %s" % ref, "%s:%d" % (wf, n)))
         for n, value in facts["cancel_in_progress"]:
             items.append(item("cancel-in-progress: %s" % value, "%s:%d" % (wf, n)))
+        for n, what, cond in facts["disabled"]:
+            items.append(item("%s is disabled (`if: %s`): its commands never run and are not "
+                              "counted" % (what, cond), "%s:%d" % (wf, n)))
         for n, cond in facts["secret_conditions"]:
             items.append(item("step or job runs only if `%s`: it may pass green while skipping"
                               % cond, "%s:%d" % (wf, n)))
@@ -1100,7 +1241,7 @@ def proof_rules(ctx):
         items.append(item("PR template %s; mentions: %s" % (
             t, ", ".join(mentions) or "none of Proof, Not verified, Gate changes, Closes"), t))
     lint = [wf for wf, facts in ctx.get("workflows", {}).items()
-            if re.search(r"Proof|Not verified|pr[-_ ]body", read(repo, wf) or "")]
+            if facts["reads_pr_body"]]
     data["pr_body_lint"] = lint
     items.append(item("workflows that read the PR body for proof: %s" % (", ".join(lint) or
                                                                          "none"), "keyword scan"))
@@ -1484,7 +1625,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     repo = checkout_root(args.repo)
     if repo is None:
-        print("collect: %s is not in a git checkout" % args.repo, file=sys.stderr)
+        print("collect: %s" % refusal(args.repo), file=sys.stderr)
         return 2
     if startup_bytecode(repo):
         print("collect: %s" % startup_bytecode(repo), file=sys.stderr)

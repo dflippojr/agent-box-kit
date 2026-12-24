@@ -4,6 +4,7 @@ names: for this repo's workflows, box-bootstrap's workflow templates and a synth
 (tests/fixtures/box_audit/workflows), and for each of them re-indented by 2, 4 and 8 spaces."""
 import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -191,6 +192,13 @@ def test_a_comment_is_no_command(text):
         "after-text", "colon-then", "one-line", "one-line-quoted"])
 def test_a_hash_that_starts_no_comment_hides_nothing(text):
     assert [c for c in commands(text) if GATE in c]
+
+
+@pytest.mark.parametrize("line", ["cat <<E", "echo '", "# a", "true # a", "<#", ": '", "a <<E <<E"])
+def test_a_long_script_is_read_in_linear_time(line):
+    start = time.perf_counter()
+    collect.parse_workflow(block(">", *[line] * 40000))
+    assert time.perf_counter() - start < 10  # well under a second; a rescan per line takes minutes
 
 
 def with_if(job="", step="", before=False):

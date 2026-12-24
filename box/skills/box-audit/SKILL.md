@@ -157,6 +157,9 @@ evidence as partial at best.
   another project and are not counted.
 - Workflows are read line by line, not by a YAML parser: anchors, aliases and multi-line flow
   collections are not followed.
+- A workflow command counts as run unless it stands in a comment or in text no shell reads, or its
+  job or step has an `if` that is always false; those jobs and steps are listed as disabled. A
+  command that never runs for another reason, such as a shell branch not taken, still counts.
 - Git sees none of the caller's `GIT_*` variables, so a `safe.directory` set only in a file
   named by `GIT_CONFIG_GLOBAL` does not apply; git then reads the default global config.
 - Judge isolation covers startup context, not the filesystem: the judge could still read a path

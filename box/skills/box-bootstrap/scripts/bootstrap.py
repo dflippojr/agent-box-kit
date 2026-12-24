@@ -110,12 +110,17 @@ class Failure(Exception):
 
 # ----- git ----------------------------------------------------------------------------------
 
-def git(repo, *args, check=True):
+def run_git(repo, *args):
     try:
-        p = subprocess.run(["git", "-C", str(repo)] + list(args), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", env=git_env(keep=IDENTITY))
+        return subprocess.run(["git", "-C", str(repo)] + list(args), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              env=git_env(keep=IDENTITY))
     except OSError as exc:
         raise Failure(3, "cannot run git: %s" % exc)
+
+
+def git(repo, *args, check=True):
+    p = run_git(repo, *args)
     if check and p.returncode != 0:
         # Not every argument: a round's file list would bury git's reason.
         raise Failure(3, "git %s failed: %s" % (args[0], p.stderr.strip()))
@@ -128,10 +133,17 @@ def tracked_changes(repo):
             .splitlines() if l.strip()]
 
 
-def checkout_root(repo):
-    """The top of the checkout holding repo, resolved, or None outside one."""
-    top = git(repo, "rev-parse", "--show-toplevel", check=False)
-    return Path(top).resolve() if top else None
+def check_top(repo, given):
+    """Refuse a folder that is not the top of a checkout, with git's own reason if git finds none:
+    it also refuses a checkout that another user owns."""
+    p = run_git(repo, "rev-parse", "--show-toplevel")
+    top = p.stdout.rstrip("\n")
+    if p.returncode or not top:
+        raise Failure(2, "cannot use %s as a git checkout; git says: %s" % (
+            given, p.stderr.strip()))
+    if Path(top).resolve() != repo:
+        raise Failure(2, "%s is not the top of a git checkout; the top is %s" % (
+            given, Path(top).resolve()))
 
 
 def tracked_files(repo):
@@ -220,6 +232,11 @@ def resolve_profile(repo, arg):
     return profiles.load_profile(chosen), False
 
 
+def pasted(names):
+    """Names as a shell reads them back: a branch may be called `a;b` or hold `$(...)`."""
+    return [shlex.quote(name) for name in names]
+
+
 def resolve_base(repo, arg, branch):
     """The default branch's name: --base, or the auditor's guess unless that only follows HEAD,
     which says nothing when there are several branches. Always a local branch: its name goes into
@@ -234,14 +251,14 @@ def resolve_base(repo, arg, branch):
             others = [b for b in local if b != branch]
             if len(others) > 1:
                 raise Failure(2, "cannot tell which branch is the default (%s); pass --base"
-                              % ", ".join(others[:8]))
+                              % ", ".join(pasted(others[:8])))
             base = others[0] if others else base
     if base not in local:
         remote = git(repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/%s" % base,
                      check=False)
         raise Failure(2, "default branch %r is not a local branch; %s" % (
-            base, "create it with `git branch %s origin/%s`" % (base, base) if remote else
-            "pass --base with one of: %s" % ", ".join(local[:8])))
+            base, "create it with `git branch %s %s`" % tuple(pasted([base, "origin/" + base]))
+            if remote else "pass --base with one of: %s" % ", ".join(pasted(local[:8]))))
     return base
 
 
@@ -334,8 +351,9 @@ def present(repo, profile, evidence):
     by_name = dict((c["name"], c) for c in evidence["collectors"])
     ci, proof = by_name["ci_config"]["data"], by_name["proof_rules"]["data"]
     workflows = ci["workflows"]
-    ready_text = "\n".join(read(repo, f) or ""
-                           for f in by_name["protection"]["data"]["ready_scripts"])
+    ready_text = "\n".join(
+        line for f in by_name["protection"]["data"]["ready_scripts"]
+        for line in (read(repo, f) or "").splitlines() if not line.lstrip().startswith("#"))
 
     def running(script):
         return [wf for wf, facts in sorted(workflows.items())
@@ -538,7 +556,7 @@ def commit_round(repo, writes, message):
         for path, old in reversed(before):
             if not put_back(path, old):
                 left.append((REMOVE if old is None else RESTORE).format(
-                    path.relative_to(repo).as_posix()))
+                    shlex.quote(path.relative_to(repo).as_posix())))
         for folder in sorted(made, key=lambda f: len(f.parts), reverse=True):
             try:
                 folder.rmdir()
@@ -632,8 +650,7 @@ def run(args):
     repo = Path(args.repo).resolve()
     if not repo.is_dir():
         raise Failure(2, "%s is not a directory" % args.repo)
-    if checkout_root(repo) != repo:
-        raise Failure(2, "%s is not the top of a git checkout" % args.repo)
+    check_top(repo, args.repo)
     if not 1 <= args.rounds <= MAX_ROUNDS:
         raise Failure(2, "--rounds must be 1 to %d" % MAX_ROUNDS)
     profile = resolve_profile(repo, args.profile)[0]
