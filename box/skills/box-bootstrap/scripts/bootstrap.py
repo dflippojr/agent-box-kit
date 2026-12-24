@@ -58,12 +58,14 @@ from pathlib import Path  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lib"))
 
 import argparse  # noqa: E402
+import io  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import shlex  # noqa: E402
 import stat  # noqa: E402
 import subprocess  # noqa: E402
+import tokenize  # noqa: E402
 
 import profiles  # noqa: E402
 from git_env import IDENTITY, git_env  # noqa: E402
@@ -346,18 +348,37 @@ def values(profile, base, project, pr_template):
 
 # ----- what the collectors find -------------------------------------------------------------
 
+def without_comments(rel, text):
+    """A ready script without its comments. A Python file that cannot be read runs nothing; in
+    another file, what follows a # after a space is no proof, whatever it is."""
+    if not (rel.endswith(".py") or re.match(r"#!.*python", text)):
+        return re.sub(r"(^|\s)#.*", "", text, flags=re.M)
+    try:
+        return "\n".join(t.string for t in tokenize.generate_tokens(io.StringIO(text).readline)
+                         if t.type != tokenize.COMMENT)
+    except (tokenize.TokenError, SyntaxError):
+        return ""
+
+
 def present(repo, profile, evidence):
-    """Map item key to (present?, reason), from box-audit's collector evidence."""
+    """Map item key to (present?, reason), from box-audit's collector evidence. A command that
+    may not run is no proof; the reason says where it is."""
     by_name = dict((c["name"], c) for c in evidence["collectors"])
     ci, proof = by_name["ci_config"]["data"], by_name["proof_rules"]["data"]
     workflows = ci["workflows"]
-    ready_text = "\n".join(
-        line for f in by_name["protection"]["data"]["ready_scripts"]
-        for line in (read(repo, f) or "").splitlines() if not line.lstrip().startswith("#"))
+    ready_text = "\n".join(without_comments(f, read(repo, f) or "")
+                           for f in by_name["protection"]["data"]["ready_scripts"])
+
+    def lines(script, unclear):
+        return [(wf, n) for wf, facts in sorted(workflows.items()) for n, _, cmd in facts["runs"]
+                if script in cmd and (n in facts["unclear"]) == unclear]
 
     def running(script):
-        return [wf for wf, facts in sorted(workflows.items())
-                if any(script in cmd for _, _, cmd in facts["runs"])]
+        return sorted({wf for wf, _ in lines(script, False)})
+
+    def but(script):
+        found = ["%s:%d" % at for at in lines(script, True)]
+        return "; found, but it may not run: %s" % ", ".join(found) if found else ""
 
     def gate_workflow(wf):
         facts = workflows[wf]
@@ -372,13 +393,13 @@ def present(repo, profile, evidence):
     if gh_gate:
         ok = [wf for wf in running(GATE) if gate_workflow(wf)]
         out["gate"] = (bool(ok), "no workflow runs %s on pull_request and push without "
-                                 "cancelling default-branch runs" % GATE)
+                                 "cancelling default-branch runs%s" % (GATE, but(GATE)))
     else:
         out["gate"] = (GATE in ready_text, "no ready script runs %s" % GATE)
     for key, script in (("tamper_guard", "scripts/tamper_guard.py"),
                         ("pr_body_lint", "scripts/pr_body_lint.py")):
         if gh_checks:
-            out[key] = (bool(running(script)), "no workflow runs %s" % script)
+            out[key] = (bool(running(script)), "no workflow runs %s%s" % (script, but(script)))
         else:
             out[key] = (script in ready_text, "no ready script runs %s" % script)
     out["local_gate"] = (any(target == GATE for _, target in ci["local_gate"]),
