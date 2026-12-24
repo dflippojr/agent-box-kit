@@ -26,9 +26,9 @@ Design notes
     the user's git config. A line that holds NUL bytes is matched as it is and again as
     UTF-16 and UTF-32 text, where a NUL character ends a string. Lines are counted by LF, as git
     does.
-  * Files are read in pieces of 1 MB, so memory does not grow with the length of a line. On a
-    line longer than that, matches of up to 65,536 characters are covered. Running out of memory
-    is an error (exit 2).
+  * Files are read in pieces of 1 MB: memory grows with the number of matches on a line, not
+    with its length. On a line longer than that, matches of up to 65,536 characters are covered.
+    Running out of memory is an error (exit 2).
   * A tracked path that was not read is named on stderr, and the "clean" line gives their
     number: for --tree a link, a submodule, a missing or unreadable file; for --staged a path
     with a merge conflict. The exit code stays 0, so read that line where it matters.
@@ -39,7 +39,8 @@ Design notes
   * --dir is the repository root. Given a subfolder, --staged still scans the whole index, with
     paths from the root, and --tree scans that subfolder, with paths from there.
   * Covered are values written out on one line, in text of one width on that line (plain, UTF-16
-    or UTF-32), and set apart from other letters and digits. Not covered: compressed, encrypted
+    or UTF-32), and set apart by a character such as a space, a quote or `=`. In UTF-16 and
+    UTF-32 text that is an ASCII character, or a NUL. Not covered: compressed, encrypted
     or encoded (base64) data, values split over lines, file names, commit messages, a submodule's
     own files, and any shape that no pattern describes.
   * A pre-commit hook is a safety net, not enforcement: `git commit --no-verify` skips it.
@@ -307,20 +308,21 @@ class Reading:
         self.cfg, self.gap, self.nuls = cfg, 0, ""
         self.patterns = PATTERNS + cfg["extra_patterns"]
         self.place = 0  # of the first character of self.line in the record
-        self.hits = [[] for _ in self.patterns]  # (start, end, label, value) by pattern
+        self.hits = [[] for _ in self.patterns]  # (start, end, label, value, row) by pattern
+        self.row = 0  # of the line in the record; a string that ends at a NUL stays on its row
+        self.allowed = set()  # rows with an allow marker
         self.start_line()
 
     def with_gap(self, gap):
         """This reading so far, to go on with another gap. Up to the first NUL all are the same."""
         other = copy.copy(self)
-        other.gap, other.found = gap, list(self.found)
+        other.gap, other.allowed = gap, set(self.allowed)
         other.hits = [list(hits) for hits in self.hits]
         other.search_from = list(self.search_from)
         return other
 
     def start_line(self):
-        self.line, self.allowed = "", False
-        self.found = []  # (pattern number, hit), kept back until the line proves to be not allowed
+        self.line = ""
         self.search_from = [0] * len(self.patterns)
 
     def feed(self, text):
@@ -332,8 +334,10 @@ class Reading:
             text = re.sub("\0{%d,}" % self.gap, "\n", body).replace("\0", "")
         for part in text.splitlines(True):
             self.line += part
-            if part.splitlines()[0] != part:
+            text = part.splitlines()[0]
+            if text != part:
                 self.end_line()
+                self.row += part != text + "\n"  # an LF is the end of a string, or of the record
             elif len(self.line) > 2 * OVERLAP:
                 self.scan_so_far()
 
@@ -351,14 +355,12 @@ class Reading:
         if self.line:
             text = self.line.splitlines()[0]
             self.match(text, len(text) + 1)
-            if not self.allowed:
-                for n, hit in self.found:
-                    self.hits[n].append(hit)
             self.place += places(self.line, 0, len(self.line))
         self.start_line()
 
     def match(self, text, stop):
-        self.allowed = self.allowed or ALLOW_MARKER in text
+        if ALLOW_MARKER in text:
+            self.allowed.add(self.row)
         for n, (label, rx) in enumerate(self.patterns):
             at, place = 0, self.place
             for m in rx.finditer(text, self.search_from[n]):
@@ -370,12 +372,14 @@ class Reading:
                     place += places(text, at, m.start())
                     at = m.start()
                     end = place + places(text, at, m.end())
-                    self.found.append((n, (place, end, label, value)))
+                    self.hits[n].append((place, end, label, value, self.row))
 
 
 def merge(readings):
     """The (label, value) findings of all readings of a record. A finding of a later reading that
-    shares characters with one of an earlier reading, by the same pattern, is the same finding."""
+    shares characters with one of an earlier reading, by the same pattern, is the same finding.
+    An allow marker that any reading saw counts for its row in all of them."""
+    allowed = set().union(*(reading.allowed for reading in readings))
     merged = []
     for by_pattern in zip(*(reading.hits for reading in readings)):
         kept = []  # sorted, and no two share a character
@@ -383,6 +387,8 @@ def merge(readings):
             starts = [hit[0] for hit in kept]
             new = []
             for hit in hits:
+                if hit[4] in allowed:
+                    continue
                 i = bisect.bisect_right(starts, hit[0])
                 before = i > 0 and kept[i - 1][1] > hit[0]
                 after = i < len(kept) and kept[i][0] < hit[1]
@@ -390,7 +396,7 @@ def merge(readings):
                     new.append(hit)
             kept = sorted(kept + new)
         merged += kept
-    return [hit[2:] for hit in sorted(merged)]
+    return [hit[2:4] for hit in sorted(merged)]
 
 
 def scan_record(raw, stream, cfg):
