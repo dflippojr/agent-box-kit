@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 
 import pytest
 
@@ -135,7 +136,7 @@ def test_output_never_contains_the_full_secret(repo):
     assert SKKEY[4:] not in r.stdout + r.stderr
 
 
-def test_tree_scan_covers_tracked_text_files_only(repo):
+def test_tree_scan_covers_tracked_files_only(repo):
     write(repo, "tracked.txt", "k = " + SKKEY + "\n")
     git(repo, "add", "tracked.txt")
     write(repo, "untracked.txt", "k = " + SKKEY + "\n")
@@ -145,7 +146,7 @@ def test_tree_scan_covers_tracked_text_files_only(repo):
     assert r.returncode == 1
     assert "tracked.txt:1:" in r.stdout
     assert "untracked.txt" not in r.stdout
-    assert "bin.dat" not in r.stdout
+    assert "bin.dat:1:" in r.stdout
 
 
 def test_tree_scan_clean_repo(repo):
@@ -324,7 +325,6 @@ def test_a_linked_config_is_refused_not_read(repo, tmp_path, mode):
 # A folder swapped for a link after the guard checked it, before it opens the file inside: the
 # check must not be the only defence. The hook runs right after the guard's lstat of the folder.
 def secret_guard_module():
-    import sys
     from conftest import SCRIPTS
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
@@ -456,6 +456,208 @@ def test_an_ignored_file_does_not_block_the_commit(repo, settings):
     set_config(repo, settings)
     r = py("secret_guard.py", "--staged", "--dir", str(repo))
     assert r.returncode == 0, r.stdout
+
+
+# --- both modes read the same files, whatever git attributes, config or content say ---
+
+def scan(repo, mode, folder="."):
+    return py("secret_guard.py", mode, "--dir", str(repo / folder))
+
+
+def assert_both_report(repo, *places):
+    """Both modes exit 1 and print the same findings, one per place (`path:line`)."""
+    tree, staged = scan(repo, "--tree"), scan(repo, "--staged")
+    assert (tree.returncode, staged.returncode) == (1, 1), (tree, staged)
+    lines = sorted(staged.stdout.splitlines())
+    assert lines == sorted(tree.stdout.splitlines())
+    assert [line.split(": ")[0] for line in lines] == sorted(places)
+
+
+@pytest.mark.parametrize("attribute", ["-diff", "binary", "diff=conv", "-text", "diff=marked"])
+def test_both_modes_scan_a_file_whatever_its_attributes(repo, attribute):
+    git(repo, "config", "diff.conv.textconv", "echo converted")
+    git(repo, "config", "diff.marked.binary", "true")
+    write(repo, ".gitattributes", "*.dat %s\n" % attribute)
+    write(repo, "a.dat", "one\nk = " + AWS + "\n")
+    git(repo, "add", ".")
+    assert_both_report(repo, "a.dat:2")
+
+
+def test_staged_scan_covers_the_whole_index_from_a_subfolder(repo):
+    git(repo, "config", "diff.relative", "true")
+    write(repo, "sub/in.txt", "k = " + AWS + "\n")
+    write(repo, "out.txt", "k = " + AWS + "\n")
+    git(repo, "add", ".")
+    r = scan(repo, "--staged", "sub")
+    assert r.returncode == 1 and "sub/in.txt:1:" in r.stdout and "out.txt:1:" in r.stdout, r
+    assert "in.txt:1:" in scan(repo, "--tree", "sub").stdout
+
+
+@pytest.mark.parametrize("setting", ["true", "copies"])
+def test_both_modes_scan_a_file_at_its_new_path(repo, setting):
+    """fixtures/ is ignored; the same content at a path that is not ignored is scanned."""
+    git(repo, "config", "diff.renames", setting)
+    write(repo, ".secret-guard.json", json.dumps({"ignore_paths": ["fixtures/*"]}))
+    write(repo, "fixtures/s.txt", "k = " + AWS + "\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "fixture")
+    git(repo, "mv", "fixtures/s.txt", "moved.txt")
+    assert_both_report(repo, "moved.txt:1")
+
+
+def test_staged_scan_reads_the_blob_that_will_be_committed(repo):
+    stage(repo, "a.txt", "k = " + AWS + "\n")
+    write(repo, "other.txt", "harmless\n")
+    blob = git(repo, "rev-parse", ":a.txt").strip()
+    git(repo, "replace", blob, git(repo, "hash-object", "-w", "other.txt").strip())
+    write(repo, "a.txt", "harmless\n")  # else git may read the unchanged working file instead
+    r = scan(repo, "--staged")
+    assert r.returncode == 1 and "a.txt:1:" in r.stdout, r
+
+
+BIG = b"filler\n" * 200000  # 1.4 MB
+CONTENTS = {
+    "NUL first": (b"\0\0\nk = %s\n", 2),
+    "NUL next to the value": (b"one\nk = \0%s\0tail\n", 2),
+    "NUL after 8000 bytes": (b"one\nk = %s\n" + b"x" * 9000 + b"\0\n", 2),
+    "over 1 MB": (BIG + b"k = %s\n", 200001),
+    "over 1 MB with a NUL": (b"\0\n" + BIG + b"k = %s\n", 200002),
+}
+
+
+@pytest.mark.parametrize("content,line", CONTENTS.values(), ids=CONTENTS.keys())
+def test_both_modes_scan_every_size_and_content(repo, content, line):
+    (repo / "a.bin").write_bytes(content.replace(b"%s", AWS.encode()))
+    git(repo, "add", "a.bin")
+    assert_both_report(repo, "a.bin:%d" % line)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32"])
+def test_both_modes_scan_wide_text(repo, encoding):
+    (repo / "a.env").write_bytes(("one\r\nk = " + AWS + "\r\n").encode(encoding))
+    git(repo, "add", "a.env")
+    assert_both_report(repo, "a.env:2")
+
+
+def test_a_value_split_by_nul_bytes_is_reported_once(repo):
+    """A record is read as it is and with its NUL bytes left out; one value is one finding."""
+    (repo / "a.bin").write_bytes(b"\0 k = " + AWS.encode() + b" \0\n")
+    git(repo, "add", "a.bin")
+    assert_both_report(repo, "a.bin:1")
+
+
+def test_line_numbers_count_context_lines(repo, monkeypatch):
+    lines = ["line %d\n" % i for i in range(1, 13)]
+    stage(repo, "a.txt", "".join(lines))
+    git(repo, "commit", "-q", "-m", "a")
+    lines[3], lines[7] = "changed\n", "k = " + AWS + "\n"
+    stage(repo, "a.txt", "".join(lines))
+    git(repo, "config", "diff.interHunkContext", "9")
+    assert "a.txt:8:" in scan(repo, "--staged").stdout
+    monkeypatch.setenv("GIT_DIFF_OPTS", "--unified=3")
+    assert "a.txt:8:" in scan(repo, "--staged").stdout
+
+
+# --- a tracked path that was not read is named ---
+
+def test_tree_scan_names_each_tracked_path_it_did_not_read(repo):
+    for name in ("gone.txt", "swapped/x.txt", "read.txt"):
+        stage(repo, name, "harmless\n")
+    (repo / "gone.txt").unlink()
+    (repo / "swapped" / "x.txt").unlink()
+    (repo / "swapped" / "x.txt").mkdir()
+    r = scan(repo, "--tree")
+    assert r.returncode == 0, r
+    assert "not scanned: gone.txt: " in r.stderr and "not scanned: swapped/x.txt: " in r.stderr
+    assert "read.txt" not in r.stderr
+    assert "2 tracked path(s) not scanned" in r.stdout
+
+
+def test_tree_scan_names_a_tracked_link(repo):
+    symlink_or_skip("README.md", repo / "link.md")
+    git(repo, "add", "link.md")
+    r = scan(repo, "--tree")
+    assert r.returncode == 0 and "not scanned: link.md: " in r.stderr, r
+    assert "1 tracked path(s) not scanned" in r.stdout
+
+
+def test_unread_paths_are_named_next_to_findings_too(repo):
+    stage(repo, "gone.txt", "harmless\n")
+    (repo / "gone.txt").unlink()
+    stage(repo, "a.txt", "k = " + AWS + "\n")
+    r = scan(repo, "--tree")
+    assert r.returncode == 1 and "a.txt:1:" in r.stdout and "gone.txt" in r.stderr, r
+
+
+def test_staged_scan_names_an_unmerged_path(repo):
+    base = git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    git(repo, "checkout", "-q", "-b", "other")
+    write(repo, "README.md", "theirs\n")
+    git(repo, "commit", "-q", "-am", "theirs")
+    git(repo, "checkout", "-q", base)
+    write(repo, "README.md", "ours\n")
+    git(repo, "commit", "-q", "-am", "ours")
+    assert run(["git", "-C", str(repo), "merge", "other"]).returncode != 0
+    r = scan(repo, "--staged")
+    assert r.returncode == 0 and "not scanned: README.md: " in r.stderr, r
+    assert "1 tracked path(s) not scanned" in r.stdout
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+def test_a_full_scan_says_only_clean(repo, mode):
+    stage(repo, "a.txt", "harmless\n")
+    r = scan(repo, mode)
+    assert (r.returncode, r.stdout, r.stderr) == (0, "secret_guard: clean\n", "")
+
+
+# --- names git quotes, and patterns whose first group may not take part ---
+
+ODD_NAMES = ['quo"te.txt', "tab\there.txt", "trailing ", " leading", "back\\slash.txt",
+             "new\nline.txt", "a b.txt", "caf\u00e9 \"x\".txt", "\"b/x\"", "bell\a.txt"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows allows none of these names")
+@pytest.mark.parametrize("name", ODD_NAMES)
+def test_both_modes_name_and_ignore_an_odd_path_alike(repo, name):
+    stage(repo, name, "k = " + AWS + "\n")
+    tree, staged = scan(repo, "--tree"), scan(repo, "--staged")
+    assert (tree.returncode, staged.returncode) == (1, 1), (tree, staged)
+    assert staged.stdout == tree.stdout and len(staged.stdout.splitlines()) == 1
+    write(repo, ".secret-guard.json", json.dumps({"ignore_paths": [name]}))
+    assert [scan(repo, m).returncode for m in ("--tree", "--staged")] == [0, 0]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a file system that takes any bytes")
+def test_both_modes_scan_a_file_whose_name_is_not_utf_8(repo):
+    with open(os.path.join(os.fsencode(str(repo)), b"bad\xff.txt"), "wb") as f:
+        f.write(("k = " + AWS + "\n").encode())
+    git(repo, "add", ".")
+    assert_both_report(repo, "bad\\udcff.txt:1")
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+def test_output_escapes_control_characters_in_a_value(repo, mode):
+    write(repo, ".secret-guard.json", json.dumps({
+        "extra_patterns": [{"label": "after mark", "regex": "mark(.{6,})"}]}))
+    stage(repo, "a.txt", "mark\x1b[2Jabcdef\n")
+    r = scan(repo, mode)
+    assert r.returncode == 1 and "\x1b" not in r.stdout and "\\x1b[2J" in r.stdout, r
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+@pytest.mark.parametrize("regex,text,shown", [
+    ("(alpha)|(kilo)", "a kilo b", "kilo... (4 chars)"),
+    ("(alpha)|(kilo)", "a alpha b", "alph... (5 chars)"),
+    ("(?:id=(\\d+)|code-\\d+)", "code-77", "code... (7 chars)"),
+])
+def test_a_first_group_that_takes_no_part_falls_back_to_the_match(repo, mode, regex, text, shown):
+    write(repo, ".secret-guard.json", json.dumps({
+        "ignore_paths": [".secret-guard.json"],
+        "extra_patterns": [{"label": "word", "regex": regex}]}))
+    stage(repo, "a.txt", text + "\n")
+    r = scan(repo, mode)
+    assert r.returncode == 1 and "Traceback" not in r.stderr, r
+    assert r.stdout == "a.txt:1: word: %s\n" % shown
 
 
 def test_not_a_git_repo_is_an_error(tmp_path):
