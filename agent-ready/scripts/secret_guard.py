@@ -30,7 +30,8 @@ Design notes
     with a merge conflict. The exit code stays 0, so read that line where it matters.
   * The modes read different copies: --staged what git will commit, --tree the files on disk.
     They differ after an unstaged edit and under a clean/smudge filter. --staged reads added
-    lines only; a moved or copied file counts as added in full.
+    lines only; a moved or copied file counts as added in full. Where the user's git config has
+    a textconv driver, --staged scans the converted text too, with its line numbers.
   * --dir is the repository root. Given a subfolder, --staged still scans the whole index, with
     paths from the root, and --tree scans that subfolder, with paths from there.
   * Out of reach in both modes: a value that is compressed, encrypted, encoded (base64) or split
@@ -289,6 +290,12 @@ def path_ignored(path, cfg):
     return any(fnmatch.fnmatch(path, pat) for pat in cfg["ignore_paths"])
 
 
+def file_name(raw):
+    """A path git printed, as this platform's file functions take it. Any bytes are accepted:
+    on Windows os.fsdecode() raises for a name that is not UTF-8."""
+    return raw.decode("utf-8", "surrogateescape") if os.name == "nt" else os.fsdecode(raw)
+
+
 def git_command(root, *args):
     return ["git", "--no-replace-objects", "-C", str(root), "-c", "core.quotepath=off"] + list(args)
 
@@ -311,7 +318,7 @@ def header_path(raw):
         name = re.sub(rb"\\([0-7]{3}|.)",
                       lambda m: bytes([int(m.group(1), 8)]) if len(m.group(1)) == 3
                       else C_ESCAPES.get(m.group(1), m.group(1)), name[1:-1])
-    return None if name == b"/dev/null" else os.fsdecode(name[len(b"b/"):])
+    return None if name == b"/dev/null" else file_name(name[len(b"b/"):])
 
 
 def scan_diff(records, cfg):
@@ -325,7 +332,7 @@ def scan_diff(records, cfg):
             path, in_header = None, True
         elif raw.startswith(b"* Unmerged path "):
             path = None
-            name = os.fsdecode(raw[len(b"* Unmerged path "):].rstrip(b"\n"))
+            name = file_name(raw[len(b"* Unmerged path "):].rstrip(b"\n"))
             if not path_ignored(name, cfg):
                 unread.append((name, "it has a merge conflict"))
         elif in_header and raw.startswith(b"+++ "):
@@ -343,19 +350,30 @@ def scan_diff(records, cfg):
     return findings, unread
 
 
-def scan_staged(root, cfg):
+def scan_staged_as(root, cfg, *how):
     # Fixed here, whatever the user's git config or a .gitattributes file says: the prefixes and
-    # the folder that paths start from, which the parsing relies on, and that each file is shown
-    # as it is, not converted, not as "binary" and not as a move without its lines.
+    # the folder that paths start from, which the parsing relies on, and that a moved file is
+    # shown with its lines.
     # The output is read as it comes, so a large diff is never held in memory whole. What git has
     # to say goes to stderr.
     command = git_command(root, "-c", "diff.relative=false", "diff", "--cached", "--unified=0",
-                          "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-renames",
-                          "--src-prefix=a/", "--dst-prefix=b/")
+                          "--no-color", "--no-ext-diff", "--no-renames",
+                          "--src-prefix=a/", "--dst-prefix=b/", *how)
     with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
         findings, unread = scan_diff(proc.stdout, cfg)
     if proc.returncode != 0:
         die("secret_guard: git diff failed (exit %d)" % proc.returncode)
+    return findings, unread
+
+
+def scan_staged(root, cfg):
+    # Every file as it is: not as "binary", not converted.
+    findings, unread = scan_staged_as(root, cfg, "--text", "--no-textconv")
+    if git(root, "config", "--get-regexp", r"^diff\..*\.textconv$").returncode == 0:
+        # And what the user's converters make of it: the text of a compressed document, say.
+        seen = {(f.path, f.label, f.value) for f in findings}
+        converted, _ = scan_staged_as(root, cfg, "--textconv")
+        findings += [f for f in converted if (f.path, f.label, f.value) not in seen]
     return findings, unread
 
 
@@ -365,7 +383,7 @@ def scan_tree(root, cfg):
         die("secret_guard: git ls-files failed: %s"
             % proc.stderr.decode("utf-8", "replace").strip())
     findings, unread = [], []
-    for name in map(os.fsdecode, proc.stdout.split(b"\0")):
+    for name in map(file_name, proc.stdout.split(b"\0")):
         if not name or path_ignored(name, cfg):
             continue
         try:

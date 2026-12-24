@@ -483,6 +483,16 @@ def test_both_modes_scan_a_file_whatever_its_attributes(repo, attribute):
     assert_both_report(repo, "a.dat:2")
 
 
+def test_staged_scan_reads_converted_text_as_well(repo):
+    git(repo, "config", "diff.conv.textconv", "echo 'k = %s' #" % AWS)
+    write(repo, ".gitattributes", "*.dat diff=conv\n")
+    write(repo, "a.dat", "packed\nk = " + GITHUB + "\n")
+    git(repo, "add", ".")
+    r = scan(repo, "--staged")
+    assert r.returncode == 1, r
+    assert "a.dat:2: GitHub token" in r.stdout and "a.dat:1: AWS access key id" in r.stdout
+
+
 def test_staged_scan_covers_the_whole_index_from_a_subfolder(repo):
     git(repo, "config", "diff.relative", "true")
     write(repo, "sub/in.txt", "k = " + AWS + "\n")
