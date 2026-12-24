@@ -345,6 +345,14 @@ def own_gate_names(folder):
     return init(folder / "demo", dict(PY, **{"scripts/check.py": "print('spelling is fine')\n"}))
 
 
+@shape("no-identity", "git does not know who commits", 3, "bootstrap.py: git commit failed: ")
+def no_identity(folder):
+    repo = init(folder / "demo", PY)
+    git(repo, "config", "user.name", "")
+    git(repo, "config", "user.email", "")
+    return repo
+
+
 @shape("dotfiles-ignored", ".gitignore leaves out every dotfile", 1, "is ignored by git")
 def dotfiles_ignored(folder):
     repo = init(folder / "demo", PY)
@@ -385,6 +393,7 @@ def windows_text(folder):
     files = {rel: text.replace("\n", "\r\n") for rel, text in PY.items()}
     files["AGENTS.md"] = "\ufeff# Testing the demo\r\n\r\nRun `pytest`.\r\n"
     files["tools/package.json"] = '\ufeff{\r\n  "scripts": {"lint": "true"}\r\n}\r\n'
+    files[".gitlab-ci.yml"] = "test:\r\n  script:\r\n    - pytest\r\n"
     return init(folder / "demo", files)
 
 

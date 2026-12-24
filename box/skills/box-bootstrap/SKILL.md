@@ -32,8 +32,10 @@ external blocker, and D's missing history is not one.
 
 ## Inputs
 
-- **REPO**: a local git checkout, at its top, with at least one commit and no uncommitted
-  changes to tracked files.
+- **REPO**: a local git checkout, at its top, with at least one commit, no uncommitted
+  changes to tracked files and all of them on disk (not a sparse checkout).
+- **Default branch**: a local branch. Without `--base` it is `main`, `master`, `trunk` or what
+  `origin/HEAD` names, else the only branch there is; with several to choose from it stops.
 - **Profile**: from REPO's `.box-profile`, or `--profile home|corporate`. With neither it stops
   (exit 2); it never guesses. An explicit profile is recorded in `.box-profile` on the branch.
 - **Stack**: Python only. Another stack, a mixed repo, or one with no stack marker stops it
@@ -54,11 +56,13 @@ external blocker, and D's missing history is not one.
    each missing item, and commits them on the branch (default `box-bootstrap`, created from the
    default branch). It repeats for at most 3 rounds, then re-audits once more and prints each
    item as found or missing, the stubs to fill in, the track-record items and the owner steps.
+   Its `To undo:` line gives the git commands that take the run back.
    Exit 0: every item is present. Exit 1: items are still missing, each with the reason (a
-   git-ignored target, an AGENTS.md git does not track, or an existing file the collectors do
-   not accept); fix those by hand and run it again. Exit 2: usage error. Exit 3: git or I/O
-   error, or a target behind a link or outside the repo, refused before the round writes
-   anything. A round whose write or commit fails removes its files again.
+   git-ignored target, an AGENTS.md that git does not track or that is a link, hard-linked or
+   read-only, or an existing file the collectors do not accept); fix those by hand and run it
+   again. Exit 2: usage error. Exit 3: git or I/O error, a sparse checkout, or a target behind a
+   link, in a submodule or nested repository, or outside the repo, refused before the round
+   writes anything. A round whose write or commit fails removes its files again.
 3. **Run the new gate locally** on the branch: `python scripts/check.py`. On a project with no
    tests yet it fails, because a gate that runs nothing is not a gate. Say so in the change
    description; do not add a placeholder test to turn it green. On a host-neutral profile, run
@@ -105,5 +109,6 @@ collectors, but they prove nothing until a worker fills them in from the code.
   retries and gate-config edits; a test weakened some other way (a looser assertion) passes it.
 - The collectors match file names and keywords, so "present" means the item exists where the
   audit looks, not that it is right. The re-audit's judge and the owner's review decide that.
+  A script or workflow of your own under one of bootstrap's names is printed as `Kept`.
 - The generated workflows were not run on a hosted CI service by these tests: the tests check
   them with box-audit's workflow parser and run the scripts they call.

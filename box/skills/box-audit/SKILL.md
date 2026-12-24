@@ -152,7 +152,9 @@ evidence as partial at best.
   person acting on the card, not for the audit.
 - Files under a `templates/`, `fixtures/`, `examples/` or `testdata/` folder are copies the
   repo ships or tests with, not its own box: the `repo` collector lists them once, and no other
-  collector counts them.
+  collector counts them. The same goes for submodules and for tracked files that are not on disk.
+- Tests, oracles and AGENTS.md files under `vendor/`, `third_party/` or `node_modules/` belong to
+  another project and are not counted.
 - Workflows are read line by line, not by a YAML parser: anchors, aliases and multi-line flow
   collections are not followed.
 - Git sees none of the caller's `GIT_*` variables, so a `safe.directory` set only in a file

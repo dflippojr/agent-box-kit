@@ -118,7 +118,8 @@ def git(repo, *args, check=True):
     except OSError as exc:
         raise Failure(3, "cannot run git: %s" % exc)
     if check and p.returncode != 0:
-        raise Failure(3, "git %s failed: %s" % (" ".join(args), p.stderr.strip()))
+        # Not every argument: a round's file list would bury git's reason.
+        raise Failure(3, "git %s failed: %s" % (args[0], p.stderr.strip()))
     # Only the line ending: a path or the first of several lines may begin or end in a space.
     return p.stdout.rstrip("\n") if p.returncode == 0 else None
 
