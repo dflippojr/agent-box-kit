@@ -24,7 +24,9 @@ Usage:
               name containing "instruction", "memory", "rules" or "prompt". If the judge rewrote
               the copy (a refreshed login) and the original is unchanged, the copy is written back
               with the original's file mode, to the path the original resolved to when it was
-              copied; if a folder on that path has since become a link, it is not written back.
+              copied; if a folder on that path has since become a link, it is not written back, nor
+              is an empty copy, a JSON file that is no longer valid JSON, or, of a judge that was
+              stopped, a file in any other format: it may be half written.
               Linux and macOS only: it needs folder descriptors (openat), so on Windows it is
               refused (exit 2).
   --work-root Where the judge's temporary home and working directory are made (default: the
@@ -47,14 +49,19 @@ are deleted afterwards. A run that is killed cannot delete them, and its copied 
 behind, so each run first deletes judge folders in the work root older than two hours (or twice
 --timeout, if longer). It deletes only folders a run marked as its own, never a link, and never
 one that is, holds or sits inside a git checkout (a .git folder or file). When audit.py calls it,
-it also refuses a --copy-home file whose write-back would land in the audited checkout. A killed
-run can also leave the judge process running: stop it by hand.
+it also refuses a --copy-home file whose write-back would land in the audited checkout. 
+When the judge returns or times out, what is left in its process group is ended: SIGTERM, and
+SIGKILL 3 seconds later. Ctrl+C, SIGTERM and a closed terminal (SIGHUP) do the same, delete both
+directories and end `run` with 1 and `probe` with 3; another signal meanwhile changes nothing, and
+one the script was started to ignore (nohup) stays ignored (box/lib/live.py). Not covered: after
+kill -9 or Ctrl+\\ the judge runs on (stop it by hand) and the directories stay, Ctrl+Z stops only
+this script, and on Windows only the judge itself is stopped, not what it started.
 This isolates startup context. It is not a sandbox: the judge can still
 read any path it is told about. If the CLI has its own flag that turns off instruction discovery,
 add it to COMMAND as well.
 
-Exit codes: 0 judge exited 0 and wrote output (probe: PASS); 1 judge failed, timed out or wrote
-nothing (probe: LEAK, the isolated judge quoted FILE); 2 usage error (missing prompt or evidence,
+Exit codes: 0 judge exited 0 and wrote output (probe: PASS); 1 judge failed, timed out, was
+interrupted or wrote nothing (probe: LEAK, the isolated judge quoted FILE); 2 usage error (missing prompt or evidence,
 a probe FILE that is missing or cannot be read, refused --copy-home, unsafe --work-root, command
 not found); 3 probe inconclusive (the baseline did not quote FILE either, or a judge call failed).
 """
@@ -75,6 +82,7 @@ import tempfile  # noqa: E402
 
 import scorecard  # noqa: E402
 from isolation import run  # noqa: E402  the isolated judge run, shared with skill-eval
+from live import Ended, Live  # noqa: E402
 
 SKILL = Path(__file__).resolve().parent.parent
 STANDARD = SKILL.parent.parent / "STANDARD.md"
@@ -125,20 +133,29 @@ def probe(instructions, command, keep=(), copy=(), timeout=600, work_root=None):
     if not exe:
         print("judge: command not found: %s" % command[0], file=sys.stderr)
         return 2
+    live = Live()
+    with live.ended_by_signals():
+        return _probe(marks, exe, command, keep, copy, timeout, work_root, live)
+
+
+def _probe(marks, exe, command, keep, copy, timeout, work_root, live):
     root = Path(tempfile.mkdtemp(prefix="box-audit-probe-"))
     try:
         (root / "prompt.md").write_text(PROBE, encoding="utf-8")
         with open(root / "prompt.md", "rb") as stdin:
-            p = subprocess.run([exe] + list(command[1:]), stdin=stdin, cwd=str(root),
-                               capture_output=True, timeout=timeout)
+            p = live.run([exe] + list(command[1:]), stdin=stdin, cwd=str(root),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
         baseline = len(marks & shingles(p.stdout.decode("utf-8", errors="replace")))
         out = root / "isolated.txt"
-        code = run(root, command, keep, copy, timeout, str(out), work_root)
+        code = run(root, command, keep, copy, timeout, str(out), work_root, live=live)
         if code == 2:
             return 2
         isolated = len(marks & shingles(out.read_text(encoding="utf-8"))) if code == 0 else None
     except subprocess.TimeoutExpired:
         baseline, isolated = 0, None
+    except Ended as e:
+        print("judge: %s" % e, file=sys.stderr)
+        return 3
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("baseline quoted %d eight-word runs of the instructions; isolated quoted %s"

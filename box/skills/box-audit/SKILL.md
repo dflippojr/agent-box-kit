@@ -81,7 +81,8 @@ lacks): pass an API key with `--keep-env` instead.
    problems. It writes the card's `- Standard:` line, a hash of the rubric that scored it.
    Exit 0 means the card is written and valid. `audit.py` refuses (exit 2) any output,
    temp or cache path inside the checkout; run it with `python -B` from outside the checkout.
-   Its docstring lists each refusal.
+   Its docstring lists each refusal. Ctrl+C or a `kill` ends the judge too; `kill -9` leaves it
+   running (`judge.py` lists the rest).
 
    If your harness starts isolated sessions its own way, use `--bundle-only <folder>` instead of
    the judge command, give the judge `<folder>/prompt.md` as its whole input, save its answer as

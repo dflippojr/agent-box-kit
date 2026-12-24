@@ -202,7 +202,11 @@ def handlers():
 
 
 @pytest.mark.parametrize("missing", [None, "SIGHUP"])
-def test_the_old_handlers_come_back(live, monkeypatch, missing):
+def test_the_old_handlers_come_back(live, monkeypatch, request, missing):
+    for name in NAMES:  # whatever this test run was started with: a background job ignores SIGINT
+        number = getattr(signal, name)
+        request.addfinalizer(lambda n=number, old=signal.getsignal(number): signal.signal(n, old))
+        signal.signal(number, signal.SIG_DFL)
     before = handlers()
     if missing:
         number = getattr(signal, missing, None)

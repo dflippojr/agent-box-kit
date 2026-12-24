@@ -55,6 +55,9 @@ virtual environment in it, say). Without -B, a prefix inside the checkout is ref
 but what startup already wrote cannot be undone, and a Python installed inside the checkout is
 not detected. The script turns bytecode off at its first statement.
 
+Ctrl+C, SIGTERM or a closed terminal while the judge runs ends the judge too, and the exit is 1;
+`judge.py` says what that does not cover.
+
 Exit codes: 0 card written and valid (or bundle written); 1 judge failed, or the card is still
 invalid after the retry (it is written anyway, with the problems printed); 2 usage error,
 including an --out or --bundle-only folder that cannot be made or written to. An --out like that

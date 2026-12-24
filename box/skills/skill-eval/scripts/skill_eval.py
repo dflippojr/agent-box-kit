@@ -67,6 +67,14 @@ agent, exit_zero and the judge start with its default action; the agent and the 
 the harness's limits just after they were compared with the baseline, and exit_zero with the
 baseline's.
 
+On Ctrl+C, SIGTERM or a closed terminal (SIGHUP) the run starts nothing more, ends each agent,
+judge and exit_zero command that runs, with its process group (SIGTERM, and SIGKILL 3 seconds
+later: box/lib/live.py), deletes their folders, writes the report on what ran and exits 3, all within seconds. A session or judge call it
+ended is left out of the comparison and charged at its cap. Another signal meanwhile changes
+nothing. One the harness was started to ignore (nohup) stays ignored. Not covered: kill -9 and
+Ctrl+\\ leave the agents running, Ctrl+Z stops only the harness, and on Windows Ctrl+C may be
+seen only when a session ends.
+
 Text from a session or a judge that holds a lone surrogate, which UTF-8 cannot encode, is written
 with it escaped (\\ud83d); a task set that holds one is refused (exit 2).
 
@@ -80,8 +88,8 @@ folder, budget, an agent command that is not on PATH, looked for before any sess
 --out, an --out that already holds a run's file; for `report`, a meta.json without the run's
 keys); 3 the run stopped early: the cost cap left too little for the next session, a session
 lowered a hard resource limit of the harness's, a limit of the harness's was lowered between
-sessions, a record could not be written to runs.jsonl or judgments.jsonl, or a judge folder
-could not be written or read. Exit 3 also means meta.json, report.md or results.json could not
+sessions, a record could not be written to runs.jsonl or judgments.jsonl, a judge folder could
+not be written or read, or a signal stopped it (Ctrl+C, SIGTERM, SIGHUP). Exit 3 also means meta.json, report.md or results.json could not
 be written or was replaced during the run (for `report`, report.md or results.json could not be
 written). Each is said on stderr, naming the session or pair where there is one, and a file
 written in part is removed. The report and meta.json, where they could be written, cover what ran
@@ -115,6 +123,7 @@ from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 import blind  # noqa: E402
 import isolation as iso  # noqa: E402
 import report  # noqa: E402
+from live import Live  # noqa: E402
 import runner  # noqa: E402
 import paths  # noqa: E402
 from paths import inside  # noqa: E402
@@ -634,9 +643,11 @@ def _start(args):
     # is reset to its default action when a child starts (exec), so no code runs in the child.
     if xcpu is not None and threading.current_thread() is threading.main_thread():
         old_xcpu = signal.signal(xcpu, caught)
+    live = Live()
     try:
-        return _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgments,
-                    ends)
+        with live.ended_by_signals():
+            return _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs,
+                        judgments, ends, live)
     finally:
         if old_xcpu is not None:
             signal.signal(xcpu, old_xcpu)
@@ -650,7 +661,8 @@ def caught(signum, frame):
     """SIGXCPU's handler while a run lasts: it does nothing."""
 
 
-def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgments, ends):
+def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgments, ends,
+         live):
     seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), "big")
     meta = {"skill": tasks["skill"], "a": {"name": Path(args.a).resolve().name, "sha": a_sha},
             "b": {"name": Path(args.b).resolve().name, "sha": b_sha},
@@ -677,7 +689,7 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
     budget = Budget(args.max_cost_usd)
     folders = {"A": Path(args.a), "B": Path(args.b)}
     stopped, why_stopped = threading.Event(), []
-    common = dict(keep=args.keep_env, copy=args.copy_home, timeout=args.timeout)
+    common = dict(keep=args.keep_env, copy=args.copy_home, timeout=args.timeout, live=live)
 
     def stop(why, by=None):
         """Stop the run; the first reason given is the one the report shows. `by` names the
@@ -688,8 +700,20 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
                 print("skill-eval: the run stops: %s" % why, file=sys.stderr)
         stopped.set()
 
+    def each(work, items):
+        """work(item) for each of items, --jobs at a time. Whatever ends the wait for them, the
+        processes are ended before the pool waits for its threads, which delete the folders."""
+        with ThreadPoolExecutor(args.jobs) as pool:
+            try:
+                list(pool.map(work, items))
+            except BaseException as e:
+                live.end("stopped by %s" % type(e).__name__)
+                raise
+        if live.ended:
+            stop(live.ended)
+
     def no_room(cap):
-        if stopped.is_set():
+        if stopped.is_set() or live.ended:
             return True
         if not budget.reserve(cap):
             stop("the %.2f USD cap left too little for the next session" % args.max_cost_usd)
@@ -741,8 +765,7 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
             for v in (("A", "B") if i % 2 == 0 else ("B", "A")):
                 jobs.append(("task", t["id"], i, v, t["prompt"], t["files"], t["checks"],
                              t.get("allow"), args.run_budget_usd))
-    with ThreadPoolExecutor(args.jobs) as pool:
-        list(pool.map(lambda j: session(*j), jobs))
+    each(lambda j: session(*j), jobs)
 
     if not args.no_judge and not stopped.is_set():
         by_id = {t["id"]: t for t in tasks["tasks"]}
@@ -753,7 +776,7 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
             if no_room(cap):
                 return
             between_sessions()
-            if stopped.is_set():
+            if stopped.is_set() or live.ended:
                 budget.settle(cap, 0.0)
                 return
             x, y = (a, b) if x_is_a else (b, a)
@@ -767,7 +790,8 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
             else:
                 result, cost, _, _ = runner.read_session(text or "", profile, "")
                 verdict = blind.parse(result, tasks["dimensions"]) if result else None
-                error = None if verdict else "judge exit %d; reply not readable" % code
+                error = None if verdict else live.ended or (
+                    "judge exit %d; reply not readable" % code)
                 try:
                     keep_bundle(out, out_fd, "%s-%d" % (task_id, repeat + 1), prompt, text)
                 except OSError as e:  # --out/judge could not be written
@@ -800,14 +824,13 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
                 reply = folder / "reply.txt"
                 argv = runner.argv_for(profile, args.judge_model, cap, judge=True)
                 code = iso.run(folder, argv, args.keep_env, args.copy_home, args.timeout,
-                               str(reply), work_root)
+                               str(reply), work_root, live=live)
                 text = reply.read_text(encoding="utf-8") if code == 0 and reply.is_file() else None
                 return text, code
             finally:
                 shutil.rmtree(str(folder), ignore_errors=True)
 
-        with ThreadPoolExecutor(args.jobs) as pool:
-            list(pool.map(judge, blind.pairs(runs.rows(), seed)))
+        each(judge, blind.pairs(runs.rows(), seed))
         # Pairs with a failed session are scored by rule only when every pair was judged.
         meta["judged"] = not stopped.is_set()
 
@@ -818,8 +841,7 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
                 for v in (("A", "B") if i % 2 == 0 else ("B", "A")):
                     jobs.append(("near_miss", "near-miss-%d" % n, i, v, prompt, {}, [], None,
                                  args.trigger_budget_usd))
-        with ThreadPoolExecutor(args.jobs) as pool:
-            list(pool.map(lambda j: session(*j), jobs))
+        each(lambda j: session(*j), jobs)
 
     between_sessions()  # a soft limit lowered meanwhile is put back before the files are written
     if stopped.is_set():

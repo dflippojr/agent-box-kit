@@ -118,7 +118,8 @@ python scripts/skill_eval.py run --tasks <task set> --a <folder of A> --b <folde
   Failures below). Exit 2: nothing ran, because an input was refused or the profile's command is
   not on PATH. Exit 3: the run stopped early (the cost cap, a session that lowered a hard
   resource limit of the harness's, a limit lowered between sessions, a record that could not
-  be written, or a judge folder that could not be written or read), or `meta.json`,
+  be written, a judge folder that could not be written or read, or Ctrl+C, a `kill` or a
+  closed terminal), or `meta.json`,
   `report.md` or `results.json` could not be written or was replaced during the run. Each is
   said on stderr.
   Where they could be written, the report and `meta.json` cover what ran and say why it
@@ -301,6 +302,9 @@ with `--keep-env`. Nothing in the harness assumes a code host.
 - Isolation covers startup context, not the filesystem: a session could read a path it is told
   about, and its shell commands run as you. Keep tasks synthetic and allow only the tools a task
   needs.
+- `kill -9` and Ctrl+\ leave the agents running, and Ctrl+Z stops only the harness. On Windows
+  Ctrl+C may act only when a session ends, and only the agent itself is ended. Any other stop
+  ends every agent, judge and check within seconds and deletes their folders.
 - Needs `../box-audit/` beside it (the isolation code), so install it as a symlink (above).
 - The trigger check counts the events the profile names. A CLI that reads the skill some other
   way is counted as not picking it.

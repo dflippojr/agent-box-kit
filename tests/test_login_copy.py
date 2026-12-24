@@ -28,6 +28,7 @@ LOGINS = {
     ".config/tool/nested/token.bin": b"\x00\xffbinary\r\nlogin\n",
     "top-level.dat": "café\n".encode("utf-8"),
 }
+REFRESHED = b'"refreshed"'  # JSON too: a JSON login is replaced only by valid JSON
 CALLERS = ("judge", "runner")
 
 
@@ -157,7 +158,7 @@ def test_a_later_copy_that_fails_stops_before_the_env_and_writes_nothing_back(
 def test_a_refreshed_login_is_written_back_however_the_session_ends(caller, ending, owner):
     tail = {"succeeds": "", "fails": "sys.exit(3)\n",
             "times out": "sys.stdout.flush()\ntime.sleep(60)\n"}[ending]
-    out = launch(caller, owner, cli(owner, refresh(LOGINS, b"refreshed") + tail),
+    out = launch(caller, owner, cli(owner, refresh(LOGINS, REFRESHED) + tail),
                  timeout=3 if ending == "times out" else 60)
     if caller == "judge":
         assert out == (0 if ending == "succeeds" else 1)
@@ -166,8 +167,10 @@ def test_a_refreshed_login_is_written_back_however_the_session_ends(caller, endi
         assert out["timed_out"] is (ending == "times out")
         assert out["exit"] == {"succeeds": 0, "fails": 3, "times out": None}[ending]
     assert len(owner["calls"]["write_back"]) == len(LOGINS)
-    for rel in LOGINS:
-        assert (owner["home"] / rel).read_bytes() == b"refreshed"
+    for rel, data in LOGINS.items():
+        # A stopped session may have been writing: only JSON shows that the file is whole.
+        kept = ending == "times out" and not rel.endswith(".json")
+        assert (owner["home"] / rel).read_bytes() == (data if kept else REFRESHED)
     assert list(owner["root"].iterdir()) == []
 
 
@@ -201,7 +204,7 @@ def test_an_unchanged_copy_leaves_the_original_untouched(caller, owner, capfd):
 @pytest.mark.parametrize("caller", CALLERS)
 def test_an_original_the_owner_changed_meanwhile_is_kept(caller, owner):
     real = owner["home"] / ".agent" / "login.json"
-    launch(caller, owner, cli(owner, refresh([".agent/login.json"], b"refreshed")
+    launch(caller, owner, cli(owner, refresh([".agent/login.json"], REFRESHED)
                               + "open(%r, 'wb').write(b'owner-newer')\n" % str(real)))
     assert real.read_bytes() == b"owner-newer"
 
@@ -216,10 +219,10 @@ def test_the_original_is_resolved_when_copied_not_when_written_back(caller, owne
     link = owner["home"] / "linked"
     os.symlink(str(first), str(link))
     retarget = "os.remove(%r)\nos.symlink(%r, %r)\n" % (str(link), str(second), str(link))
-    launch(caller, owner, cli(owner, refresh(["linked/login.json"], b"refreshed") + retarget),
+    launch(caller, owner, cli(owner, refresh(["linked/login.json"], REFRESHED) + retarget),
            copy=["linked/login.json"])
     assert owner["calls"]["write_back"][0][0] == (first / "login.json").resolve()
-    assert (first / "login.json").read_bytes() == b"refreshed"
+    assert (first / "login.json").read_bytes() == REFRESHED
     assert (second / "login.json").read_bytes() == b"other"
 
 
@@ -230,7 +233,7 @@ def test_a_folder_that_became_a_link_is_not_written_back(caller, owner, capfd):
     moved = owner["home"] / ".agent-moved"
     swap = "os.rename(%r, %r)\nos.symlink(%r, %r)\n" % (str(folder), str(moved), str(moved),
                                                          str(folder))
-    launch(caller, owner, cli(owner, refresh([".agent/login.json"], b"refreshed") + swap),
+    launch(caller, owner, cli(owner, refresh([".agent/login.json"], REFRESHED) + swap),
            copy=[".agent/login.json"])
     assert (moved / "login.json").read_bytes() == LOGINS[".agent/login.json"]
     assert "could not write back login.json: a folder on its path is now a link" in (
@@ -244,9 +247,9 @@ def test_a_written_back_login_keeps_the_owners_file_mode(caller, owner):
         os.chmod(str(owner["home"] / rel), 0o600)
     old = os.umask(0o022)
     try:
-        launch(caller, owner, cli(owner, refresh(LOGINS, b"refreshed")))
+        launch(caller, owner, cli(owner, refresh(LOGINS, REFRESHED)))
     finally:
         os.umask(old)
     for rel in LOGINS:
-        assert (owner["home"] / rel).read_bytes() == b"refreshed"
+        assert (owner["home"] / rel).read_bytes() == REFRESHED
         assert (owner["home"] / rel).stat().st_mode & 0o777 == 0o600
