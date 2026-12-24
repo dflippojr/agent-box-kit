@@ -1165,6 +1165,7 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
         if lowered and lowered[1]:
             return not_started(record, lowered)
         start, proc, lost, stdout, stderr = time.monotonic(), None, None, b"", b""
+        left = False
         try:
             try:
                 # Its own process group, stopped as soon as the session returns or times out,
@@ -1196,12 +1197,12 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
                     proc.wait(timeout=10)
         finally:
             if proc is not None:
-                live.stop(proc)
+                left = live.stop(proc)
                 live.done(proc)
             # Before anything below opens a file: a lowered soft limit is put back here.
             lowered = limits_lowered(limits)
             record["seconds"] = round(time.monotonic() - start, 1)
-            cut = record["exit"] is None or bool(live.ended)  # stopped, perhaps as it wrote one
+            cut = iso.cut_off(record["exit"], left, live)
             for original, dst, before in copied:
                 iso.write_back(original, dst, before, anchored, real_home, cut)
         state = folder_state(root, work, ids)

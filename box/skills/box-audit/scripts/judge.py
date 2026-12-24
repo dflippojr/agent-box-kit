@@ -25,8 +25,12 @@ Usage:
               the copy (a refreshed login) and the original is unchanged, the copy is written back
               with the original's file mode, to the path the original resolved to when it was
               copied; if a folder on that path has since become a link, it is not written back, nor
-              is an empty copy, a JSON file that is no longer valid JSON, or, of a judge that was
-              stopped, a file in any other format: it may be half written.
+              is an empty copy or a JSON file that is no longer valid JSON. A file in any other
+              format may be half written when the judge was stopped, died of a signal or left a
+              process running: then your file stays, and the new one is kept beside it (mode 600,
+              a name ending in .not-copied-back-<8 hex digits>, printed on stderr). If it is whole
+              and your login no longer works, put it in place; else delete it. Not noticed: a judge
+              that fails by itself in the middle of a write.
               Linux and macOS only: it needs folder descriptors (openat), so on Windows it is
               refused (exit 2).
   --work-root Where the judge's temporary home and working directory are made (default: the

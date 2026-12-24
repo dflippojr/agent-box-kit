@@ -42,6 +42,7 @@ ALLOW_ENV = ("PATH", "PATHEXT", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC",
              "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
              "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE")
 STALE_SECONDS = 7200
+HALF = "the session was cut off, so it may be half written"
 OWN_MARK = ".box-audit-judge"  # written into each judge folder: only marked folders are swept
 REFUSED_NAME = re.compile(r"\.md$|instruction|memory|rules|prompt", re.I)
 INSTRUCTION_ENTRIES = ("AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md",
@@ -231,7 +232,7 @@ def run(bundle, command, keep=(), copy=(), timeout=1800, out=None, work_root=Non
             with open(work / "prompt.md", "rb") as stdin:
                 p = live.run([exe] + list(command[1:]), stdin=stdin, cwd=str(work), env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-            cut = bool(live.ended)
+            cut = cut_off(p.returncode, p.left, live)
         except Ended as e:
             print("judge: %s" % e, file=sys.stderr)
             return 1
@@ -261,15 +262,22 @@ def run(bundle, command, keep=(), copy=(), timeout=1800, out=None, work_root=Non
         shutil.rmtree(root, ignore_errors=True)
 
 
+def cut_off(code, left, live):
+    """Whether a session may have been ended in the middle of a write: it did not return (`code`
+    None), died of a signal (negative, or above 128 behind a shell), left something running in its
+    group (`left`), or the script was told to stop."""
+    return code is None or not 0 <= code <= 128 or left or bool(live.ended)
+
+
 def broken(data, was, cut):
     """Why `data` cannot take the place of the login `was`, or None. Half a JSON file is not JSON;
-    of any other format nothing can be said when the session was stopped (`cut`)."""
+    of any other format nothing can be said when the session was cut_off() (`cut`)."""
     if not data.strip():
         return "the session left it empty"
     try:
         json.loads(was)
     except (ValueError, RecursionError):
-        return "the session was stopped, so it may be half written" if cut else None
+        return HALF if cut else None
     try:
         json.loads(data)
     except (ValueError, RecursionError):
@@ -283,7 +291,9 @@ def write_back(original, copy, before, home, real_home, cut=False):
     replaced its home, or the run folder above it, still has only its own copy read. `original`
     was resolved when it was copied and is reached from the owner's home descriptor; a folder on
     it that has become a link since is refused. A copy that is a link, not a regular file or
-    hard linked is refused, and so is one that is broken(): `cut` says that the session was stopped.
+    hard linked is refused, and so is one that is broken(): `cut` is cut_off().
+    One that is only HALF known may be a complete refresh, so it is kept beside the original, as a
+    new file with mode 600, for the owner to look at.
     The copy is read once, and the bytes hashed are the bytes written, as a new file renamed over
     the original with the original's mode."""
     try:
@@ -294,6 +304,11 @@ def write_back(original, copy, before, home, real_home, cut=False):
         if hashlib.sha256(data).hexdigest() == before or digest(original, real_home) != before:
             return
         why = broken(data, real_home.read(original)[0], cut)
+        if why == HALF:
+            odd = original.with_name("%s.not-copied-back-%s" % (original.name,
+                                                                 os.urandom(4).hex()))
+            real_home.write(odd, data, 0o600)
+            why += "; if it is whole, it is your newest login: %s" % odd
         if why:
             raise ValueError(why)
         real_home.write(original, data)

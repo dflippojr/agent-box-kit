@@ -87,16 +87,18 @@ class Live:
             _signal(proc, "SIGTERM")
 
     def stop(self, proc):
-        """End what is left of proc's group, within GRACE seconds and a bit."""
+        """End what is left of proc's group, within GRACE seconds and a bit. Whether anything
+        was."""
         if not _runs(proc):
-            return
+            return False
         with self._lock:
             self._ask(proc)
         while time.monotonic() < self._asked[proc] + GRACE:
             time.sleep(0.02)
             if not _runs(proc):
-                return
+                return True
         _signal(proc, "SIGKILL")
+        return True
 
     def start(self, argv, **popen):
         """Popen in a session of its own; done() must follow."""
@@ -149,16 +151,18 @@ class Live:
 
     def run(self, argv, timeout=None, **popen):
         """subprocess.run() for a process that end() ends. When it returns or times out, nothing in
-        its group is left."""
+        its group is left; the result's `left` says whether something was when it returned."""
         proc = self.start(argv, **popen)
         try:
             out, err = self.communicate(proc, timeout=timeout)
         finally:
-            self.stop(proc)
+            left = self.stop(proc)
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 proc.wait(timeout=10)
             self.done(proc)
-        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+        done = subprocess.CompletedProcess(argv, proc.returncode, out, err)
+        done.left = left
+        return done
 
     @contextlib.contextmanager
     def ended_by_signals(self):
