@@ -6,6 +6,7 @@ spies only record calls and pass them through to the real functions."""
 import hashlib
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -172,6 +173,50 @@ def test_a_refreshed_login_is_written_back_however_the_session_ends(caller, endi
         kept = ending == "times out" and not rel.endswith(".json")
         assert (owner["home"] / rel).read_bytes() == (data if kept else REFRESHED)
     assert list(owner["root"].iterdir()) == []
+
+
+TOML = ".tool/login.toml"
+HALF = "f = open(os.path.join(os.environ['HOME'], %r), 'w')\nf.write('t=\"b')\nf.flush()\n" % TOML
+CUT_OFF = {
+    "killed": HALF + "os.kill(os.getpid(), 9)\n",
+    "killed behind a shell": HALF + "sys.stdout.flush()\nos._exit(128 + 9)\n",
+    "a child still writes": (
+        "import subprocess\n"
+        "ready = os.path.join(os.environ['HOME'], 'ready')\n"
+        "code = %r\n"
+        "null = subprocess.DEVNULL\n"
+        "subprocess.Popen([sys.executable, '-c', code, ready], stdin=null, stdout=null, "
+        "stderr=null)\n"
+        "while not os.path.exists(ready):\n    time.sleep(0.02)\n"
+        % ("import os, sys, time\n" + HALF + "open(sys.argv[1], 'w').close()\ntime.sleep(30)\n")),
+}
+
+
+def odd_copies(owner):
+    return [p for p in (owner["home"] / TOML).parent.iterdir() if p.name != "login.toml"]
+
+
+@pytest.mark.parametrize("caller", CALLERS)
+@pytest.mark.parametrize("how", CUT_OFF)
+def test_a_login_whose_writer_was_cut_off_does_not_replace_the_owners(caller, how, owner, capfd):
+    """Nobody told the script to stop, and nothing shows that a login that is not JSON is whole.
+    What the session left is kept beside the owner's file: it may be a complete refresh."""
+    login = write(owner["home"], TOML, 't="aaaa"\n')
+    out = launch(caller, owner, cli(owner, CUT_OFF[how]), copy=[TOML])
+    code = {"killed": -9, "killed behind a shell": 137, "a child still writes": 0}[how]
+    assert out == (0 if code == 0 else 1) if caller == "judge" else out["exit"] == code, out
+    assert login.read_text() == 't="aaaa"\n'
+    kept, = odd_copies(owner)
+    assert kept.read_text() == 't="b' and stat.S_IMODE(kept.stat().st_mode) == 0o600
+    assert str(kept) in capfd.readouterr().err
+    assert list(owner["root"].iterdir()) == []
+
+
+@pytest.mark.parametrize("caller", CALLERS)
+def test_an_ordinary_end_keeps_no_odd_copy(caller, owner):
+    login = write(owner["home"], TOML, 't="aaaa"\n')
+    launch(caller, owner, cli(owner, refresh([TOML], b't="b"\n')), copy=[TOML])
+    assert login.read_text() == 't="b"\n' and odd_copies(owner) == []
 
 
 @pytest.mark.parametrize("caller", CALLERS)

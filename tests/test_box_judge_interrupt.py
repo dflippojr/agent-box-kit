@@ -162,4 +162,9 @@ def test_an_empty_or_broken_login_never_replaces_a_good_one(tmp_path, capsys, ol
     finally:
         isolation.close(home, owner)
     assert original.read_text() == (old if kept else new)
-    assert ("could not write back login" in capsys.readouterr().err) == kept
+    err = capsys.readouterr().err
+    assert ("could not write back login" in err) == kept
+    # Only what may be whole is kept for the owner: not an empty file, nor half of a JSON one.
+    odd = [p for p in original.parent.iterdir() if p != original]
+    assert [p.read_text() for p in odd] == ([new] if cut and kept else [])
+    assert all(p.stat().st_mode & 0o777 == 0o600 and str(p) in err for p in odd)
