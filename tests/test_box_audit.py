@@ -911,6 +911,20 @@ def test_host_refusals_are_recorded_not_raised(box_repo):
     assert c["ci_runs"]["status"] == "unavailable" and "403" in c["ci_runs"]["reason"]
 
 
+@pytest.mark.parametrize("branch, quoted", [("release/a#1", "release/a%231"), ("a?b", "a%3Fb"),
+                                            ("a&b", "a%26b"), ("100%25", "100%2525")])
+def test_the_default_branch_is_quoted_in_host_paths(box_repo, branch, quoted):
+    """Issue #75: such a name asked the host for another path. A `/` stays as it is."""
+    runner = fixture_host({"repos/owner/app": ({"default_branch": branch}, None)})
+    collect.collect(box_repo, slug="owner/app", runner=runner)
+    asked = [p for p in runner.calls if "/branches/" in p or "/pulls?" in p]
+    assert asked == [
+        "repos/owner/app/rules/branches/%s?per_page=100" % quoted,
+        "repos/owner/app/branches/%s" % quoted,
+        "repos/owner/app/pulls?state=closed&base=%s&sort=updated&direction=desc&per_page=100"
+        % quoted]
+
+
 def test_no_rulesets_is_not_no_protection(box_repo):
     """The rules endpoint covers rulesets only; classic protection can still require checks."""
     no_rules = {"repos/owner/app/rules/branches/main?per_page=100": ([], None)}
@@ -2046,6 +2060,14 @@ def test_audit_bundle_only_and_usage(box_repo, tmp_path):
     assert script("audit.py", box_repo, "--no-remote", "--bundle-only",
                   box_repo / "b").returncode == 2
     assert script("audit.py", box_repo, "--date", "19 Oct", "--bundle-only", out).returncode == 2
+
+
+def test_audit_bundle_only_prints_a_non_ascii_path_on_any_stdout(box_repo, tmp_path):
+    out = tmp_path / "caf\u00e9"  # issue #75
+    r = script("audit.py", box_repo, "--no-remote", "--bundle-only", out,
+               env=dict(os.environ, PYTHONIOENCODING="ascii", PYTHONUTF8="0"))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == str(out / "prompt.md")
 
 
 def test_audit_bundle_refuses_files_hard_linked_into_the_repo(box_repo, tmp_path):

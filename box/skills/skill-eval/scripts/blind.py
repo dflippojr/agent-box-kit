@@ -100,8 +100,9 @@ def parse(text, dimensions):
         raw = data.get("scores") if isinstance(data.get("scores"), dict) else {}
         for side in ("X", "Y"):
             given = raw.get(side) if isinstance(raw.get(side), dict) else {}
-            scores[side] = {d: given.get(d) if given.get(d) in SCORES else None
-                            for d in dimensions}
+            # JSON true is not a score, but in Python True == 1.
+            scores[side] = {d: given.get(d) if given.get(d) in SCORES
+                            and not isinstance(given[d], bool) else None for d in dimensions}
         return {"winner": winner, "reason": str(data.get("reason", ""))[:500], "scores": scores}
     return None
 

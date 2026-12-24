@@ -123,6 +123,7 @@ def temp_dir(repo):
 
 
 def main(argv=None):
+    sys.stdout.reconfigure(encoding="utf-8")
     argv = sys.argv[1:] if argv is None else list(argv)
     command = []
     if "--" in argv:
@@ -238,7 +239,6 @@ def main(argv=None):
             write_outside(target, text, repo)
         except OSError as e:
             return cannot_write(target, e)
-        sys.stdout.reconfigure(encoding="utf-8")
         print(target)
         if problems:
             print("CARD_INVALID after %d attempts:" % 2)
