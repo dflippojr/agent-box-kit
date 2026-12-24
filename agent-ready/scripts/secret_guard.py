@@ -20,6 +20,7 @@ Design notes
       {"extra_patterns": [{"label": "SSN-shaped", "regex": "\\b\\d{3}-\\d{2}-\\d{4}\\b"}],
        "allow_substrings": ["000-00-0000"],
        "ignore_paths": ["tests/fixtures/*"]}
+    A value of any other shape, an empty string in a list too, is an error (exit 2).
   * A pre-commit hook is a safety net, not enforcement: `git commit --no-verify` skips it.
     Back it with a CI check (run `--tree`) if the repo matters.
   * The repository is untrusted input. --tree skips a tracked file that is a link, or sits in a
@@ -169,6 +170,24 @@ def read_inside(root, rel, limit):
         return f.read(limit)
 
 
+def is_pattern(p):
+    return (isinstance(p, dict) and isinstance(p.get("label"), str)
+            and isinstance(p.get("regex"), str))
+
+
+def is_text(s):
+    """Non-empty: every value contains the empty string, so allowing it would allow everything."""
+    return isinstance(s, str) and s != ""
+
+
+# What each config key must be a list of: (check of one item, how the error says it).
+CONFIG_SHAPES = {
+    "extra_patterns": (is_pattern, "objects with a string `label` and a string `regex`"),
+    "allow_substrings": (is_text, "non-empty strings"),
+    "ignore_paths": (is_text, "non-empty strings"),
+}
+
+
 def load_config(root):
     cfg = {"extra_patterns": [], "allow_substrings": [], "ignore_paths": []}
     try:
@@ -179,10 +198,14 @@ def load_config(root):
         die("secret_guard: refusing to read %s: %s" % (CONFIG_NAME, exc))
     except (OSError, ValueError) as exc:
         die("secret_guard: cannot read %s: %s" % (CONFIG_NAME, exc))
+    except RecursionError:
+        die("secret_guard: cannot read %s: nested too deeply" % CONFIG_NAME)
     if not isinstance(raw, dict):
         die("secret_guard: %s must be a JSON object" % CONFIG_NAME)
-    for key in cfg:
+    for key, (item_ok, items) in CONFIG_SHAPES.items():
         cfg[key] = raw.get(key, [])
+        if not isinstance(cfg[key], list) or not all(item_ok(i) for i in cfg[key]):
+            die("secret_guard: `%s` in %s must be a list of %s" % (key, CONFIG_NAME, items))
     try:
         cfg["extra_patterns"] = [(p["label"], re.compile(p["regex"]))
                                  for p in cfg["extra_patterns"]]

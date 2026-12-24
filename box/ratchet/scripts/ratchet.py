@@ -158,7 +158,8 @@ def ledger_row(where, row):
         for name in ("repo", "tier", "kit_commit", "defect_source"):
             out[name] = text_field(row, name)
         for name in LEDGER_FIELDS:
-            if name not in OPTIONAL and row[name] in ("", None):
+            # Stripped: a JSONL value still has its spaces here, a CSV one does not.
+            if name not in OPTIONAL and str(row[name]).strip() == "":
                 raise ValueError("%s is empty" % name)
         out["pr"] = parse_int(row["pr"], positive=True)
         out["review_findings"] = parse_int(row["review_findings"])
