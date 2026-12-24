@@ -240,6 +240,96 @@ def test_shipped_task_sets_are_valid():
         assert skill_eval.main(["check", str(path)]) == 0, path.name
 
 
+def check_set(tmp_path, data, capsys):
+    """(exit code, stderr) of the `check` command on this task set."""
+    path = tmp_path / "typed.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    code = skill_eval.main(["check", str(path)])
+    return code, capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", [["widget-2"], {"a": 1}, 7, True, None])
+def test_a_wrongly_typed_task_id_is_a_problem_of_that_task(tmp_path, capsys, bad):
+    data = task_set()
+    data["tasks"][1]["id"] = bad
+    code, err = check_set(tmp_path, data, capsys)
+    assert code == 2 and "task 2: `id` must be a unique lowercase slug" in err
+
+
+@pytest.mark.parametrize("bad", [None, 5, True, ["out.txt"], {"p": 1}], ids=repr)
+@pytest.mark.parametrize("kind", sorted(k for k, needs in runner.CHECKS.items()
+                                        if "path" in needs))
+def test_a_wrongly_typed_path_is_a_problem_of_that_check(tmp_path, capsys, kind, bad):
+    data = task_set()
+    data["tasks"][3]["checks"].append({"type": kind, "path": bad, "pattern": "x"})
+    code, err = check_set(tmp_path, data, capsys)
+    assert code == 2 and "task widget-4: check %s: `path` must be text" % kind in err
+
+
+@pytest.mark.parametrize("bad", ["2m", "120", 0, -1, True, False, 1.5, 120.0, None, [5]], ids=repr)
+def test_a_timeout_must_be_whole_seconds_of_at_least_1(tmp_path, capsys, bad):
+    data = task_set()
+    data["tasks"][0]["checks"][4]["timeout"] = bad
+    code, err = check_set(tmp_path, data, capsys)
+    assert code == 2 and "task widget-1: check exit_zero: `timeout` must be a whole number" in err
+
+
+@pytest.mark.parametrize("good", [1, 120])
+def test_a_timeout_in_whole_seconds_is_accepted(tmp_path, capsys, good):
+    data = task_set()
+    assert check_set(tmp_path, data, capsys)[0] == 0  # no timeout at all
+    data["tasks"][0]["checks"][4]["timeout"] = good
+    assert check_set(tmp_path, data, capsys)[0] == 0
+
+
+def places(value, path=()):
+    """The path of every value in a JSON document, containers included."""
+    yield path
+    for key, v in (value.items() if isinstance(value, dict)
+                   else enumerate(value) if isinstance(value, list) else ()):
+        yield from places(v, path + (key,))
+
+
+def test_check_never_crashes_on_a_wrongly_typed_value(tmp_path, capsys):
+    """The class of bug: a value of the wrong type reaches code that assumes its type. Every value
+    of a task set, containers included, is replaced by one of each JSON type."""
+    base = dict(task_set(), dimensions={"execution": "done"})
+    base["tasks"] = base["tasks"][:5]
+    base["tasks"][0]["allow"] = ["shell"]
+    base["tasks"][0]["checks"][4]["timeout"] = 5
+    base["tasks"][0]["checks"].append({"type": "file_unchanged", "path": "README.md"})
+    crashed, seen = [], 0
+    for path in places(base):
+        if path[:1] == ("tasks",) and path[1:2] and path[1] > 0:
+            continue  # the other tasks have the same shape as the first
+        for bad in (None, True, 7, 1.5, "", "text", [], [1], [["x"]], {}, {"k": 1}):
+            data = json.loads(json.dumps(base))
+            at = data
+            for step in path[:-1]:
+                at = at[step]
+            if path:
+                at[path[-1]] = bad
+            else:
+                data = bad
+            seen += 1
+            try:
+                code, _ = check_set(tmp_path, data, capsys)
+            except Exception as e:  # noqa: BLE001  any crash is the bug
+                crashed.append((path, bad, type(e).__name__))
+            else:
+                assert code in (0, 2)
+    assert seen > 300 and crashed == []
+
+
+def test_run_refuses_a_wrongly_typed_task_set_before_any_session(env, capsys):
+    data = task_set()
+    data["tasks"][0]["checks"][4]["timeout"] = "2m"
+    env["tasks"].write_text(json.dumps(data), encoding="utf-8")
+    code, out = run_eval(env, env["a"], "--no-judge", "--no-trigger", "--repeats", "1")
+    assert code == 2 and not out.exists()
+    assert "task widget-1: check exit_zero: `timeout`" in capsys.readouterr().err
+
+
 # --- report maths ---------------------------------------------------------------------------
 
 def test_wilson_and_newcombe_match_published_values():

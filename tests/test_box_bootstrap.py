@@ -774,3 +774,61 @@ def test_readme_and_skill_point_at_box_bootstrap():
     for needed in ("bug-hunt", "deploy signals", "at most 3 rounds",
                    "python -B scripts/bootstrap.py"):
         assert needed in skill, needed
+
+
+# ----- appending to an AGENTS.md of any encoding and line ending (issue #59) ------------------
+
+def with_agents(root, data):
+    """project_with_tests with the bytes `data` committed as its AGENTS.md."""
+    repo = project_with_tests(root)
+    (repo / "AGENTS.md").write_bytes(data)
+    commit(repo, "agents")
+    return repo
+
+
+@pytest.mark.parametrize("data", [b"# Agents\n\nCaf\xe9 rule.\n", "# Agents\n".encode("utf-16"),
+                                  b"# Agents\r\n\r\nCut short \xe2\x82"],
+                         ids=["latin-1", "utf-16", "truncated"])
+def test_an_agents_md_that_is_not_utf8_stops_the_round(tmp_path, data):
+    repo = with_agents(tmp_path / "r", data)
+    before = head(repo)
+    result = bootstrap(repo, "--profile", "home", "--rounds", "1")
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "AGENTS.md is not UTF-8" in result.stderr and "by hand" in result.stderr
+    assert "Traceback" not in result.stderr and len(result.stderr.splitlines()) == 1
+    assert (repo / "AGENTS.md").read_bytes() == data
+    assert worktree_state(repo) == ("box-bootstrap\n", before, "")
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("end", [0, 1, 2], ids=["no-newline", "newline", "blank-line"])
+def test_the_proof_section_is_appended_in_the_files_own_line_endings(tmp_path, eol, end):
+    """The old bytes stay a prefix, and every byte added uses the file's line ending. One blank
+    line separates the section, however the file ended."""
+    lines = [b"# Agents", b"", "Caf\u00e9 rule one.".encode("utf-8"), b"Rule two."]
+    old = eol.join(lines) + eol * end
+    repo = with_agents(tmp_path / "r", old)
+    result = bootstrap(repo, "--profile", "home", "--rounds", "1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    new = (repo / "AGENTS.md").read_bytes()
+    assert new.startswith(old)
+    added = new[len(old):]
+    assert added.startswith(eol * (2 - end) + b"## Proving a change" + eol), added[:60]
+    assert added.endswith(eol)
+    assert added.count(b"\n") == added.count(eol) and added.count(b"\r") == added.count(b"\r\n")
+    assert (b"\r" in added) == (eol == b"\r\n")
+    assert git(repo, "show", "HEAD:AGENTS.md") and head(repo, "HEAD~1") == head(repo, "main")
+    if end:  # else git counts the last line, which had no newline, as changed
+        numstat = git(repo, "diff", "--numstat", "HEAD~1", "HEAD", "--", "AGENTS.md").split()
+        assert numstat[1] == "0" and int(numstat[0]) > 3
+
+
+@pytest.mark.parametrize("old, eol", [(b"# A\r\n\r\nOne.\r\nTwo.\n", b"\r\n"),
+                                      (b"# A\n\nOne.\nTwo.\r\n", b"\n")], ids=["crlf", "lf"])
+def test_a_file_with_both_line_endings_keeps_them_and_gets_the_common_one(tmp_path, old, eol):
+    repo = with_agents(tmp_path / "r", old)
+    result = bootstrap(repo, "--profile", "home", "--rounds", "1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    new = (repo / "AGENTS.md").read_bytes()
+    assert new.startswith(old + eol + b"## Proving a change" + eol)
+    assert (b"\r" in new[len(old):]) == (eol == b"\r\n")

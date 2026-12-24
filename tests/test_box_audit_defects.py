@@ -297,3 +297,27 @@ def test_a_partial_host_read_keeps_the_local_evidence(history, git_calls):
     assert host.calls == [LABELS, LABELS + "&page=2", ISSUES % "bug", ISSUES % "regression",
                           ISSUES % "regression" + "&page=2", ISSUES % "hunt"]
     assert git_calls == LOCAL_GIT
+
+
+# Paths git quotes by default (core.quotepath): each must count as the test file it is (#64). The
+# last holds a line separator, which str.splitlines() ends a line at and git's output does not.
+NON_ASCII = ["tests/test_caf\u00e9.py", "tests/test_\u65e5\u672c.py", "t\u00ebsts/tests/a.py",
+             "tests/test_\U0001f40d.py", "tests/test_a\u2028b.py"]
+
+
+@pytest.mark.parametrize("quotepath", [None, "true"])
+@pytest.mark.parametrize("path", NON_ASCII, ids=ascii)
+def test_a_non_ascii_test_path_counts_as_an_ascii_one_does(repo, path, quotepath):
+    """In the fix itself, or in the red-test commit just before it, whatever the user's git config
+    says. Counts only: macOS may store the name in another normal form."""
+    git(repo, "branch", "-M", "main")
+    if quotepath:
+        git(repo, "config", "core.quotepath", quotepath)
+    commit_on(repo, "fix: test in the same commit", ["src/a.py", path], 1)
+    commit_on(repo, "Add a failing test", [path], 2)
+    commit_on(repo, "fix: test in the commit before", ["src/a.py"], 3)
+    out = collect.defects(context(repo))
+    assert out["data"] == {"commits": 4, "fixes": 2, "fixes_with_tests": 2, "reverts": 0}
+    claims = [i["claim"] for i in out["items"]]
+    assert claims == ["last 4 non-merge commits on main: 2 look like fixes, 2 of those touched a "
+                      "test file (1 in the red-test commit just before), 0 reverts"]
