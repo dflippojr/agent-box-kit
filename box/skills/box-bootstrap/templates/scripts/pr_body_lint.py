@@ -5,7 +5,7 @@ Usage:
   python scripts/pr_body_lint.py FILE     Read the description from FILE, or stdin for `-`.
 
 The description passes when it has, outside HTML comments, with no `<placeholder>` left in
-these parts:
+these parts (a link in <>, a common HTML tag such as <br>, and code in backticks are not one):
   - a `## Proof` section holding a table with at least one row: criterion, how verified,
     evidence, each filled in;
   - a `### Not verified` section that is not empty (say what you did not check and why);
@@ -21,6 +21,13 @@ import re
 import sys
 
 PLACEHOLDER = re.compile(r"<[^<>\n]+>")
+# What GitHub renders, so not a placeholder: a link in <>, or a tag from this list. The names are
+# listed because `<criterion>` looks like a tag too, and an attribute needs its value because
+# `<a link to the run>` would otherwise be one.
+MARKUP = re.compile(r"<(?:(?:https?|mailto):[^\s<>]+|"
+                    r"/?(?:a|b|br|code|del|details|em|hr|i|img|ins|kbd|li|ol|p|pre|s|strong|sub|"
+                    r"summary|sup|ul)"
+                    r"(?:\s+[a-z-]+=(?:\"[^\"<>]*\"|'[^'<>]*'|[^\s\"'<>=]+))*\s*/?)>", re.I)
 # Closes #12, Closes owner/repo#12, Closes PROJ-12 or Closes <issue URL>.
 CLOSING = re.compile(r"^[ \t]*(closes|fixes|resolves):?[ \t]+([\w./-]*#\d+|[A-Z][A-Z0-9]+-\d+|"
                      r"https?://\S+|#?<[^<>\n]+>)", re.I | re.M)
@@ -48,6 +55,21 @@ def table_rows(text):
     return cells[2:]
 
 
+def without_code(line):
+    """One line with each code span emptied: a run of backticks up to the next run as long."""
+    parts = re.split(r"(`+)", line)  # every odd part is a run of backticks
+    closing, ends = {}, {}
+    for i in range(len(parts) - 2, 0, -2):
+        ends[i] = closing.get(parts[i])
+        closing[parts[i]] = i
+    out, i = [], 0
+    while i < len(parts):
+        end = ends.get(i)
+        out.append("``" if end else parts[i])
+        i = (end or i) + 1
+    return "".join(out)
+
+
 def problems(body):
     text = re.sub(r"<!--.*?-->", "", body, flags=re.S)
     found, checked = [], []
@@ -73,7 +95,8 @@ def problems(body):
     closing = [m.group(0) for m in CLOSING.finditer(text)]
     if not closing:
         found.append("no closing reference (`Closes ISSUE`)")
-    for left in sorted(set(PLACEHOLDER.findall("\n".join(checked + closing)))):
+    filled = "\n".join(map(without_code, "\n".join(checked + closing).split("\n")))
+    for left in sorted(p for p in set(PLACEHOLDER.findall(filled)) if not MARKUP.fullmatch(p)):
         found.append("template placeholder left in: %s" % left)
     return found
 

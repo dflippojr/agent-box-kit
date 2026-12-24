@@ -67,6 +67,9 @@ agent, exit_zero and the judge start with its default action; the agent and the 
 the harness's limits just after they were compared with the baseline, and exit_zero with the
 baseline's.
 
+Text from a session or a judge that holds a lone surrogate, which UTF-8 cannot encode, is written
+with it escaped (\\ud83d); a task set that holds one is refused (exit 2).
+
 Exit codes: 0 report written and every session and judge call worked (check: the task set is
 valid); 1 report written but some sessions or judge calls failed (the report lists them: a
 session that failed after the agent started counts against its version, as does a failed one
@@ -120,6 +123,19 @@ DEFAULT_DIMENSIONS = {
     "intent": "it does what the user asked, no more and no less, and says what it did not do",
 }
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def lone_surrogates(where, value):
+    """A problem for each field of the JSON object `value` (each entry of its `files`) that holds
+    a lone surrogate in any text or key: UTF-8 cannot encode it, so no session can be sent it."""
+    out = []
+    for key, v in value.items():
+        entries = ([("`files` entry %s" % name, [name, text]) for name, text in v.items()]
+                   if key == "files" and isinstance(v, dict) else [("`%s`" % key, [key, v])])
+        out += ["%s%s holds a lone surrogate" % (where, name) for name, held in entries
+                if SURROGATE.search(json.dumps(held, ensure_ascii=False))]
+    return out
 
 
 def load_tasks(path, profile=None):
@@ -133,6 +149,7 @@ def load_tasks(path, profile=None):
         return None, ["%s: must be a JSON object" % path]
     if not isinstance(data.get("skill"), str) or not data["skill"]:
         problems.append("`skill` must name the skill")
+    problems += lone_surrogates("", {k: v for k, v in data.items() if k != "tasks"})
     dims = data.setdefault("dimensions", dict(DEFAULT_DIMENSIONS))
     if not isinstance(dims, dict) or not dims or not all(
             isinstance(k, str) and isinstance(v, str) and v for k, v in dims.items()):
@@ -147,6 +164,7 @@ def load_tasks(path, profile=None):
         if not isinstance(t, dict):
             problems.append("%s: must be an object" % where)
             continue
+        problems += lone_surrogates("%s: " % where, t)
         if not isinstance(t.get("id"), str) or not ID.match(t["id"]) or t["id"] in seen:
             problems.append("%s: `id` must be a unique lowercase slug" % where)
         seen.add(t.get("id"))
@@ -171,7 +189,8 @@ def load_tasks(path, profile=None):
     if not isinstance(near, list) or not 3 <= len(near) <= 5 or not all(
             isinstance(p, str) and p.strip() for p in near):
         problems.append("`near_miss` must hold 3 to 5 prompts")
-    return data, problems
+    # A problem may quote a lone surrogate from the task set: escaped, so any stream can print it.
+    return data, [utf8(p).decode("utf-8") for p in problems]
 
 
 def check_problems(c, profile, files=None):
@@ -313,7 +332,7 @@ class Log(Held):
     def add(self, row):
         """Append one row. True when written; on an OSError (a full disk, a file size limit, a
         short write), False, said on stderr, and the error is kept in self.error."""
-        data = (json.dumps(row, sort_keys=True) + "\n").encode("utf-8")
+        data = utf8(json.dumps(row, sort_keys=True) + "\n")
         with self.lock:
             try:
                 fd = self._held()
@@ -378,9 +397,16 @@ def read_rows(path, notes=None):
     return parse_rows(path.read_bytes(), path.name, notes)
 
 
+def utf8(text):
+    """The bytes written for `text`. A session or a judge can emit a lone surrogate, which UTF-8
+    cannot encode: it is written escaped (\\ud83d), so it never stops a run already paid for. Every
+    text skill_eval.py writes is encoded here."""
+    return text.encode("utf-8", errors="backslashreplace")
+
+
 def write_all(fd, text):
     """Write `text` to `fd` whole. Raises OSError."""
-    data = memoryview(text.encode("utf-8"))
+    data = memoryview(utf8(text))
     while data:
         n = os.write(fd, data)
         if n <= 0:
@@ -444,12 +470,12 @@ def keep_bundle(out, out_fd, name, prompt, reply):
     if out_fd is None:
         folder = Path(out) / "judge" / name
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "prompt.md").write_text(prompt, encoding="utf-8")
+        (folder / "prompt.md").write_bytes(utf8(prompt))
         if reply is None:
             with contextlib.suppress(FileNotFoundError):
                 (folder / "reply.txt").unlink()
         else:
-            (folder / "reply.txt").write_text(reply, encoding="utf-8")
+            (folder / "reply.txt").write_bytes(utf8(reply))
         return
     fds = []
     try:
@@ -757,7 +783,7 @@ def _run(args, profile, tasks, a_sha, b_sha, work_root, out, out_fd, runs, judgm
             only when the judge exited 0, from the file it wrote. Raises OSError."""
             folder = Path(tempfile.mkdtemp(prefix=JUDGE_PREFIX, dir=str(work_root)))
             try:
-                (folder / "prompt.md").write_text(prompt, encoding="utf-8")
+                (folder / "prompt.md").write_bytes(utf8(prompt))
                 reply = folder / "reply.txt"
                 argv = runner.argv_for(profile, args.judge_model, cap, judge=True)
                 code = iso.run(folder, argv, args.keep_env, args.copy_home, args.timeout,
