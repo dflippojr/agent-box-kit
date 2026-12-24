@@ -9,7 +9,8 @@ Usage:
   REPO          A local git checkout, or a folder in one: the whole checkout (from `git rev-parse
                 --show-toplevel`) is collected and guarded. Only tracked files at the working
                 tree are read; a file that is a symlink or junction, or sits under one, is
-                listed but never read.
+                listed but never read. A tracked file that is not on disk (deleted, or outside
+                a sparse checkout) and a submodule are listed once and count for nothing.
   --remote      The GitHub repository to read host evidence from. Default: parsed from the
                 `origin` remote when it points at GitHub.
   --no-remote   Skip host evidence even if a remote exists.
@@ -75,11 +76,13 @@ from urllib.parse import quote  # noqa: E402
 
 import gh_read  # noqa: E402
 import issue_folder  # noqa: E402
+import md  # noqa: E402
 from git_env import git_env  # noqa: E402
 from paths import (inside, is_link, linked, startup_bytecode, unsafe_output,  # noqa: E402,F401
                    write_outside)
 
 MAX_READ = 200000
+MAX_AGENTS = 2000000  # AGENTS.md is read further: its proof section is often the last one
 MAX_TEST_FILES = 3000
 MAX_PAGES = 10  # pages of 100 read from one host list; past that the list is incomplete
 
@@ -131,6 +134,8 @@ COPY_DIR = re.compile(r"(^|/)(templates|fixtures|examples|testdata)/", re.I)
 PR_TEMPLATE = re.compile(r"^(docs/|\.github/)?(pull_request_template\.md|"
                          r"PULL_REQUEST_TEMPLATE/[^/]+\.md)$", re.I)
 VENDOR_DIR = re.compile(r"(^|/)(vendor|vendored|third[_-]party|external)/")
+# Another project's files kept in this repo: its tests and instructions are not this repo's.
+THIRD_PARTY = re.compile(r"(^|/)(vendor|vendored|third[_-]party|node_modules)/")
 VENDOR_OUT = re.compile(r"vendor[-_](into|out|to)|(copy|sync|publish)[-_](to|into)[-_]", re.I)
 VENDOR_OUT_TEXT = re.compile(r"(?i)vendor(ed)? (it |them |this )?into|copied into (the|a|another) "
                              r"(site|repo)")
@@ -141,6 +146,11 @@ PROOF_HEADING = re.compile(r"proof|prov(e|ing)|verif|evidence|done|test|ready|pu
                            r"merge|gate", re.I)
 GATE_TARGET = re.compile(r"^(check|verify|ci|gate|ready|test|validate|preflight|precommit|"
                          r"pre-commit|lint|all)$")
+# A page, a picture or a data file runs nothing, whatever its name: `ready.md` is no ready script.
+NOT_RUN = re.compile(r"\.(md|markdown|rst|adoc|txt|html?|pdf|png|jpe?g|gif|svg|json|ya?ml|toml|csv|"
+                     r"log|lock)$", re.I)
+# The `test` script npm init writes, which only says that there is none.
+NO_TEST = re.compile(r"no test specified")
 BUGGY_LABEL = re.compile(r"bug|defect|regression|escaped|hunt", re.I)
 # A change reference: #123, a pull URL, or a commit id (hex with at least one digit, so a word
 # like "defaced" is not one).
@@ -178,6 +188,19 @@ def tracked_files(repo):
     return sorted(f for f in (out or "").split("\0") if f)
 
 
+def submodules(repo):
+    """The tracked paths that are another repository's commit, not a file."""
+    out = git(repo, "ls-files", "-s", "-z") or ""
+    return {e.split("\t", 1)[1] for e in out.split("\0") if e.startswith("160000 ")}
+
+
+def third_party(rel):
+    """Whether rel is in a vendored project. A `vendor` folder among the repo's own tests is a
+    test subject, not a vendored project."""
+    m = THIRD_PARTY.search(rel)
+    return bool(m) and not TEST_PATH.search(rel[:m.start()] + "/")
+
+
 def linked_files(repo, files):
     """The tracked files that are links or sit under one, checking each folder once. A path
     that cannot be checked counts as a link, as in paths.linked."""
@@ -198,7 +221,9 @@ def linked_files(repo, files):
 
 
 def read(repo, rel, limit=MAX_READ):
-    """Text of a tracked file, or None if missing, binary, unreadable or behind a link."""
+    """Text of a tracked file, or None if missing, binary, unreadable or behind a link. Line
+    endings read as LF and a leading byte order mark is dropped, as the tools that use the file
+    do."""
     if linked(repo, rel):
         return None
     try:
@@ -208,7 +233,7 @@ def read(repo, rel, limit=MAX_READ):
         return None
     if b"\0" in data:
         return None
-    return data.decode("utf-8", errors="replace")
+    return data.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
 
 
 def find_line(text, pattern):
@@ -298,11 +323,25 @@ def repo_facts(ctx):
     count = (git(repo, "rev-list", "--count", "HEAD") or "").strip()
     last = (git(repo, "log", "-1", "--format=%cs") or "").strip()
     exts = Counter(Path(f).suffix.lower() for f in ctx["files"] if Path(f).suffix)
-    items = [item("HEAD is %s on %s, %s commits, last commit %s" % (head[:12], branch, count, last),
-                  "git rev-parse / rev-list", "verified"),
+    if head:
+        where = "HEAD is %s on %s, %s commits, last commit %s" % (
+            head[:12], "a detached HEAD" if branch == "HEAD" else branch, count, last)
+    else:
+        branch = (git(repo, "symbolic-ref", "-q", "--short", "HEAD") or "").strip()
+        where = "no commits yet, on %s" % (branch or "an unknown branch")
+    items = [item(where, "git rev-parse / rev-list", "verified"),
              item("%d tracked files; top extensions %s" % (
-                 len(ctx["files"]), ", ".join("%s %d" % e for e in exts.most_common(6))),
+                 len(ctx["files"]), ", ".join("%s %d" % e for e in exts.most_common(6)) or "none"),
                   "git ls-files", "verified")]
+    if (git(repo, "rev-parse", "--is-shallow-repository") or "").strip() == "true":
+        items.append(item("shallow clone: older commits are not here, so every count from history "
+                          "covers only these %s" % count, "git rev-parse", "verified"))
+    for key, claim in (("submodules", "%d submodules, not read: %s"),
+                       ("absent", "%d tracked files are not on disk (deleted, or outside a sparse "
+                                  "checkout), so they were not read or counted: %s")):
+        if ctx[key]:
+            items.append(item(claim % (len(ctx[key]), ", ".join(ctx[key][:12])),
+                              "git ls-files + lstat", "verified"))
     if ctx["copies"]:
         # Grouped by the path up to the first copy folder, without its closing `/`.
         folders = Counter(f[:COPY_DIR.search(f).end() - 1] for f in ctx["copies"])
@@ -544,7 +583,7 @@ def local_gate(ctx):
     repo, found = ctx["repo"], []
     for f in ctx["files"]:
         base = f.rsplit("/", 1)[-1]
-        if f.count("/") <= 1 and re.match(r"^(ready|check|verify|ci|gate|preflight)"
+        if f.count("/") <= 1 and not NOT_RUN.search(f) and re.match(r"^(ready|check|verify|ci|gate|preflight)"
                                           r"([-_.][\w.-]*)?$", base) and \
                 (f.startswith(("scripts/", "bin/", "tools/")) or "/" not in f):
             found.append((f, f))
@@ -561,6 +600,8 @@ def local_gate(ctx):
         if not isinstance(scripts, dict):
             continue
         for name in scripts:
+            if NO_TEST.search(str(scripts[name])):
+                continue
             # JSON can escape half a surrogate pair, which no output encoding can write.
             if GATE_TARGET.match(name.split(":")[0]) and not re.search("[\ud800-\udfff]", name):
                 found.append((pkg, "npm run %s" % name))
@@ -652,7 +693,7 @@ def protection(ctx):
     # `_` is both a separator and a word character, so only `-` and `.` may start a later part.
     ready = r"(^|/)ready(?:[-_.]\w+(?:[-.]\w+)*)?$|(^|/)ready\.\w+$"
     # Only where a gate lives, as local_gate reads it: the top level, scripts/, bin/ or tools/.
-    items, data = [], {"ready_scripts": [f for f in ctx["files"] if re.search(ready, f) and (
+    items, data = [], {"ready_scripts": [f for f in ctx["files"] if re.search(ready, f) and not NOT_RUN.search(f) and (
         "/" not in f or (f.count("/") == 1 and f.startswith(("scripts/", "bin/", "tools/"))))]}
     for f in data["ready_scripts"]:
         items.append(item("ready script present: %s" % f, f))
@@ -933,7 +974,8 @@ def merged_prs(ctx):
 
 def test_inventory(ctx):
     repo = ctx["repo"]
-    tests = [f for f in ctx["files"] if TEST_PATH.search(f) and Path(f).suffix in CODE_EXT]
+    found = [f for f in ctx["files"] if TEST_PATH.search(f) and Path(f).suffix in CODE_EXT]
+    tests = [f for f in found if not third_party(f)]
     kinds, examples, markers = Counter(), defaultdict(list), Counter()
     for f in tests[:MAX_TEST_FILES]:
         text = read(repo, f) or ""
@@ -949,6 +991,9 @@ def test_inventory(ctx):
             examples[kind].append(f)
     items = [item("%d test files: %s" % (len(tests), ", ".join(
         "%s %d" % kv for kv in kinds.most_common()) or "none"), "git ls-files + keyword scan")]
+    if len(found) > len(tests):
+        items.append(item("%d test files of other projects, in vendor/, third_party/ or "
+                          "node_modules/, not counted" % (len(found) - len(tests)), "git ls-files"))
     for kind, files in sorted(examples.items()):
         items.append(item("%s examples: %s" % (kind, ", ".join(files)), "keyword scan"))
     if markers:
@@ -975,7 +1020,8 @@ def test_inventory(ctx):
 
 def oracles(ctx):
     repo = ctx["repo"]
-    scan = [f for f in ctx["files"] if (TEST_PATH.search(f) or f.startswith(
+    own = [f for f in ctx["files"] if not third_party(f)]
+    scan = [f for f in own if (TEST_PATH.search(f) or f.startswith(
         (".github/workflows/", "scripts/", "eval", "tools/", "docs/"))) and
         Path(f).suffix in CODE_EXT | {".yml", ".yaml", ".md", ".toml", ".json", ".cfg", ".ini"}]
     scan += [f for f in ("pyproject.toml", "package.json", "requirements-dev.txt",
@@ -989,7 +1035,7 @@ def oracles(ctx):
                 hits[label].append("%s:%d" % (f, line))
     # File names find oracles that live in product code, such as a reconciliation command.
     named = defaultdict(list)
-    for f in ctx["files"]:
+    for f in own:
         words = f.replace("_", " ").replace("-", " ")
         for label, pattern in ORACLES.items():
             if len(named[label]) < 6 and re.search(pattern, words, re.I):
@@ -1015,7 +1061,7 @@ def oracles(ctx):
 def proof_rules(ctx):
     repo, items, data = ctx["repo"], [], {}
     present = [f for f in ctx["files"] if f in INSTRUCTION_FILES or
-               re.search(r"(^|/)AGENTS\.md$", f)]
+               re.search(r"(^|/)AGENTS\.md$", f) and not third_party(f)]
     data["instruction_files"] = present
     items.append(item("instruction files: %s" % (", ".join(present) or "none"), "git ls-files",
                       "verified"))
@@ -1024,18 +1070,12 @@ def proof_rules(ctx):
         items.append(item("AGENTS.md is a link or sits under one: not read, so its proof rules "
                           "are unavailable", "git ls-files + lstat", "verified"))
     elif agents:
-        text = read(repo, agents) or ""
-        heads = re.findall(r"^#{1,4} .+$", text, re.M)
-        data["agents_headings"] = heads
-        items.append(item("AGENTS.md: %d lines; headings: %s" % (
-            text.count("\n"), " | ".join(h.lstrip("# ") for h in heads)[:600]), agents))
-        excerpts = proof_sections(text)
-        data["proof_excerpt"] = excerpts
-        if excerpts:
-            items.append(item("AGENTS.md proof-related sections (excerpt):\n" + excerpts, agents))
+        text = read(repo, agents, MAX_AGENTS)
+        if text is None:
+            items.append(item("AGENTS.md is not text this can read (UTF-16, binary or refused), so "
+                              "its proof rules are unavailable", agents))
         else:
-            items.append(item("AGENTS.md has no section on proof, verification or evidence",
-                              agents))
+            items += agents_rules(text, data)
     skills = [f for f in ctx["files"] if re.search(
         # The lookahead finds the folder's closing `/` once, so `verif` is not retried to the end.
         r"(^|/)skills/(?=[\w-]*/)[\w-]*verif"
@@ -1072,10 +1112,23 @@ def proof_rules(ctx):
     return {"name": "proof_rules", "status": "ok", "items": items, "data": data}
 
 
+def agents_rules(text, data):
+    """AGENTS.md's headings and proof sections, as items; both go into data too."""
+    heads = [line for _, _, line, fenced, _ in md.lines(text)
+             if not fenced and re.match(r"^#{1,4} .", line)]
+    excerpts = proof_sections(text)
+    data.update({"agents_headings": heads, "proof_excerpt": excerpts})
+    return [item("AGENTS.md: %d lines; headings: %s" % (
+                text.count("\n"), " | ".join(h.lstrip("# ") for h in heads)[:600]), "AGENTS.md"),
+            item("AGENTS.md proof-related sections (excerpt):\n" + excerpts if excerpts else
+                 "AGENTS.md has no section on proof, verification or evidence", "AGENTS.md")]
+
+
 def proof_sections(text, limit=60):
+    """The sections whose heading speaks of proof. A `# comment` in fenced code is no heading."""
     out, keep = [], False
-    for line in text.splitlines():
-        if re.match(r"^#{1,4} ", line):
+    for _, _, line, fenced, _ in md.lines(text):
+        if not fenced and re.match(r"^#{1,4} ", line):
             keep = bool(PROOF_HEADING.search(line))
         if keep:
             out.append(line)
@@ -1342,12 +1395,15 @@ def default_branch(repo, meta):
     if ref and ref.strip():
         name, source = ref.strip().split("/", 1)[-1], "local origin/HEAD"
     else:
-        name = next((n for n in ("main", "master", "trunk")
-                     if git(repo, "rev-parse", "--verify", "-q", n)), None)
+        heads = (git(repo, "for-each-ref", "--format=%(refname)", "refs/heads") or "").splitlines()
+        heads = [h[len("refs/heads/"):] for h in heads]
+        name = next((n for n in ("main", "master", "trunk") if n in heads), None)
         source = "local branch name"
         if not name:
-            name = (git(repo, "rev-parse", "--abbrev-ref", "HEAD") or "HEAD").strip()
-            source = "local HEAD"
+            head = (git(repo, "symbolic-ref", "-q", "--short", "HEAD") or "").strip()
+            name = head or (heads[0] if len(heads) == 1 else "HEAD")
+            source = ("local HEAD" if head else "the only local branch" if name != "HEAD" else
+                      "a detached local HEAD; which branch is the default is unknown")
     return name, source + ("; not confirmed by the host" if meta is not None else "")
 
 
@@ -1372,8 +1428,11 @@ def collect(repo, slug=None, no_remote=False, runs=100, prs=20, runner=None, gh=
             reason, host, meta = "%s: %s" % (slug, error), None, None
         else:
             meta = meta or {}
-    files = tracked_files(repo)
-    ctx = {"repo": repo, "files": [f for f in files if not COPY_DIR.search(f)],
+    listed, inner = tracked_files(repo), submodules(repo)
+    absent = [f for f in listed if f not in inner and not os.path.lexists(str(repo / f))]
+    gone = inner.union(absent)
+    files = [f for f in listed if f not in gone]
+    ctx = {"repo": repo, "submodules": sorted(inner), "absent": absent, "files": [f for f in files if not COPY_DIR.search(f)],
            "copies": [f for f in files if COPY_DIR.search(f)],
            "links": linked_files(repo, files), "slug": slug,
            "host": host, "host_reason": reason, "runs": runs, "prs": prs,
@@ -1463,7 +1522,8 @@ def checkout_root(path):
     """The top of the checkout holding path, resolved, or None outside one. A subdirectory
     stands for its whole checkout, so every collector and boundary check sees the same tree."""
     top = git(Path(path).resolve(), "rev-parse", "--show-toplevel")
-    return Path(top.strip()).resolve() if top and top.strip() else None
+    top = (top or "").rstrip("\n")  # not strip(): a folder's name may end in a space
+    return Path(top).resolve() if top else None
 
 
 if __name__ == "__main__":
