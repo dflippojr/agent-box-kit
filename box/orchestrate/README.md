@@ -46,7 +46,8 @@ it with the label as its reason.
 
 Other labels:
 
-- **Priority:** `P0`, `P1`, `P2`. No priority label sorts after `P2`. With two, the higher wins.
+- **Priority:** `P0`, `P1`, `P2`, `P3`. No priority label sorts after `P3`. With two, the higher
+  wins.
 - **Tier:** exactly one `tier:*` label (see below).
 - **Review:** `review:*` labels ask for a specialist review. The worker copies them from the issue
   onto its PR.
@@ -99,10 +100,10 @@ An issue is dispatchable when all of these hold:
    issue until a person checks it and removes it from the line.
 4. Capacity has room.
 
-Order: `P0`, `P1`, `P2`, then unlabelled; oldest first (by creation time) within a priority, then
-by number. `--capacity N` is the number of worker slots free now. The first N dispatchable issues
-are to dispatch; the rest wait. Capacity covers whatever is shared: concurrent sessions, RAM, CI
-runners. How you count it is yours.
+Order: `P0`, `P1`, `P2`, `P3`, then unlabelled; oldest first (by creation time) within a priority,
+then by number. `--capacity N` is the number of worker slots free now. The first N dispatchable
+issues are to dispatch; the rest wait. Capacity covers whatever is shared: concurrent sessions,
+RAM, CI runners. How you count it is yours.
 
 ```
 $ select.py --json issues.json --capacity 2      # tests/fixtures/orchestrate/issues.json

@@ -90,7 +90,7 @@ none
   - `Labels:` with exactly one of `tier:mechanical`, `tier:standard`, `tier:frontier`, plus
     `ready` only when `Open decisions:` is `none`. With an open decision, use `needs-refinement`
     and list the decisions. Optional: up to two of `review:security`, `review:concurrency`,
-    `review:migration`, `review:perf`, and a priority `P0`, `P1` or `P2`;
+    `review:migration`, `review:perf`, and a priority `P0`, `P1`, `P2` or `P3`;
   - `Open decisions:` `none`, or the questions;
   - `**Problem**`, `**Want**`, `**Constraints**`, `**Dependencies**` and `**Out of scope**`, in
     that order. Dependencies is `none` or `Dependencies: #N`.

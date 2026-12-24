@@ -51,7 +51,7 @@ import shutil  # noqa: E402
 import gh_read  # noqa: E402
 from issue_folder import HELD, PRESENT, InputError, normalize, read_folder  # noqa: E402
 
-PRIORITIES = ["P0", "P1", "P2"]
+PRIORITIES = ["P0", "P1", "P2", "P3"]
 # The key: `Dependencies: <refs>` (also bold, or a list item of any kind `LIST_ITEM` reads), or
 # the key alone on its line as a heading or bold label, with the references on the lines below it.
 # Any space or a byte-order mark may come before it. `key_start` reads what comes before the
