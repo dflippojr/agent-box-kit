@@ -2,6 +2,7 @@
 stdlib-only and line-based, so these tests hold it to PyYAML's reading of the triggers and job
 names: for this repo's workflows, box-bootstrap's workflow templates and a synthetic corpus
 (tests/fixtures/box_audit/workflows), and for each of them re-indented by 2, 4 and 8 spaces."""
+import itertools
 import json
 import os
 import random
@@ -184,8 +185,12 @@ def test_a_plain_comment_never_runs(text):
     STEPS + "      - run: %s # a note\n" % GATE,
     STEPS + "      - run: \"echo '# a'; %s\"\n" % GATE,
     STEPS + "      - run: %s\n        shell: bash\n" % GATE,
+    STEPS + "      - run: echo a\u00a0# b; %s\n" % GATE,
+    block("|", "echo a \u2003# b; " + GATE),
+    STEPS + "      - name: \"it's\" # a\n        with: {a: [b, 'c]']}\n        run: %s\n" % GATE,
+    "defaults:\n  run:\n    shell: bash\n" + STEPS + "      - run: %s\n" % GATE,
 ], ids=["literal", "folded", "comments", "hashes", "ansi-quote", "lines-before", "one-line",
-        "one-line-quoted", "shell"])
+        "one-line-quoted", "shell", "no-break-space", "em-space", "closed-values", "default-shell"])
 def test_a_plain_command_runs(text):
     assert state(text) == "runs"
 
@@ -223,12 +228,40 @@ def test_a_plain_command_runs(text):
     STEPS + "      - run: true\n        if: false\n      -\n        run: %s\n" % GATE,
     STEPS + "      -\n        if: false\n        run: %s\n" % GATE,
     STEPS + "      - run: %s\n        <<: *other\n" % GATE,
+    block("|", "\u00a0# a; " + GATE),
+    block("|", "echo a\u00a0# it's; " + GATE, "'"),
+    STEPS + "      - {run: %s}\n" % GATE,
+    STEPS + "      - {name: a,\n         run: %s}\n" % GATE,
+    STEPS.rstrip() + " [{run: %s}]\n" % GATE,
+    STEPS + "        [{run: %s}]\n" % GATE,
+    "on: push\njobs:\n  a: {steps: [{run: %s}]}\n" % GATE,
+    "on: push\njobs: {a: {steps: [{run: %s}]}}\n" % GATE,
+    "{on: push, jobs: {a: {steps: [{run: %s}]}}}\n" % GATE,
+    "defaults: {run: {shell: 'cat {0}'}}\n" + STEPS + "      - run: %s\n" % GATE,
+    "defaults:\n  run: {shell: 'cat {0}'}\n" + STEPS + "      - run: %s\n" % GATE,
+    STEPS.replace("    steps", "    defaults: {run: {shell: 'cat {0}'}}\n    steps") +
+    "      - run: %s\n" % GATE,
+    STEPS + "      - name: \"a\n        if: false\n        b\"\n        run: %s\n" % GATE,
+    STEPS + "      - name: \"a\n        run: %s\"\n" % GATE,
+    STEPS + "      - run: &a %s\n" % GATE,
+    STEPS + "      - *a\n      - run: %s\n" % GATE,
+    STEPS + "      -\trun: %s\n" % GATE,
+    STEPS + "\t      - run: %s\n" % GATE,
+    STEPS + "      - ? run\n        : %s\n" % GATE,
+    STEPS + "      - run: %s\n        run: true\n" % GATE,
+    STEPS.replace("steps", '"st\\x65ps"') + "      - {run: %s}\n" % GATE,
+    STEPS.replace("steps", '"steps" ') + "      - \"run\" : echo \\\n          %s\n" % GATE,
 ], ids=["folded-comment", "colon", "colon-substitution", "colon-string", "remark-in-a-string",
         "remark", "text-substitution", "text-piped", "text-to-a-script", "text-indented-end",
         "text-dotted-end", "text-spaced-end", "text-digit-end", "text-comment", "after-exit",
         "after-a-branch-with-exit", "one-line-branch", "branch", "and", "continued",
         "escaped-space", "value-over-lines", "value-below", "yaml-escape", "shell",
-        "default-shell", "text-of-an-input", "bare-dash", "bare-dash-if", "merged-keys"])
+        "default-shell", "text-of-an-input", "bare-dash", "bare-dash-if", "merged-keys",
+        "no-break-space", "no-break-space-and-quote", "flow-step", "flow-step-over-lines",
+        "flow-steps", "flow-steps-below",
+        "flow-job", "flow-jobs", "flow-file", "flow-defaults", "flow-default-run",
+        "flow-job-defaults", "open-quote", "open-quote-text", "anchor", "alias", "tab-after-dash",
+        "tab", "explicit-key", "key-twice", "escaped-key", "space-after-key"])
 def test_what_is_not_plain_may_run(text):
     assert state(text) == "unclear"
 
@@ -265,6 +298,27 @@ def test_a_condition_decides_only_when_it_is_a_plain_constant(cond, expected):
         assert f["jobs"] == ["a", "b"]
 
 
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_a_condition_in_the_text_of_a_value_disables_nothing(quote):
+    name = "name: %sx\n    if: false\n    y%s\n" % (quote, quote)
+    text = with_if().replace("  a:\n", "  a:\n    " + name)
+    f = collect.parse_workflow(text)
+    assert f["disabled"] == [] and state(text) == "unclear" and state(text, "last") == "runs"
+    assert [cmd for n, _, cmd in f["runs"] if n in (4, 5, 6)] == [
+        "name: %sx" % quote, "if: false", "y" + quote]
+
+
+@pytest.mark.parametrize("text", [
+    "x: &a\n  b: c\n" + with_if(job="false"),
+    with_if(job="false") + "\tx: y\n",
+    with_if(job="false") + "  c: 'open\n",
+    with_if(job="false") + "    env:\n      x: |\n        a\u2028    if: false\n",
+    with_if(job="false").replace("    steps:\n", "    if: true\n    steps:\n", 1),
+], ids=["anchor", "tab", "never-closed", "line-separator", "key-twice"])
+def test_nothing_is_disabled_for_sure_in_a_file_that_is_not_understood(text):
+    assert collect.parse_workflow(text)["disabled"] == [] and state(text) == "unclear"
+
+
 def test_a_job_that_needs_a_job_with_a_condition_may_not_run():
     text = with_if(job="false").replace("  b:\n", "  b:\n    needs: a\n")
     assert state(text, "echo last") == "unclear"
@@ -280,12 +334,16 @@ def test_an_if_belongs_to_the_step_or_job_it_stands_in(width):
 
 
 @pytest.mark.parametrize("line", ["cat <<E", "echo '", "# a", "true # a", "<#", ": '", "a; ",
-                                  "X=1 ", "a   ", "if a; then ", "${{ a", '"$(a', "a | (", "\\"])
+                                  "X=1 ", "a   ", "if a; then ", "${{ a", '"$(a', "a | (", "\\",
+                                  "- {a: ", "- ['a',", "- a: 'b"])
 def test_a_long_script_is_read_in_linear_time(line):
     start = time.perf_counter()
     collect.parse_workflow(block(">", *[line] * 40000))
     collect.parse_workflow(block("|", *[line] * 40000))
     collect.parse_workflow(block("|", line * 40000))
+    for end in ("\n", "\n      '}]\n"):
+        collect.parse_workflow(STEPS + ("      " + line + end) * 20000)
+        collect.parse_workflow(STEPS + "      - x: " + line * 20000 + end)
     assert time.perf_counter() - start < 10  # about a second; a rescan per line takes minutes
 
 
@@ -364,6 +422,11 @@ $(@)
 echo a \\
 \\
 echo \\ # @
+echo a\u00a0# b; @
+echo a \u2003#b; @
+\u00a0# a; @
+true # \u00a0@
+\u2003@
 cat <<EOF
 cat <<'EOF'
 cat <<-EOF
@@ -406,25 +469,46 @@ set -n
 echo a |
 exec true
 return 0""".split("\n")
-TRUTH = [("", True), ("", True), ("", True), ("true", True), ("false", False),
-         ("${{ false }}", False), ("|\n          ${{ false }}", True), ("always()", True),
-         ("false\n          || true", True), ("'!(true && false && true)'", True)]
+CONDS = ["", "", "", "true", "false", "${{ false }}", "|\n          ${{ false }}", "always()",
+         "false\n          || true", "'!(true && false && true)'"]
+FALSE = (False, "${{ false }}")  # of those, as a YAML parser reads them
+OPEN = ["name: %sx\n%sif: false\n%sy%s", "name: %sx\n%ssteps: # a\n%s- run: b%s",
+        "name: [%sx ]%s\n%s  , y]%s"]
+CAT = "{shell: 'cat {0}'}"
+DEFAULTS = [""] * 30 + ["defaults: {run: %s}\n" % CAT, "defaults:\n@  run: %s\n" % CAT,
+            "defaults:\n@  run:\n@    shell: cat {0}\n", "defaults:\n@  run:\n@    shell: bash\n",
+            "defaults: {run:\n@  %s}\n" % CAT]
 
 
 def made_up(rng):
-    """A workflow of a few steps as [(marks, whether its condition is true)] and its text."""
-    text, steps, mark = STEPS, [], 0
-    for _ in range(rng.randint(1, 3)):
-        lines, marks = [], []
+    """A workflow of a few jobs and steps. Each command that makes a file is `echo >m<number>`."""
+    marks = itertools.count()
+
+    def script():
         plain = rng.choices(PIECES[:15], k=rng.randint(0, 3))
+        lines = []
         for piece in plain + rng.choices(PIECES, k=rng.randint(1, 6)):
             while "@" in piece.replace("@(a", ""):
                 at = piece.rindex("@")
-                piece = piece[:at] + "echo >m%d" % mark + piece[at + 1:]
-                marks.append(mark)
-                mark += 1
+                piece = piece[:at] + "echo >m%d" % next(marks) + piece[at + 1:]
             lines.append(piece)
-        cond, true = rng.choice(TRUTH)
+        return lines
+
+    def quoted(column):
+        quote = rng.choice(["'", '"'])
+        form = rng.choice(OPEN)
+        return form % ((quote, quote, column, "") if form == OPEN[2] else
+                       (quote, column, column, quote))
+
+    def flow_step():
+        cond = rng.choice(["", ", if: false", ", if: true"])
+        return "{%srun: %s%s}" % (rng.choice(["", "name: a,\n         "]),
+                                 json.dumps("\n".join(script())), cond)
+
+    def step():
+        if rng.random() < 0.1:
+            return "      - %s\n" % flow_step()
+        lines, cond = script(), rng.choice(CONDS)
         style = rng.choice(["|", "|", "|", ">", "|-", "json", "single", "plain"])
         if style == "json":
             run = json.dumps("\n".join(lines))
@@ -435,11 +519,25 @@ def made_up(rng):
         else:
             run = style + "\n" + "\n".join("          " + line for line in ["true"] + lines)
         keys = ["run: " + run] + (["if: " + cond] if cond else [])
+        if rng.random() < 0.1:
+            keys.append(quoted(" " * 8))
         rng.shuffle(keys)
         dash = rng.choice(["      - ", "      - ", "      -\n        "])
-        text += dash + "\n        ".join(keys) + "\n"
-        steps.append((marks, true))
-    return text, steps
+        return dash + "\n        ".join(keys) + "\n"
+
+    text = "on: push\n" + rng.choice(DEFAULTS).replace("@", "") + "jobs:\n"
+    for name in "abc"[:rng.randint(1, 3)]:
+        if rng.random() < 0.1:
+            text += "  %s: {steps: [%s]}\n" % (name, flow_step())
+            continue
+        keys = [rng.choice(DEFAULTS).replace("@", " " * 4)]
+        keys += [quoted(" " * 4) + "\n"] if rng.random() < 0.1 else []
+        keys += ["if: %s\n" % rng.choice(["true", "false", "${{ false }}"])] * (rng.random() < 0.2)
+        steps = "steps:\n" + "".join(step() for _ in range(rng.randint(1, 3)))
+        keys += ["steps: [%s]\n" % flow_step() if rng.random() < 0.1 else steps]
+        rng.shuffle(keys)
+        text += "  %s:\n" % name + "".join("    " + key for key in keys if key)
+    return text
 
 
 def bash():
@@ -454,24 +552,32 @@ def bash():
 def check_rule(seed, folder):
     """Nothing that bash runs is left out, and nothing that it does not run counts as running.
     Without `-e`, with which GitHub starts bash: a command that fails there makes the job red."""
-    text, steps = made_up(random.Random(seed))
+    text = made_up(random.Random(seed))
     try:
-        parsed = yaml.safe_load(text)["jobs"]["a"]["steps"]
+        data = yaml.safe_load(text)
     except yaml.YAMLError:
         return 0  # no such workflow
+
+    def shell(level):
+        return ((level.get("defaults") or {}).get("run") or {}).get("shell")
     ran = set()
-    for i, (step, (marks, true)) in enumerate(zip(parsed, steps)):
-        where = folder / ("%d-%d" % (seed, i))
-        where.mkdir()
-        (where / "script").write_bytes(str(step["run"]).encode("utf-8"))
-        if true:
+    for name, job in data["jobs"].items():
+        for i, step in enumerate(job["steps"]):
+            if job.get("if") in FALSE or step.get("if") in FALSE or \
+                    (shell(job) or shell(data) or "bash") != "bash":
+                continue
+            where = folder / ("%d-%s-%d" % (seed, name, i))
+            where.mkdir()
+            (where / "script").write_bytes(str(step.get("run", "")).encode("utf-8"))
             subprocess.run([bash(), "--noprofile", "--norc", "script"], cwd=str(where),
                            env=dict(os.environ, x="1"), stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-        ran.update(m for m in marks if (where / ("m%d" % m)).exists())
+            ran.update(int(p.name[1:]) for p in where.glob("m*"))
     facts = collect.parse_workflow(text)
     found = {int(m): n in facts["unclear"] for n, _, cmd in facts["runs"]
              for m in re.findall(r">m(\d+)", cmd)}
+    for n in facts["unclear"]:  # a listed command is cut to a length
+        found.update((int(m), True) for m in re.findall(r">m(\d+)", text.split("\n")[n - 1]))
     assert not ran - set(found), "left out though it ran (seed %d):\n%s" % (seed, text)
     surely = {m for m, unclear in found.items() if not unclear}
     assert not surely - ran, "counted though it did not run (seed %d):\n%s" % (seed, text)

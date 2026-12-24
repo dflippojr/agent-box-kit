@@ -415,7 +415,8 @@ def test_a_gate_that_may_not_run_is_no_proof_and_bootstrap_says_where_it_is(tmp_
     "# python scripts/check.py\nprint('ready')\n",
     "print('ready')  # python scripts/check.py\n",
     "print('# a')  # python scripts/check.py\n",
-], ids=["line", "trailing", "after-a-string"])
+    "\"Runs scripts/check.py.\"\n",
+], ids=["line", "trailing", "after-a-string", "docstring"])
 def test_a_ready_script_that_only_mentions_the_gate_in_a_comment_does_not_run_it(tmp_path, text):
     repo = make("python", tmp_path)
     shapes.put(repo, {"scripts/ready.py": text})
@@ -424,16 +425,38 @@ def test_a_ready_script_that_only_mentions_the_gate_in_a_comment_does_not_run_it
     assert result.returncode == 1 and "no ready script runs scripts/check.py" in result.stdout
 
 
-@pytest.mark.parametrize("name, text, held", [
+@pytest.mark.parametrize("name, text, holds", [
     ("ready.py", "run('# a', 'scripts/check.py')  # b\n", True),
+    ("ready.py", "run(HERE / 'check.py')\n", True),
+    ("ready.py", "run(HERE / 'precheck.py')\n", False),
     ("ready", "#!/usr/bin/env python3\nrun('# a', 'scripts/check.py')\n", True),
     ("ready.py", "run('scripts/check.py'\n", False),
+    ("ready.py", "def f():\n    'scripts/check.py'\n", False),
     ("ready.sh", "echo a#b; python scripts/check.py # b\n", True),
+    ("ready", "#!/bin/sh\npython scripts/check.py\n", True),
     ("ready.sh", "# python scripts/check.py\necho ready\n", False),
     ("ready.sh", "echo ready # python scripts/check.py\n", False),
+    ("ready.sh", "echo ready;# python scripts/check.py\n", False),
+    ("ready", "python scripts/check.py\n", None),
+    ("ready", "#!/usr/bin/env node\nrun('scripts/check.py')\n", None),
+    ("ready.mjs", "// run scripts/check.py\n", None),
+    ("ready.cmd", "REM scripts/check.py\n", None),
+    ("ready.ps1", "<#\nscripts/check.py\n#>\n", None),
 ])
-def test_what_a_ready_script_holds_besides_comments(name, text, held):
-    assert ("scripts/check.py" in bootstrap_script.without_comments(name, text)) == held
+def test_what_a_ready_script_holds_besides_comments(name, text, holds):
+    code = bootstrap_script.ready_code("scripts/" + name, text)
+    assert code is None if holds is None else \
+        bootstrap_script.names(code, "scripts/check.py") == holds
+
+
+def test_a_ready_script_of_another_type_is_no_proof_and_bootstrap_says_so(tmp_path):
+    repo = make("python", tmp_path)
+    shapes.put(repo, {"scripts/ready.py": "print('ready')\n",
+                      "scripts/ready.mjs": "// run scripts/check.py\n"})
+    shapes.commit(repo, "Own ready scripts")
+    result = script(BOOTSTRAP, repo, "--profile", "corporate")
+    assert result.returncode == 1
+    assert "no ready script runs scripts/check.py; not read: scripts/ready.mjs" in result.stdout
 
 
 ODD = "dev$(id);`id`'x"
