@@ -21,7 +21,6 @@ import re
 import sys
 
 PLACEHOLDER = re.compile(r"<[^<>\n]+>")
-CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)")
 # What GitHub renders, so not a placeholder: a link in <>, or a tag from this list. The names are
 # listed because `<criterion>` looks like a tag too, and an attribute needs its value because
 # `<a link to the run>` would otherwise be one.
@@ -56,6 +55,21 @@ def table_rows(text):
     return cells[2:]
 
 
+def without_code(line):
+    """One line with each code span emptied: a run of backticks up to the next run as long."""
+    parts = re.split(r"(`+)", line)  # every odd part is a run of backticks
+    closing, ends = {}, {}
+    for i in range(len(parts) - 2, 0, -2):
+        ends[i] = closing.get(parts[i])
+        closing[parts[i]] = i
+    out, i = [], 0
+    while i < len(parts):
+        end = ends.get(i)
+        out.append("``" if end else parts[i])
+        i = (end or i) + 1
+    return "".join(out)
+
+
 def problems(body):
     text = re.sub(r"<!--.*?-->", "", body, flags=re.S)
     found, checked = [], []
@@ -81,7 +95,7 @@ def problems(body):
     closing = [m.group(0) for m in CLOSING.finditer(text)]
     if not closing:
         found.append("no closing reference (`Closes ISSUE`)")
-    filled = CODE_SPAN.sub("``", "\n".join(checked + closing))
+    filled = "\n".join(map(without_code, "\n".join(checked + closing).split("\n")))
     for left in sorted(p for p in set(PLACEHOLDER.findall(filled)) if not MARKUP.fullmatch(p)):
         found.append("template placeholder left in: %s" % left)
     return found
