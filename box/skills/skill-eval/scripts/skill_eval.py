@@ -160,14 +160,16 @@ def load_tasks(path, profile=None):
         tasks = tasks if isinstance(tasks, list) else []
     seen = set()
     for n, t in enumerate(tasks, 1):
-        where = "task %s" % (t.get("id") if isinstance(t, dict) and t.get("id") else n)
+        task_id = t.get("id") if isinstance(t, dict) else None
+        where = "task %s" % (task_id if task_id and isinstance(task_id, str) else n)
         if not isinstance(t, dict):
             problems.append("%s: must be an object" % where)
             continue
         problems += lone_surrogates("%s: " % where, t)
-        if not isinstance(t.get("id"), str) or not ID.match(t["id"]) or t["id"] in seen:
+        if not isinstance(task_id, str) or not ID.match(task_id) or task_id in seen:
             problems.append("%s: `id` must be a unique lowercase slug" % where)
-        seen.add(t.get("id"))
+        else:
+            seen.add(task_id)
         for key in ("prompt", "rubric"):
             if not isinstance(t.get(key), str) or not t[key].strip():
                 problems.append("%s: `%s` must be non-empty text" % (where, key))
@@ -194,16 +196,20 @@ def load_tasks(path, profile=None):
 
 
 def check_problems(c, profile, files=None):
-    if not isinstance(c, dict) or c.get("type") not in runner.CHECKS:
+    kind = c.get("type") if isinstance(c, dict) else None
+    if not isinstance(kind, str) or kind not in runner.CHECKS:
         return ["unknown check %r; known: %s" % (c.get("type") if isinstance(c, dict) else c,
                                                   ", ".join(sorted(runner.CHECKS)))]
     out = []
     for key in runner.CHECKS[c["type"]]:
         if key not in c:
             out.append("check %s needs `%s`" % (c["type"], key))
-    if "path" in c and not runner.rel_ok(c["path"]):
+    if "path" in c and not isinstance(c["path"], str):
+        out.append("check %s: `path` must be text" % c["type"])
+    elif "path" in c and not runner.rel_ok(c["path"]):
         out.append("check %s: path must be relative, without .." % c["type"])
-    if c["type"] == "file_unchanged" and c.get("path") not in (files or {}):
+    elif c["type"] == "file_unchanged" and c.get("path") not in (
+            files if isinstance(files, dict) else {}):
         out.append("check file_unchanged: %s is not one of the task's files" % c.get("path"))
     if "pattern" in c:
         try:
@@ -213,6 +219,9 @@ def check_problems(c, profile, files=None):
     if c["type"] == "exit_zero" and not (isinstance(c.get("command"), list) and c["command"]
                                          and all(isinstance(a, str) for a in c["command"])):
         out.append("check exit_zero: `command` must be a non-empty argv list")
+    seconds = c.get("timeout", 1)
+    if not isinstance(seconds, int) or isinstance(seconds, bool) or seconds < 1:
+        out.append("check %s: `timeout` must be a whole number of seconds, at least 1" % c["type"])
     if (profile is not None and c["type"].startswith("command_")
             and not profile.get("commands")):
         out.append("check %s needs a profile that lists `commands`" % c["type"])

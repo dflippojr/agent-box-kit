@@ -236,3 +236,41 @@ def test_a_header_line_without_a_colon_is_still_refused_and_crlf_still_reads(tmp
         bad = text.replace("state: open", "state: open\nno colon here").replace("\n", eol)
         with pytest.raises(issue_folder.InputError, match="without a colon: no colon here$"):
             issue_folder.parse_issue_text("1.md", bad)
+
+
+# ----- the closing `#`s of a heading (#62) ----------------------------------------------------
+
+@pytest.mark.parametrize("line, text", [
+    ("#### Add tests for C#", "Add tests for C#"), ("## Title ##", "Title"),
+    ("## Title ## \t ", "Title"), ("## Learn C# ##", "Learn C#"), ("## #", ""),
+    ("## Title\t##", "Title"), ("## A # ##", "A #"), ("## # x", "# x"), ("## C# ", "C#")])
+def test_a_closing_run_of_hashes_needs_a_space_before_it(line, text):
+    assert [h[1] for h in md.headings(line + "\n")] == [text]
+
+
+def test_headings_close_as_commonmark_says_on_every_short_line():
+    """Every heading text of up to six characters from `C`, `#`, space and tab, against
+    CommonMark's rule written as a regex (which is too slow for long lines, so md.py has none)."""
+    import itertools
+    import re
+    rule = re.compile(r"[ \t]*(.*?)(?:(?:^|(?<=[ \t]))#+)?[ \t]*", re.S)
+    wrong = []
+    for size in range(7):
+        for chars in itertools.product("C# \t", repeat=size):
+            rest = "".join(chars)
+            want = rule.fullmatch(rest).group(1).strip(" \t")
+            got = [h[1] for h in md.headings("## " + rest + "\n")]
+            if got != [want]:
+                wrong.append((rest, got, want))
+    assert wrong == []
+
+
+@pytest.mark.parametrize("rest", [" " * 100000, "#" * 100000, " #" * 50000, "# " * 50000,
+                                  " " * 100000 + "x", "#" * 100000 + "x"],
+                         ids=["spaces", "hashes", "space-hash", "hash-space", "spaces-x",
+                              "hashes-x"])
+def test_a_long_heading_line_is_read_in_linear_time(rest):
+    import time
+    start = time.perf_counter()
+    assert len(md.headings("## " + rest + "\n")) == 1
+    assert time.perf_counter() - start < 2  # quadratic takes far longer; linear is milliseconds
