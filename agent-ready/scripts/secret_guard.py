@@ -91,6 +91,9 @@ class PerRun:
 
     def finditer(self, text, at=0):
         first = self.start.search(text, at)
+        return self.matches(text, first) if first else ()  # most lines have no start at all
+
+    def matches(self, text, first):
         while first:
             m = self.whole.match(text, first.start())
             if m:
