@@ -73,6 +73,31 @@ MAX_FILE_BYTES = 1_000_000  # of the config
 PIECE = 1 << 20  # bytes read at a time from a record, however long it is
 OVERLAP = 1 << 16  # characters of a piece read again with the next: the longest match to rely on
 
+
+class PerRun:
+    """The regex start + rest, for a rest that begins with a run of any length. How a try ends
+    depends on what follows the run, so it is the same for each start in that run: one try per run
+    is enough, and the time for a line grows with its length. finditer() gives what the regex's
+    own gives."""
+    LONGEST = len("access")  # the part before the hyphen of a start that goes over the run's end
+
+    def __init__(self, start, run, rest):
+        self.start, self.run = re.compile(start), re.compile(run)
+        self.whole = re.compile(start + rest)
+
+    def finditer(self, text, at=0):
+        first = self.start.search(text, at)
+        while first:
+            m = self.whole.match(text, first.start())
+            if m:
+                yield m
+                at = m.end()
+            else:
+                run_end = self.run.match(text, first.end()).end()
+                at = max(first.start() + 1, run_end - self.LONGEST)
+            first = self.start.search(text, at)
+
+
 # (label, regex). Group 1, if present, is the value to inspect; otherwise the whole match.
 PATTERNS = [
     ("AWS access key id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
@@ -81,15 +106,16 @@ PATTERNS = [
      re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |PGP |DSA )?PRIVATE KEY-----")),
     ("Slack token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}")),
     ("GitHub token", re.compile(r"\b(?:gh[pousr]_[0-9A-Za-z]{30,}|github_pat_[0-9A-Za-z_]{40,})")),
-    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
+    ("JWT", PerRun(r"\beyJ", r"[A-Za-z0-9_-]*",
+                   r"[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
     ("API key (sk-/pa- prefix)", re.compile(r"\b(?:sk|pa)-[A-Za-z0-9_-]{32,}")),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])")),
     ("Hugging Face token", re.compile(r"\bhf_[0-9A-Za-z]{34}\b")),
     ("npm token", re.compile(r"\bnpm_[0-9A-Za-z]{36}\b")),
     ("Live payment key", re.compile(r"\b[sr]k_live_[0-9A-Za-z]{24,}\b")),
     ("Assigned secret",
-     re.compile(r"(?i)(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)\w*[\"']?"
-                r"\s*[=:]\s*[\"']?([A-Za-z0-9/+_.\-]{12,})")),
+     PerRun(r"(?i)(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)", r"\w*",
+            r"\w*[\"']?\s*[=:]\s*[\"']?([A-Za-z0-9/+_.\-]{12,})")),
 ]
 
 # A matched value containing any of these is treated as a placeholder.
