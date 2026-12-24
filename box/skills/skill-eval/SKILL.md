@@ -92,6 +92,7 @@ owner's live data or a real repo. `tasksets/agent-ready.json` is a worked exampl
   supplied test file. A deleted suite can still exit 0 and match `command_run`.
 - Near-miss prompts share words or a domain with the skill but should not use it.
 - `python scripts/skill_eval.py check <task set>` validates it without running anything.
+  It refuses a lone UTF-16 surrogate (`\ud83d` without its other half) in any text.
 
 ## 2. Prove the isolation
 
