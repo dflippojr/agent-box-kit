@@ -42,9 +42,16 @@ only if the owner accepts a new file there) adds patterns (for example sensitive
 your domain), allowed substrings and ignored paths; a single line can carry
 `secret-guard: allow <reason>`.
 
+Both modes read every file as text, whatever its size, content, git attributes or the user's git
+config. If a binary file gives false positives, add it to `ignore_paths`. `--staged` reads the
+added lines that git will commit; `--tree` reads the files on disk. A tracked path that was not
+read (a link, a submodule, a missing file, a merge conflict) is named, and the last line counts
+them. Out of reach: a value that is compressed, encrypted, encoded or split over lines.
+
 Behavior to keep if you write your own:
 
 - Scans the **staged diff's added lines** on commit; blocks on a match with a clear reason.
+- Reads the **same files in both modes**, and never says "clean" without naming what it did not read.
 - **Never prints the full secret** in its own output (file, line, label, first four characters).
 - Applies the placeholder allowlist to the **matched value**, not the whole line, so a real key on
   a line that also says "example" is still caught.

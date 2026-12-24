@@ -178,6 +178,12 @@ What was done to test them:
    minimum length, a positive test in staged and tree modes, negative tests (too short, wrong prefix),
    a placeholder test, and a check that only the label and first four characters are printed. Exercised only on
    synthetic values built at runtime; no real credential was used, so recall against real keys is unmeasured.
+7. **What both scan modes read (2026-12-24):** `--staged` and `--tree` read every file as text, whatever its size,
+   content, git attributes or the user's git config, and name each tracked path they did not read. Tests put the same
+   value in both modes under each attribute, setting, size and encoding and compare the output. Noise trial (read-only
+   `--tree`, binary files included): 14 real repos, 19 to 1,217 tracked files, at most 4 seconds each; the number of
+   findings was the same with and without binary files. Speed on one Linux machine: 20 MB of source text in 4 seconds,
+   20 MB of random bytes in 7.
 
 ## Cross-platform decisions (2026-10-01)
 

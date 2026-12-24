@@ -25,9 +25,9 @@ Design notes
   * Both modes read every file as text, whatever its size, its content, its git attributes or
     the user's git config. A line that holds NUL bytes is matched as it is and again without
     them, so UTF-16 and UTF-32 text is read too. Lines are counted by LF, as git does.
-  * A tracked path that was not read (a link, a submodule, a missing or unreadable file, an
-    unmerged path) is named on stderr, and the "clean" line gives their number. The exit code
-    stays 0: decide in CI whether such a path is expected.
+  * A tracked path that was not read is named on stderr, and the "clean" line gives their
+    number: for --tree a link, a submodule, a missing or unreadable file; for --staged a path
+    with a merge conflict. The exit code stays 0, so read that line where it matters.
   * The modes read different copies: --staged what git will commit, --tree the files on disk.
     They differ after an unstaged edit and under a clean/smudge filter. --staged reads added
     lines only; a moved or copied file counts as added in full.
@@ -344,9 +344,9 @@ def scan_diff(records, cfg):
 
 
 def scan_staged(root, cfg):
-    # Everything the user's git config or a .gitattributes file could change about this output is
-    # fixed here: the prefixes and the folder paths start from, which the parsing relies on, and
-    # whether a file is shown as it is, converted, as "binary" or as a move without its lines.
+    # Fixed here, whatever the user's git config or a .gitattributes file says: the prefixes and
+    # the folder that paths start from, which the parsing relies on, and that each file is shown
+    # as it is, not converted, not as "binary" and not as a move without its lines.
     # The output is read as it comes, so a large diff is never held in memory whole. What git has
     # to say goes to stderr.
     command = git_command(root, "-c", "diff.relative=false", "diff", "--cached", "--unified=0",
