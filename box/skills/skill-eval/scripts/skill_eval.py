@@ -29,8 +29,8 @@ Usage:
   --trigger-budget-usd  Cap per near-miss session (default 0.15).
   --max-cost-usd        Cap on the whole run (default 10). A session starts only if its own cap
               still fits under what is left; a session whose spend cannot be read (missing, not
-              finite, or negative) counts at its cap. When the next session does not fit, the
-              run stops and reports what it has. Every amount must be finite whole cents, at
+              finite, or negative) counts at its cap; one that never started costs 0. When the
+              next session does not fit, the run stops and reports what it has. Every amount must be finite whole cents, at
               least 0.01; the value reserved is the value the CLI is given and the record shows.
   --timeout   Seconds before one session is stopped (default 600).
   --jobs      Sessions at once, 1 to 4 (default 1).
@@ -73,8 +73,9 @@ with it escaped (\\ud83d); a task set that holds one is refused (exit 2).
 Exit codes: 0 report written and every session and judge call worked (check: the task set is
 valid); 1 report written but some sessions or judge calls failed (the report lists them: a
 session that failed after the agent started counts against its version, as does a failed one
-the run stopped at whose partner never ran; one the harness could not start, and an unreadable
-judge reply, are left out); 2 usage error (bad task set, profile, skill folder, budget, unsafe
+the run stopped at whose partner never ran; one the harness could not start, which costs 0,
+and an unreadable judge reply, are left out); 2 usage error (bad task set, profile, skill
+folder, budget, an agent command that is not on PATH, looked for before any session, unsafe
 --work-root or --copy-home, --out inside a skill folder, records that cannot be created in
 --out, an --out that already holds a run's file; for `report`, a meta.json without the run's
 keys); 3 the run stopped early: the cost cap left too little for the next session, a session
@@ -568,6 +569,9 @@ def run(args):
 
 def _start(args):
     profile, problems = runner.load_profile(args.profile)
+    if not problems and not runner.agent_command(profile, os.environ):
+        problems.append("agent command not found: %s (the profile's `command`)"
+                        % profile["command"][0])
     tasks, more = load_tasks(args.tasks, profile)
     problems += more
     try:

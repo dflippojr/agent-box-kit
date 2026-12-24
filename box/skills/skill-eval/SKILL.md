@@ -115,7 +115,8 @@ python scripts/skill_eval.py run --tasks <task set> --a <folder of A> --b <folde
 - Both are installed under the skill's name, so a session cannot tell which it has.
 - Prefer a judge model other than the session model, and keep both fixed across runs you compare.
 - Exit 0: all ran. Exit 1: some sessions or judge calls failed; the report lists them (see
-  Failures below). Exit 3: the run stopped early (the cost cap, a session that lowered a hard
+  Failures below). Exit 2: nothing ran, because an input was refused or the profile's command is
+  not on PATH. Exit 3: the run stopped early (the cost cap, a session that lowered a hard
   resource limit of the harness's, a limit lowered between sessions, a record that could not
   be written, or a judge folder that could not be written or read), or `meta.json`,
   `report.md` or `results.json` could not be written or was replaced during the run. Each is
@@ -263,8 +264,8 @@ when it is not); `meta.json` holds `unread_judgments` as the run counted it at i
 Every session runs under a cap the agent CLI enforces (`--run-budget-usd`, default 0.50;
 `--judge-budget-usd` 0.25; `--trigger-budget-usd` 0.15), and the run under `--max-cost-usd`
 (default 10). A session starts only if its cap fits under what is left. A session that reports no
-cost counts at its cap. The default run is 5 tasks x 3 repeats x 2 versions = 30 sessions, 15
-judge calls and 18 near-miss sessions; `run` prints the worst case before it starts, and the
+cost counts at its cap; one the harness could not start costs 0. The default run is 5 tasks x
+3 repeats x 2 versions = 30 sessions, 15 judge calls and 18 near-miss sessions; `run` prints the worst case before it starts, and the
 report records the spend per part. The sessions dominate; cut repeats or tasks first, not the
 judge.
 
