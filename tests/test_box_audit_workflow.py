@@ -139,7 +139,7 @@ def test_the_issues_probe_inputs(text, triggers):
 # ----- which commands run --------------------------------------------------------------------
 
 GATE = "python scripts/check.py"
-STEPS = "on: push\njobs:\n  a:\n    steps:\n"
+STEPS = "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n"
 
 
 def block(header, *lines):
@@ -179,7 +179,7 @@ def test_a_plain_comment_never_runs(text):
     block(">", GATE),
     block("|", "# note", "", GATE + " # a note"),
     block("|", "echo '# a' \"b # c\" a#b ${x#y} \\#; " + GATE),
-    block("|", "echo $'don\\'t # a'; X=1 " + GATE + " 2>&1 | tee log"),
+    block("|", "X=1 " + GATE + " 2>&1 | tee log >&2"),
     block("|", "set -euo pipefail", "npm ci || true", 'if [ "$A" = b ]; then set -- c; fi',
           'echo "at $(date)" >> notes', GATE),
     STEPS + "      - run: %s # a note\n" % GATE,
@@ -189,10 +189,57 @@ def test_a_plain_comment_never_runs(text):
     block("|", "echo a \u2003# b; " + GATE),
     STEPS + "      - name: \"it's\" # a\n        with: {a: [b, 'c]']}\n        run: %s\n" % GATE,
     "defaults:\n  run:\n    shell: bash\n" + STEPS + "      - run: %s\n" % GATE,
-], ids=["literal", "folded", "comments", "hashes", "ansi-quote", "lines-before", "one-line",
+], ids=["literal", "folded", "comments", "hashes", "output", "lines-before", "one-line",
         "one-line-quoted", "shell", "no-break-space", "em-space", "closed-values", "default-shell"])
 def test_a_plain_command_runs(text):
     assert state(text) == "runs"
+
+
+def on(runner, shell="", job="", top=""):
+    """A workflow whose one step runs the gate on `runner`, with a shell set on some level."""
+    text = STEPS.replace("    runs-on: ubuntu-latest\n", runner and "    runs-on: %s\n" % runner)
+    at = "defaults:\n%s  run:\n%s    shell: %s\n"
+    return (at % ("", "", top) if top else "") + text.replace(
+        "    steps", "    " + at % ("    ", "    ", job) + "    steps" if job else "    steps") + (
+        "      - run: |\n          true # a\n          %s\n" % GATE) + (
+        "        shell: %s\n" % shell if shell else "")
+
+
+@pytest.mark.parametrize("text", [
+    on("ubuntu-latest"), on("ubuntu-24.04-arm"), on("macos-14 # a"), on("'macos-latest'"),
+    on("ubuntu-latest", shell="sh"), on("windows-latest", shell="bash"),
+    on("${{ matrix.os }}", shell="bash"), on("", job="bash"), on("windows-latest", top="sh"),
+    on("windows-latest", shell="bash", job="pwsh", top="cmd"),
+    on("ubuntu-latest", job="bash", top="pwsh"),
+])
+def test_a_shell_is_known_by_its_name_or_by_the_runner(text):
+    assert state(text) == "runs" and commands(text) == ["true", GATE]
+
+
+@pytest.mark.parametrize("text", [
+    on(""), on("windows-latest"), on("${{ matrix.os }}"), on("self-hosted"), on("ubuntu"),
+    on("ubuntu-of-ours"), on("[self-hosted, linux]"), on("\n      group: ubuntu-latest"),
+    on("ubuntu-latest", shell="pwsh"), on("ubuntu-latest", shell="powershell"),
+    on("ubuntu-latest", shell="cmd"), on("ubuntu-latest", shell="python"),
+    on("ubuntu-latest", shell="bash -n {0}"), on("ubuntu-latest", shell="${{ matrix.shell }}"),
+    on("ubuntu-latest", job="pwsh"), on("ubuntu-latest", top="pwsh"),
+    on("ubuntu-latest", job="pwsh", top="bash"), on("ubuntu-latest", shell="pwsh", job="bash"),
+])
+def test_in_any_other_shell_lines_are_whole_and_may_not_run(text):
+    assert state(text) == "unclear" and commands(text) == ["true # a", GATE]
+
+
+@pytest.mark.parametrize("line", [
+    "# ${{ github.event.pull_request.body }}", "echo ok # ${{ github.event.pull_request.body }}",
+    'echo "${{ github.event.pull_request.title }}"', "echo '${{ github.sha }}'",
+    "echo ${{ github.ref }}"])
+def test_a_line_that_is_filled_in_first_is_whole_and_what_follows_may_not_run(line):
+    text = block("|", "echo before # a", line, "echo after # b", GATE)
+    f = collect.parse_workflow(text)
+    assert [(cmd, n in f["unclear"]) for n, _, cmd in f["runs"]] == [
+        ("echo before", False), (line, True), ("echo after # b", True), (GATE, True)]
+    one = STEPS + "      - run: '%s'\n      - run: %s\n" % (line.replace("'", "''"), GATE)
+    assert commands(one) == [line, GATE] and state(one) == "runs"
 
 
 # What is neither: the audit still counts it, and no gate rests on it.
@@ -227,9 +274,12 @@ def test_a_plain_command_runs(text):
             "            run: %s\n" % GATE,
     STEPS + "      - run: true\n        if: false\n      -\n        run: %s\n" % GATE,
     STEPS + "      -\n        if: false\n        run: %s\n" % GATE,
+    STEPS + "      -\n        shell: pwsh\n        run: 'true # %s'\n" % GATE,
+    STEPS + "      -\n        {run: %s}\n" % GATE,
     STEPS + "      - run: %s\n        <<: *other\n" % GATE,
     block("|", "\u00a0# a; " + GATE),
     block("|", "echo a\u00a0# it's; " + GATE, "'"),
+    block("|", "echo $'a\\'' # '; " + GATE),
     STEPS + "      - {run: %s}\n" % GATE,
     STEPS + "      - {name: a,\n         run: %s}\n" % GATE,
     STEPS.rstrip() + " [{run: %s}]\n" % GATE,
@@ -256,8 +306,10 @@ def test_a_plain_command_runs(text):
         "text-dotted-end", "text-spaced-end", "text-digit-end", "text-comment", "after-exit",
         "after-a-branch-with-exit", "one-line-branch", "branch", "and", "continued",
         "escaped-space", "value-over-lines", "value-below", "yaml-escape", "shell",
-        "default-shell", "text-of-an-input", "bare-dash", "bare-dash-if", "merged-keys",
-        "no-break-space", "no-break-space-and-quote", "flow-step", "flow-step-over-lines",
+        "default-shell", "text-of-an-input", "bare-dash", "bare-dash-if",
+        "bare-dash-shell", "bare-dash-flow", "merged-keys",
+        "no-break-space", "no-break-space-and-quote", "ansi-quote", "flow-step",
+        "flow-step-over-lines",
         "flow-steps", "flow-steps-below",
         "flow-job", "flow-jobs", "flow-file", "flow-defaults", "flow-default-run",
         "flow-job-defaults", "open-quote", "open-quote-text", "anchor", "alias", "tab-after-dash",
@@ -270,8 +322,9 @@ def with_if(job="", step="", before=False):
     cond = "        if: %s\n" % step if step else ""
     first = "      - if: %s\n        run: %s\n" % (step, GATE) if before else \
         "      - run: %s\n%s" % (GATE, cond)
-    return ("on: push\njobs:\n  a:\n%s    steps:\n%s      - run: echo next\n"
-            "  b:\n    steps:\n      - run: echo last\n" % (
+    return ("on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n%s    steps:\n%s"
+            "      - run: echo next\n  b:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - run: echo last\n" % (
                 "    if: %s\n" % job if job else "", first))
 
 
@@ -347,6 +400,40 @@ def test_a_long_script_is_read_in_linear_time(line):
     assert time.perf_counter() - start < 10  # about a second; a rescan per line takes minutes
 
 
+HOSTILE = """
+import ast, itertools, re, sys, time
+sys.path.insert(0, sys.argv[1])
+import collect
+found = {p.pattern: p for p in vars(collect).values() if isinstance(p, re.Pattern)}
+for node in ast.walk(ast.parse(open(collect.__file__, encoding="utf-8").read())):
+    if isinstance(node, ast.Call) and getattr(node.func, "value", None) is not None and \
+            getattr(node.func.value, "id", "") == "re" and isinstance(node.args[0], ast.Constant):
+        found.setdefault(node.args[0].value, re.compile(node.args[0].value))
+# Those that repeat a group with alternatives.
+found = [p for text, p in found.items() if "|" in text and re.search(r"[)][*+{]", text)]
+assert collect.PLAIN in found and collect.LINE in found and len(found) > 5
+units = [a + b for a, b in itertools.product(
+    ["", *"&>|;<(){}[]$#:=-!@?*", '"', "'", "`", chr(92), " ", "a", "if a;"], repeat=2) if a + b]
+for p in found:
+    for unit in units:
+        for start, end in (("", ""), ("a ", "("), ("a", chr(92)), ('"', "x")):
+            line = start + unit * (80 // len(unit)) + end
+            p.match(line)
+            p.search(line)
+for unit in units:
+    collect.PLAIN.match("a " + unit * 1500 + "(")
+    collect.LINE.match("a " + unit * 1500 + chr(92))
+print(len(found))
+"""
+
+
+def test_no_pattern_takes_long_over_a_hostile_line():
+    """In a process of its own: a pattern that tries every way cannot be stopped from inside."""
+    done = subprocess.run([sys.executable, "-B", "-c", HOSTILE, str(Path(collect.__file__).parent)],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    assert done.returncode == 0, done.stderr.decode()
+
+
 def audited(tmp_path, text):
     folder = tmp_path / ".github" / "workflows"
     folder.mkdir(parents=True)
@@ -360,10 +447,10 @@ def test_the_audit_says_what_is_disabled_and_what_may_not_run(tmp_path):
                    "      - run: npm test || true\n        if: github.ref == 'x'\n")
     at = ".github/workflows/ci.yml:%d"
     assert ("job a is disabled (`if: false`): its commands never run and are not counted",
-            at % 4) in said
-    assert ("may not run `npm test || true` (job b)", at % 12) in said
-    assert ("soft-fail command `npm test || true`", at % 12) in said
-    assert ("runs `echo last` (job b)", at % 11) in said
+            at % 5) in said
+    assert ("may not run `npm test || true` (job b)", at % 14) in said
+    assert ("soft-fail command `npm test || true`", at % 14) in said
+    assert ("runs `echo last` (job b)", at % 13) in said
 
 
 @pytest.mark.parametrize("text, reads", [
@@ -412,6 +499,11 @@ echo "
 '
 echo it\\'s # @
 echo $'a\\'b' # @
+echo $'a\\'' # '; @
+echo "${{ x }}"; @
+# ${{ x }} @
+echo a # ${{ x }} @
+echo '${{ x }}'
 echo "$(echo "a # @")"
 echo "$(date) # b"; @
 echo ${x:-
@@ -480,6 +572,11 @@ DEFAULTS = [""] * 30 + ["defaults: {run: %s}\n" % CAT, "defaults:\n@  run: %s\n"
             "defaults: {run:\n@  %s}\n" % CAT]
 
 
+RUNNERS = ["ubuntu-latest"] * 8 + ["macos-14", "windows-latest", "${{ matrix.os }}", "self-hosted"]
+SHELLS = [""] * 16 + ["bash", "bash", "sh", "pwsh", "cat {0}"]
+FILLED = ["a", "a' ", "\ntrue ", "\nexit 0\n", '"; exit 0; "']  # what an expression may become
+
+
 def made_up(rng):
     """A workflow of a few jobs and steps. Each command that makes a file is `echo >m<number>`."""
     marks = itertools.count()
@@ -519,6 +616,8 @@ def made_up(rng):
         else:
             run = style + "\n" + "\n".join("          " + line for line in ["true"] + lines)
         keys = ["run: " + run] + (["if: " + cond] if cond else [])
+        shell = rng.choice(SHELLS)
+        keys += ["shell: " + shell] if shell else []
         if rng.random() < 0.1:
             keys.append(quoted(" " * 8))
         rng.shuffle(keys)
@@ -528,9 +627,10 @@ def made_up(rng):
     text = "on: push\n" + rng.choice(DEFAULTS).replace("@", "") + "jobs:\n"
     for name in "abc"[:rng.randint(1, 3)]:
         if rng.random() < 0.1:
-            text += "  %s: {steps: [%s]}\n" % (name, flow_step())
+            text += "  %s: {runs-on: ubuntu-latest, steps: [%s]}\n" % (name, flow_step())
             continue
-        keys = [rng.choice(DEFAULTS).replace("@", " " * 4)]
+        keys = [rng.choice(DEFAULTS).replace("@", " " * 4),
+                "runs-on: %s\n" % rng.choice(RUNNERS)]
         keys += [quoted(" " * 4) + "\n"] if rng.random() < 0.1 else []
         keys += ["if: %s\n" % rng.choice(["true", "false", "${{ false }}"])] * (rng.random() < 0.2)
         steps = "steps:\n" + "".join(step() for _ in range(rng.randint(1, 3)))
@@ -558,21 +658,32 @@ def check_rule(seed, folder):
     except yaml.YAMLError:
         return 0  # no such workflow
 
-    def shell(level):
+    def default(level):
         return ((level.get("defaults") or {}).get("run") or {}).get("shell")
-    ran = set()
+    ran, whole, never = set(), set(), set()
     for name, job in data["jobs"].items():
         for i, step in enumerate(job["steps"]):
-            if job.get("if") in FALSE or step.get("if") in FALSE or \
-                    (shell(job) or shell(data) or "bash") != "bash":
+            if job.get("if") in FALSE or step.get("if") in FALSE:
                 continue
-            where = folder / ("%d-%s-%d" % (seed, name, i))
-            where.mkdir()
-            (where / "script").write_bytes(str(step.get("run", "")).encode("utf-8"))
-            subprocess.run([bash(), "--noprofile", "--norc", "script"], cwd=str(where),
-                           env=dict(os.environ, x="1"), stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-            ran.update(int(p.name[1:]) for p in where.glob("m*"))
+            script = str(step.get("run", ""))
+            shell = step.get("shell") or default(job) or default(data) or (
+                "bash" if re.match("ubuntu|macos", str(job.get("runs-on"))) else "unknown")
+            if shell not in ("bash", "sh"):
+                whole.update(int(m) for m in re.findall(r">m(\d+)", script))
+                continue
+            for k, filled in enumerate(FILLED if "${{" in script else [""]):
+                where = folder / ("%d-%s-%d-%d" % (seed, name, i, k))
+                where.mkdir()
+                (where / "script").write_bytes(re.sub(
+                    r"\$\{\{.*?\}\}", lambda _: filled, script).encode("utf-8"))
+                program = str(Path(bash()).with_name(Path(bash()).name.replace("bash", shell)))
+                subprocess.run([program, "script"], cwd=str(where),
+                               env=dict(os.environ, x="1"), stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+                made = {int(p.name[1:]) for p in where.glob("m*")}
+                ran |= made
+                # What does not run with every text does not surely run.
+                never |= {int(m) for m in re.findall(r">m(\d+)", script)} - made
     facts = collect.parse_workflow(text)
     found = {int(m): n in facts["unclear"] for n, _, cmd in facts["runs"]
              for m in re.findall(r">m(\d+)", cmd)}
@@ -580,7 +691,9 @@ def check_rule(seed, folder):
         found.update((int(m), True) for m in re.findall(r">m(\d+)", text.split("\n")[n - 1]))
     assert not ran - set(found), "left out though it ran (seed %d):\n%s" % (seed, text)
     surely = {m for m, unclear in found.items() if not unclear}
-    assert not surely - ran, "counted though it did not run (seed %d):\n%s" % (seed, text)
+    assert not surely & never and not surely - ran, \
+        "counted though it did not run (seed %d):\n%s" % (seed, text)
+    assert whole <= set(found) - surely, "left out or counted (seed %d):\n%s" % (seed, text)
     return len(surely)
 
 

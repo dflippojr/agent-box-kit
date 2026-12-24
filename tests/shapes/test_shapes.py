@@ -430,7 +430,7 @@ def test_a_ready_script_that_only_mentions_the_gate_in_a_comment_does_not_run_it
     ("ready.py", "run(HERE / 'check.py')\n", True),
     ("ready.py", "run(HERE / 'precheck.py')\n", False),
     ("ready", "#!/usr/bin/env python3\nrun('# a', 'scripts/check.py')\n", True),
-    ("ready.py", "run('scripts/check.py'\n", False),
+    ("ready.py", "run('scripts/check.py'\n", None),
     ("ready.py", "def f():\n    'scripts/check.py'\n", False),
     ("ready.sh", "echo a#b; python scripts/check.py # b\n", True),
     ("ready", "#!/bin/sh\npython scripts/check.py\n", True),
@@ -447,6 +447,27 @@ def test_what_a_ready_script_holds_besides_comments(name, text, holds):
     code = bootstrap_script.ready_code("scripts/" + name, text)
     assert code is None if holds is None else \
         bootstrap_script.names(code, "scripts/check.py") == holds
+
+
+@pytest.mark.parametrize("error", [MemoryError, RecursionError, SyntaxError, ValueError])
+def test_a_ready_script_that_python_cannot_parse_is_not_read(monkeypatch, error):
+    def parse(_):
+        raise error("too deep")
+    monkeypatch.setattr(bootstrap_script.ast, "parse", parse)
+    assert bootstrap_script.ready_code("scripts/ready.py", "run('scripts/check.py')\n") is None
+
+
+def test_an_audit_that_does_not_end_is_no_evidence(tmp_path, monkeypatch, capsys):
+    repo = make("python", tmp_path)
+    before = state(repo)
+    slow = tmp_path / "slow.py"
+    slow.write_text("import time\ntime.sleep(600)\n", encoding="utf-8")
+    monkeypatch.setattr(bootstrap_script, "COLLECT", slow)
+    monkeypatch.setattr(bootstrap_script, "COLLECT_SECONDS", 1)
+    assert bootstrap_script.main([str(repo), "--profile", "home"]) == 3
+    said = capsys.readouterr()
+    assert "did not end within 1 seconds" in said.err and "count as not read" in said.err
+    assert "[x]" not in said.out and state(repo) == before
 
 
 def test_a_ready_script_of_another_type_is_no_proof_and_bootstrap_says_so(tmp_path):
