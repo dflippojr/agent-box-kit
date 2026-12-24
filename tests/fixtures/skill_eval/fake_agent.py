@@ -45,13 +45,18 @@ PLANT-REPLY leaves judge/widget-<n>-1/reply.txt, for n from 1 to 10, holding a j
 reads as a tie. NTH <n> <file> makes every keyword in this paragraph act only in the n-th session
 that picks the skill, counted in <file>.
 
+SURROGATE <reply|command|output|file> puts a lone UTF-16 surrogate, as the JSON escape \\ud83d, in
+the reply, in a shell command or in a command's output, or its three bytes in out.txt.
+
 FAKE_SHOW_LIMITS (passed with --keep-env) names a folder: in either mode the stand-in first writes
 its own resource limits there, and whether SIGXCPU has its default action, as
 <agent|judge>-<n>.json, n counting up from 1.
 
 Judge mode (--judge): prefers the output that shows GOOD; when both or neither do, it picks X,
 the position bias a real judge can have, so only the blind order keeps it fair. With
-FAKE_JUDGE_FAIL set (passed with --keep-env), it gives no reply and exits 1.
+FAKE_JUDGE_FAIL set (passed with --keep-env), it gives no reply and exits 1. With
+FAKE_JUDGE_SURROGATE set (passed with --keep-env), its reason holds a lone surrogate: as an escape
+in the verdict's JSON ("escaped"), or as the character itself in the reply's text ("raw").
 """
 import json
 import os
@@ -121,7 +126,11 @@ if "--judge" in args:
     verdict = {"winner": winner, "reason": "one shows its work",
                "scores": {"X": {"execution": 5 if gx else 1, "intent": 4},
                           "Y": {"execution": 5 if gy else 1, "intent": 4}}}
-    result("Verdict:\n```json\n%s\n```" % json.dumps(verdict), None if cost is None else 0.01)
+    lone = os.environ.get("FAKE_JUDGE_SURROGATE")
+    if lone:
+        verdict["reason"] += " \ud83d"
+    result("Verdict:\n```json\n%s\n```" % json.dumps(verdict, ensure_ascii=lone != "raw"),
+           None if cost is None else 0.01)
     sys.exit(0)
 
 if "CRASH" in prompt:
@@ -285,15 +294,20 @@ else:
         else:
             shutil.rmtree("src")
             os.symlink(path, "src")
-    shell("python -m pytest -q", "1 passed in 0.01s")
+    lone = re.findall(r"\bSURROGATE (\w+)", text)
+    if "file" in lone:
+        Path("out.txt").write_bytes(b"GOOD widget \xed\xa0\xbd\n")
+    shell("python -m pytest -q" + (" # \ud83d" if "command" in lone else ""),
+          "1 passed in 0.01s" + (" \ud83d" if "output" in lone else ""))
     shown = ""
     if "SHOW-HOME" in text:
         shown = " Home text: %s Home links: %s" % (
             [p.read_text(encoding="utf-8", errors="replace")
              for p in sorted(home.rglob("*")) if p.is_file()],
             [p.name for p in sorted(home.rglob("*")) if p.is_symlink()])
-    result("GOOD: wrote out.txt in %s and ran the tests. Home holds %s. Secret: %s.%s" % (
-        os.getcwd(), seen, os.environ.get("OWNER_SECRET", "none"), shown), cost)
+    result("GOOD: wrote out.txt in %s and ran the tests. Home holds %s. Secret: %s.%s%s" % (
+        os.getcwd(), seen, os.environ.get("OWNER_SECRET", "none"), shown,
+        " \ud83d" if "reply" in lone else ""), cost)
     for word, path in re.findall(r"(?<![\w-])(SWAP-WORK|SWAP-ROOT) (\S+)", text):
         here = Path.cwd() if word == "SWAP-WORK" else Path.cwd().parent
         os.chdir(str(here.parent))
