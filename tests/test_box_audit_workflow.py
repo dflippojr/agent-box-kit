@@ -507,7 +507,7 @@ echo '${{ x }}'
 echo "$(echo "a # @")"
 echo "$(date) # b"; @
 echo ${x:-
-echo ${x/ # }; @
+echo ${x% # }; @
 }
 $(@)
 `@`

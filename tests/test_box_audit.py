@@ -321,7 +321,8 @@ def test_parse_workflow_block_run_ends_at_sibling_step_keys(header):
     ("echo a#b || true", True),
 ])
 def test_parse_workflow_soft_fail_ignores_yaml_comments(run, flagged):
-    f = collect.parse_workflow("jobs:\n  test:\n    steps:\n    - run: " + run + "\n")
+    f = collect.parse_workflow("jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n"
+                               "    - run: " + run + "\n")
     assert bool(f["soft_fail"]) == flagged
 
 
