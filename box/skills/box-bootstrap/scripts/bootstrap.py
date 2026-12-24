@@ -32,7 +32,9 @@ host-side setting as an owner step.
 Before a round writes anything it checks every file it will write: a target behind a link, or
 one that resolves outside REPO, refuses the round (exit 3) with nothing written. If writing,
 `git add` or `git commit` fails, the round's files are removed again and unstaged. An AGENTS.md
-that git does not track (untracked or ignored) is left alone and its item reported missing.
+that git does not track (untracked or ignored) is left alone and its item reported missing. One
+that is not UTF-8 stops the round (exit 3) with nothing written. The section added to it uses the
+file's own line endings.
 
 Exit codes: 0 every item bootstrap can create is present; 1 items still missing after the
 last round (a verdict; each is printed with the reason); 2 usage error, including no profile or
@@ -316,6 +318,16 @@ def present(repo, profile, evidence):
 
 # ----- building -----------------------------------------------------------------------------
 
+def in_line_endings_of(text, section):
+    """`section`, which has LF line endings, as it goes after `text`: past one blank line, and
+    with CRLF if most of text's lines end in it."""
+    crlf = text.count("\r\n")
+    plain = text.replace("\r\n", "\n")
+    sep = "" if plain.endswith("\n\n") else "\n" if plain.endswith("\n") else "\n\n"
+    out = sep + section
+    return out.replace("\n", "\r\n") if crlf * 2 > text.count("\n") else out
+
+
 def build(repo, items, found, vals):
     """Plan the files of each missing item that do not exist yet, writing nothing. Returns
     ({repo path: text to write}, {item key: why it could not be built})."""
@@ -334,10 +346,14 @@ def build(repo, items, found, vals):
                     stuck[key] = ("AGENTS.md is untracked or ignored; bootstrap does not commit "
                                   "it")
                     continue
-                text = path.read_text(encoding="utf-8")
+                try:
+                    text = path.read_bytes().decode("utf-8")  # read_text would turn CRLF into LF
+                except UnicodeDecodeError:
+                    raise Failure(3, "AGENTS.md is not UTF-8, so bootstrap cannot add the proof "
+                                     "section. Convert it, or add the section by hand. Nothing "
+                                     "was written this round")
                 if GATE not in text:
-                    sep = "" if text.endswith("\n\n") else "\n" if text.endswith("\n") else "\n\n"
-                    writes[rel] = text + sep + vals["PROVING"]
+                    writes[rel] = text + in_line_endings_of(text, vals["PROVING"])
                     wrote = True
                 continue
             if os.path.lexists(str(path)):
