@@ -189,11 +189,22 @@ def run(bundle, command, keep=(), copy=(), timeout=1800, out=None, work_root=Non
     """Run the judge. `protect` is the audited checkout: the sweep never deletes it and a
     --copy-home file that would be written back into it is refused. `live` is the caller's Live
     (box/lib/live.py), which ends the judge when the caller is told to stop. Without one, SIGINT,
-    SIGTERM and SIGHUP end it here; either way its folder is deleted and the code is 1."""
+    SIGTERM and SIGHUP end it here; either way its folder is deleted and the code is 1, also when
+    the signal came after the judge had returned."""
     if live is None:
         live = Live()
         with live.ended_by_signals():
-            return run(bundle, command, keep, copy, timeout, out, work_root, protect, live)
+            code = _run(bundle, command, keep, copy, timeout, out, work_root, protect, live)
+    else:
+        code = _run(bundle, command, keep, copy, timeout, out, work_root, protect, live)
+    # Last, with the folder deleted and the old handlers back, so that no signal is missed.
+    if code == 0 and live.ended:
+        print("judge: %s" % live.ended, file=sys.stderr)
+        return 1
+    return code
+
+
+def _run(bundle, command, keep, copy, timeout, out, work_root, protect, live):
     prompt = Path(bundle) / "prompt.md"
     if not prompt.is_file():
         print("judge: %s not found; run prepare first" % prompt, file=sys.stderr)

@@ -162,6 +162,9 @@ def _probe(marks, exe, command, keep, copy, timeout, work_root, live):
         return 3
     finally:
         shutil.rmtree(root, ignore_errors=True)
+    if live.ended:
+        print("judge: %s" % live.ended, file=sys.stderr)
+        return 3
     print("baseline quoted %d eight-word runs of the instructions; isolated quoted %s"
           % (baseline, "nothing (judge failed)" if isolated is None else isolated))
     if not baseline or isolated is None:

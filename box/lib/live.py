@@ -1,6 +1,6 @@
 """The processes a script runs in sessions of their own, so that stopping the script stops them.
 Stdlib only; Python 3.8+. Not a script: skill-eval's skill_eval.py and runner.py, box-audit's
-judge.py and box/lib's isolation.py import it.
+judge.py and audit.py, and box/lib's isolation.py import it.
 
 A process in a session of its own gets neither Ctrl+C nor a hang-up from the terminal, and a
 thread that waits for it sees no signal. So the script has to end it, and before it waits for its
@@ -28,6 +28,7 @@ import ctypes
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -36,9 +37,11 @@ LOOK = 1  # seconds between two looks at whether the wait for a process is over
 GRACE = 3  # seconds between SIGTERM and SIGKILL
 # glibc opens this library when the first thread ends through pthread_exit, as on Python 3.8, and
 # aborts when it cannot. A session can lower the script's file limit just then, so it is loaded now.
+# Only on Linux, the one platform with glibc.
 _GCC = None
-with contextlib.suppress(OSError):  # not glibc
-    _GCC = ctypes.CDLL("libgcc_s.so.1")
+if sys.platform.startswith("linux"):
+    with contextlib.suppress(OSError):  # not glibc
+        _GCC = ctypes.CDLL("libgcc_s.so.1")
 
 
 class Ended(OSError):
