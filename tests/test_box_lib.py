@@ -1,6 +1,8 @@
 """box/lib: the one home of the helpers box scripts share (issue #36). Pure stdlib; real files,
 with a stat result faked only where a platform cannot make the file kind under test."""
+import ast
 import os
+import re
 import stat
 import sys
 import types
@@ -274,3 +276,19 @@ def test_a_long_heading_line_is_read_in_linear_time(rest):
     start = time.perf_counter()
     assert len(md.headings("## " + rest + "\n")) == 1
     assert time.perf_counter() - start < 2  # quadratic takes far longer; linear is milliseconds
+
+
+@pytest.mark.parametrize("module", ["md", "live"])
+def test_a_helper_names_the_scripts_that_import_it(module):
+    """A change to the helper reaches each of them, so its docstring's first paragraph lists them:
+    all of them, and no other script."""
+    importers = set()
+    for path in (ROOT / "box").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = ([a.name for a in node.names] if isinstance(node, ast.Import) else
+                     [node.module] if isinstance(node, ast.ImportFrom) else [])
+            if module in names:
+                importers.add(path.name)
+    doc = ast.get_docstring(ast.parse(
+        (ROOT / "box" / "lib" / (module + ".py")).read_text(encoding="utf-8")))
+    assert set(re.findall(r"\w+\.py\b", doc.split("\n\n")[0])) == importers

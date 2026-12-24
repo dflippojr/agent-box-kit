@@ -1546,6 +1546,38 @@ def test_an_unclosed_comment_hides_the_rest_of_the_body():
     assert handoff.proof_problems(proof_of(good) + "\n\n<!-- left open\n") == []
 
 
+PR_BODY_LINT = (SCRIPTS.parents[1] / "skills" / "box-bootstrap" / "templates" / "scripts"
+                / "pr_body_lint.py")
+# (an edit of a good body, whether the owner still sees the whole proof on the host)
+COMMENTS = {
+    "no comment": (lambda b: b, True),
+    "closed, before the proof": (lambda b: b.replace("## Proof", "<!-- a\nnote -->\n\n## Proof"),
+                                 True),
+    "left open before the proof": (lambda b: b.replace("## Proof", "<!-- a note\n\n## Proof"),
+                                   False),
+    "around the proof": (lambda b: b.replace("## Proof", "<!--\n## Proof") + "\n-->\n", False),
+    "left open after a closed one": (
+        lambda b: b.replace("## Proof", "<!-- a --> <!-- b\n\n## Proof"), False),
+    "left open in the table": (lambda b: b.replace("| Negative", "<!--\n| Negative"), False),
+    "left open before the gate changes": (
+        lambda b: b.replace("### Gate changes", "<!--\n\n### Gate changes"), False),
+    "left open after the proof": (lambda b: b + "\n\n<!-- a note\n", True),
+}
+
+
+@pytest.mark.parametrize("edit,seen", COMMENTS.values(), ids=COMMENTS.keys())
+def test_the_pr_body_lint_and_handoff_check_agree_on_what_a_comment_hides(tmp_path, edit, seen):
+    """Two scripts read the same description, and neither can import the other: pr_body_lint.py
+    is copied into other repositories. So the same bodies go through both."""
+    good = fixture("pr_cases.json")["base"]["repos/owner/app/pulls/12"]["body"]
+    body = edit(good)
+    assert (body == good) == (edit is COMMENTS["no comment"][0]), "the edit changed nothing"
+    lint = subprocess.run([sys.executable, str(PR_BODY_LINT), str(write(tmp_path, "b.md", body))],
+                          capture_output=True, text=True)
+    assert (handoff.proof_problems(body) == []) == seen, handoff.proof_problems(body)
+    assert (lint.returncode, lint.stderr) == (0 if seen else 1, ""), lint.stdout
+
+
 def test_html_and_odd_fences_after_the_proof_do_not_count():
     """Markdown is read top down: nothing after the proof section changes how it renders."""
     good = fixture("pr_cases.json")["base"]["repos/owner/app/pulls/12"]["body"]
