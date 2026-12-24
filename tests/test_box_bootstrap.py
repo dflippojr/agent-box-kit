@@ -5,6 +5,7 @@ with box-audit's judge. The scripts bootstrap writes into the sample (gate, tamp
 lint, ready) are run there too."""
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -404,6 +405,31 @@ def test_pr_body_lint(tmp_path, edit, problem):
                            capture_output=True, text=True)
     assert piped.returncode == result.returncode
     assert run([sys.executable, lint, tmp_path / "missing.md"]).returncode == 2
+
+
+FENCED = ["```sh\n# run the check\n## twice\n```", "~~~\n# a\n```\n# b\n~~~",
+          "````\n```\n# a\n```\n# b\n````", "1. ```sh\n# a\n   ```", "> ```\n# a\n> ```",
+          "```\n### Gate changes\n```"]
+
+
+@pytest.mark.parametrize("heading", ["## Proof", "### Not verified", "### Gate changes"])
+@pytest.mark.parametrize("block", FENCED)
+def test_pr_body_lint_a_hash_line_in_a_fence_ends_no_section(tmp_path, block, heading):
+    """Issue #75. The section's own content comes after the block, and an empty one still fails."""
+    lint = TEMPLATES / "scripts" / "pr_body_lint.py"
+    body = GOOD_BODY.replace(heading + "\n", "%s\n\n%s\n" % (heading, block))
+    assert body != GOOD_BODY
+    result = run([sys.executable, lint, write(tmp_path, "body.md", body)])
+    assert result.returncode == 0, result.stdout
+
+
+def test_pr_body_lint_a_heading_in_a_fence_starts_no_section(tmp_path):
+    lint = TEMPLATES / "scripts" / "pr_body_lint.py"
+    body = GOOD_BODY.replace("### Gate changes\n\nnone\n",
+                             "```\n### Gate changes\n\nnone\n```\n")
+    assert body != GOOD_BODY
+    result = run([sys.executable, lint, write(tmp_path, "body.md", body)])
+    assert result.returncode == 1 and "no `### Gate changes` section" in result.stdout
 
 
 def lint_evidence(tmp_path, evidence, text=None):
@@ -807,3 +833,130 @@ def test_a_file_with_both_line_endings_keeps_them_and_gets_the_common_one(tmp_pa
     new = (repo / "AGENTS.md").read_bytes()
     assert new.startswith(old + eol + b"## Proving a change" + eol)
     assert (b"\r" in new[len(old):]) == (eol == b"\r\n")
+
+
+# ----- a failed round names what it could not put back (issue #102) ---------------------------
+
+sys.path.insert(0, str(BOOTSTRAP.parent))
+import bootstrap as bootstrap_script  # noqa: E402
+
+FAILED_ROUND = "; the round's files were removed again"
+
+
+def failing_round(repo, monkeypatch, capsys, writes=(), restores=(), removes=()):
+    """bootstrap's exit code and stderr when writing the files named in `writes` stops half way,
+    putting back those in `restores` stops half way too, and removing those in `removes` (or
+    every file, if None) is refused. With no `writes`, `git commit` is what fails."""
+    real_write, real_unlink, seen = Path.write_bytes, Path.unlink, []
+
+    def rel(path):
+        return path.relative_to(repo.resolve()).as_posix() if repo.resolve() in path.parents else ""
+
+    def write_bytes(self, data):
+        name = rel(self)
+        seen.append(name)
+        if name in (writes if seen.count(name) == 1 else restores):
+            real_write(self, data[:5])
+            raise OSError(28, "No space left on device")
+        return real_write(self, data)
+
+    def unlink(self, *args, **kw):
+        if rel(self) and (removes is None or rel(self) in removes):
+            raise PermissionError(13, "Permission denied")
+        return real_unlink(self, *args, **kw)
+    if not writes:
+        write(repo, ".git/hooks/pre-commit", "#!/bin/sh\nexit 1\n").chmod(0o755)
+    with monkeypatch.context() as m:
+        m.setattr(Path, "write_bytes", write_bytes)
+        m.setattr(Path, "unlink", unlink)
+        code = bootstrap_script.main([str(repo), "--profile", "home"])
+    return code, capsys.readouterr().err
+
+
+def printed_commands(err):
+    return [shlex.split(c) for c in re.findall(r"`(git [^`]+)`", err)]
+
+
+def on_branch(root):
+    repo = project_with_tests(root)
+    git(repo, "checkout", "-q", "-b", "box-bootstrap")
+    return repo, worktree_state(repo)
+
+
+def test_an_agents_md_that_could_not_be_put_back_is_named(tmp_path, monkeypatch, capsys):
+    repo, before = on_branch(tmp_path / "r")
+    code, err = failing_round(repo, monkeypatch, capsys, ["AGENTS.md"], ["AGENTS.md"])
+    assert (repo / "AGENTS.md").read_bytes() == b"# AGE"  # cut short, as the message must say
+    assert code == 3 and len(err.splitlines()) == 1
+    assert "No space left on device" in err and FAILED_ROUND not in err
+    assert "AGENTS.md may be incomplete" in err
+    assert printed_commands(err) == [["git", "checkout", "HEAD", "--", "AGENTS.md"]]
+    git(repo, *printed_commands(err)[0][1:])
+    assert worktree_state(repo) == before
+
+
+def test_every_file_a_failed_round_leaves_behind_is_named(tmp_path, monkeypatch, capsys):
+    """The class: whatever the round could not restore or remove, and nothing else, is named with
+    a command that works. The commit fails, so every file of the round has been written."""
+    repo, before = on_branch(tmp_path / "r")
+    code, err = failing_round(repo, monkeypatch, capsys, restores=["AGENTS.md"], removes=None)
+    assert code == 3 and "git commit" in err
+    left = {line[3:] for line in git(repo, "status", "--porcelain",
+                                     "--untracked-files=all").splitlines()}
+    assert {"AGENTS.md", ".box-profile", "scripts/check.py"} < left
+    commands = printed_commands(err)
+    assert sorted(c[-1] for c in commands) == sorted(left)
+    for command in commands:
+        git(repo, *command[1:])
+    assert worktree_state(repo) == before
+
+
+def test_only_the_file_that_stayed_is_named(tmp_path, monkeypatch, capsys):
+    repo, before = on_branch(tmp_path / "r")
+    code, err = failing_round(repo, monkeypatch, capsys, removes=["scripts/check.py"])
+    assert code == 3 and "scripts/check.py could not be removed" in err
+    assert printed_commands(err) == [["git", "clean", "-f", "--", "scripts/check.py"]]
+    git(repo, *printed_commands(err)[0][1:])
+    assert worktree_state(repo) == before
+
+
+def test_files_that_could_not_be_unstaged_are_told_too(tmp_path, monkeypatch, capsys):
+    """`git reset` writes the index, so a full disk stops it as well."""
+    repo, before = on_branch(tmp_path / "r")
+    real = bootstrap_script.git
+
+    def no_reset(repo, *args, **kw):
+        return None if args[0] == "reset" else real(repo, *args, **kw)
+    monkeypatch.setattr(bootstrap_script, "git", no_reset)
+    code, err = failing_round(repo, monkeypatch, capsys, removes=["scripts/check.py"])
+    assert code == 3 and "still staged" in err
+    commands = printed_commands(err)
+    assert commands == [["git", "reset", "-q"], ["git", "clean", "-f", "--", "scripts/check.py"]]
+    for command in commands:  # in the order printed: clean does not remove a staged file
+        git(repo, *command[1:])
+    assert worktree_state(repo) == before
+
+
+@pytest.mark.parametrize("writes", [["AGENTS.md"], ["scripts/check.py"], []],
+                         ids=["agents", "new-file", "commit"])
+def test_a_round_put_back_whole_says_what_it_said_before(tmp_path, monkeypatch, capsys, writes):
+    repo, before = on_branch(tmp_path / "r")
+    code, err = failing_round(repo, monkeypatch, capsys, writes)
+    assert code == 3 and err.endswith(FAILED_ROUND + "\n") and printed_commands(err) == []
+    assert worktree_state(repo) == before
+
+
+def test_an_untouched_file_whose_restore_is_refused_is_not_named(tmp_path, monkeypatch, capsys):
+    """Both opens refused, as for a read-only file: it still holds its old bytes."""
+    repo, before = on_branch(tmp_path / "r")
+    real = Path.write_bytes
+
+    def refuse(self, data):
+        if self.name == "AGENTS.md":
+            raise PermissionError(13, "Permission denied")
+        return real(self, data)
+    monkeypatch.setattr(Path, "write_bytes", refuse)
+    code = bootstrap_script.main([str(repo), "--profile", "home"])
+    err = capsys.readouterr().err
+    assert code == 3 and err.endswith(FAILED_ROUND + "\n") and printed_commands(err) == []
+    assert worktree_state(repo) == before

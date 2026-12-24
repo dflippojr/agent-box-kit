@@ -31,6 +31,7 @@ def load(name, alias):
 
 selector = load("select.py", "orchestrate_select")
 handoff = load("handoff_check.py", "orchestrate_handoff_check")
+import scorecard  # noqa: E402  (box/lib, which the scripts above put on sys.path)
 
 
 def script(name, *args, env=None, stdin=None):
@@ -143,6 +144,23 @@ def test_priority_order_then_oldest_first():
     # P1 #7 is newer than unlabelled #8 but goes first; within P1, #7 is older than #3.
     assert [e["number"] for e in result["dispatch"]] == [7, 3, 8, 2]
     assert [e["number"] for e in result["not_dispatchable"]] == [10, 5, 4, 6, 9, 12]
+
+
+def test_p3_sorts_after_p2_and_before_no_label():
+    """Issue #75. The label is allowed wherever an issue is written, and the docs name it."""
+    issues = [{"number": n, "title": "t", "state": "OPEN", "body": "", "createdAt": created,
+               "labels": [{"name": l} for l in ["ready", "tier:standard"] + labels]}
+              for n, created, labels in [(1, "2026-10-01T00:00:00Z", []),
+                                         (2, "2026-10-02T00:00:00Z", ["P3"]),
+                                         (3, "2026-10-03T00:00:00Z", ["P2"])]]
+    r = script("select.py", "--json", "-", "--capacity", "3", "--format", "json",
+               stdin=json.dumps(issues))
+    assert r.returncode == 0, r.stderr
+    assert [(e["number"], e["priority"]) for e in json.loads(r.stdout)["dispatch"]] == [
+        (3, "P2"), (2, "P3"), (1, None)]
+    assert scorecard.check_labels("issue", ["tier:standard", "ready", "P3"], False) == []
+    for doc in ("orchestrate/README.md", "skills/box-audit/card-format.md"):
+        assert "`P3`" in (ROOT / "box" / doc).read_text(encoding="utf-8"), doc
 
 
 def test_capacity_one_dispatches_only_the_top_issue():

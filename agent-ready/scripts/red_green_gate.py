@@ -30,6 +30,11 @@ Verdicts and exit codes
                         applying it, command not found, timeout, or the tree could not be
                         restored. Never treated as red: a broken harness proves nothing.
 
+On a timeout or an interrupt the gate stops the command and, on POSIX, everything it started: the
+command runs in its own process group. A process that moved to another group or session escapes
+this. On Windows only the command itself is stopped, so what it started can go on writing to the
+tree.
+
 The command is run without a shell (pass arguments after `--`). The model never decides the
 verdict; only the exit code of your command does.
 Python subprocesses inherit an empty temporary bytecode-cache location and disabled cache
@@ -38,6 +43,7 @@ writes, so same-size fixes in the same timestamp second cannot reuse stale bytec
 import argparse
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -87,6 +93,22 @@ def tracked_dirty(root):
     return proc.stdout.strip()
 
 
+def stop(proc):
+    """Stop the command and, on POSIX, the process group it leads. The group's id is the command's
+    process id, which stays taken until the command is waited for, so no other group is hit."""
+    if proc.returncode is not None:  # already waited for
+        return
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:  # nothing in the group is left to stop
+            pass
+        proc.wait()
+    else:
+        proc.kill()
+        proc.communicate()  # as subprocess.run does there: let its pipe readers finish
+
+
 def run_command(cmd, root, timeout):
     try:
         # Disabling writes alone still permits reading existing stale bytecode.
@@ -94,13 +116,20 @@ def run_command(cmd, root, timeout):
             env = os.environ.copy()
             env["PYTHONPYCACHEPREFIX"] = cache
             env["PYTHONDONTWRITEBYTECODE"] = "1"
-            proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True,
-                                  errors="replace", timeout=timeout, env=env)
+            # Its own session, so its own process group; Windows ignores the argument.
+            with subprocess.Popen(cmd, cwd=str(root), stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, errors="replace", env=env,
+                                  start_new_session=True) as proc:
+                try:
+                    out, err = proc.communicate(timeout=timeout)
+                except BaseException:  # Ctrl-C too: it does not reach another session
+                    stop(proc)
+                    raise
     except FileNotFoundError:
         raise HarnessError("command not found: %s" % cmd[0])
     except subprocess.TimeoutExpired:
         raise HarnessError("command timed out after %ss" % timeout)
-    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+    return proc.returncode, out + err
 
 
 def tail(text, n):

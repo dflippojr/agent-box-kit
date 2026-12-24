@@ -669,7 +669,7 @@ def protection(ctx):
         out["items"], out["data"] = items, data
         return out
     branch = ctx["default_branch"]
-    rules, _, error = host.get_all("{repo}/rules/branches/%s?per_page=100" % branch)
+    rules, _, error = host.get_all("{repo}/rules/branches/%s?per_page=100" % quote(branch))
     if error and not rules:
         items.append(item("effective rules on %s unavailable: %s" % (branch, error),
                           "api rules/branches", "verified"))
@@ -689,7 +689,7 @@ def protection(ctx):
     if error:
         items.append(item("ruleset list %s: %s" % ("read only in part" if sets else "unavailable",
                                                     error), "api rulesets", "verified"))
-    br, error = host.get("{repo}/branches/%s" % branch)
+    br, error = host.get("{repo}/branches/%s" % quote(branch))
     if error or not br:
         items.append(item("classic branch protection on %s unavailable: %s" % (
             branch, error or "empty response"), "api branches", "verified"))
@@ -833,7 +833,7 @@ def merged_prs(ctx):
     # Closed PRs include unmerged ones, so read pages until the merged sample is full.
     pulls, _, pulls_error = host.get_all(
         "{repo}/pulls?state=closed&base=%s&sort=updated&direction=desc&per_page=100"
-        % ctx["default_branch"],
+        % quote(ctx["default_branch"]),
         enough=lambda ps: sum(1 for p in ps if p.get("merged_at")) >= ctx["prs"])
     merged = [p for p in pulls if p.get("merged_at")][:ctx["prs"]]
     if pulls_error and not merged:

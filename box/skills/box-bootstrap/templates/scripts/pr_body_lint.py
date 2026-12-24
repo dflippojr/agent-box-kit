@@ -31,14 +31,31 @@ MARKUP = re.compile(r"<(?:(?:https?|mailto):[^\s<>]+|"
 # Closes #12, Closes owner/repo#12, Closes PROJ-12 or Closes <issue URL>.
 CLOSING = re.compile(r"^[ \t]*(closes|fixes|resolves):?[ \t]+([\w./-]*#\d+|[A-Z][A-Z0-9]+-\d+|"
                      r"https?://\S+|#?<[^<>\n]+>)", re.I | re.M)
+# A code fence's run and the rest of its line. It may open in a list item or a quote.
+FENCE = re.compile(r"[ \t>]*((?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}|~{3,})(.*)")
 
 
 def section(text, heading):
-    """The text under a heading, up to the next heading of the same or a higher level."""
-    level = len(heading) - len(heading.lstrip("#"))
-    m = re.search(r"^%s\s*$(.*?)(?=^#{1,%d} |\Z)" % (re.escape(heading), level), text,
-                  re.M | re.S | re.I)
-    return m.group(1) if m else None
+    """The text under a heading, up to the next heading of the same or a higher level. A line in
+    a fenced code block is no heading."""
+    higher = re.compile(r"#{1,%d} " % (len(heading) - len(heading.lstrip("#"))))
+    found, fence = None, ""  # fence: the run that opened the block this line is in
+    for line in text.split("\n"):
+        in_code = bool(fence)
+        m = FENCE.match(line)
+        if m and fence:
+            if not m.group(1) and m.group(2).startswith(fence) and not m.group(3).strip():
+                fence = ""
+        elif m and not (m.group(2)[0] == "`" and "`" in m.group(3)):
+            fence = m.group(2)
+        if found is None:
+            if not in_code and line.rstrip().lower() == heading.lower():
+                found = []
+        elif not in_code and higher.match(line):
+            break
+        else:
+            found.append(line)
+    return None if found is None else "\n".join(found)
 
 
 def table_rows(text):
