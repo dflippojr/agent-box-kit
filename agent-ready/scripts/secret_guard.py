@@ -4,7 +4,7 @@
 Modes
   --staged        Scan the added lines of the staged diff (default). Exit 1 on findings.
                   This is what the pre-commit hook runs.
-  --tree          Scan every git-tracked text file in the working tree. Exit 1 on findings.
+  --tree          Scan every git-tracked file in the working tree. Exit 1 on findings.
   --install-hook  Install a git pre-commit hook that runs --staged. Refuses to overwrite a
                   hook this script did not write unless --force is given.
 
@@ -21,6 +21,21 @@ Design notes
        "allow_substrings": ["000-00-0000"],
        "ignore_paths": ["tests/fixtures/*"]}
     A value of any other shape, an empty string in a list too, is an error (exit 2).
+    A pattern's value is its first group, or the whole match when that group took no part.
+  * Both modes read every file as text, whatever its size, its content, its git attributes or
+    the user's git config. A line that holds NUL bytes is matched as it is and again without
+    them, so UTF-16 and UTF-32 text is read too. Lines are counted by LF, as git does.
+  * A tracked path that was not read (a link, a submodule, a missing or unreadable file, an
+    unmerged path) is named on stderr, and the "clean" line gives their number. The exit code
+    stays 0: decide in CI whether such a path is expected.
+  * The modes read different copies: --staged what git will commit, --tree the files on disk.
+    They differ after an unstaged edit and under a clean/smudge filter. --staged reads added
+    lines only; a moved or copied file counts as added in full.
+  * --dir is the repository root. Given a subfolder, --staged still scans the whole index, with
+    paths from the root, and --tree scans that subfolder, with paths from there.
+  * Out of reach in both modes: a value that is compressed, encrypted, encoded (base64) or split
+    over lines, file names, commit messages, a submodule's own files, and any shape that no
+    pattern describes.
   * A pre-commit hook is a safety net, not enforcement: `git commit --no-verify` skips it.
     Back it with a CI check (run `--tree`) if the repo matters.
   * The repository is untrusted input. --tree skips a tracked file that is a link, or sits in a
@@ -80,7 +95,14 @@ class Finding:
 
     def render(self):
         return "%s:%s: %s: %s... (%d chars)" % (
-            self.path, self.line, self.label, self.value[:4], len(self.value))
+            shown(self.path), self.line, self.label, shown(self.value[:4]), len(self.value))
+
+
+def shown(text):
+    """text from the repository, safe to print: a line break, an escape sequence or a byte that
+    is not UTF-8 in a file name must not shape the output."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii")
+                   for c in text)
 
 
 def die(message):
@@ -90,7 +112,8 @@ def die(message):
 
 
 class Refused(Exception):
-    """A path in the repo that is not read: a link, under a link, not a plain file, too large."""
+    """A path in the repo that is not read: a link, under a link, not a plain file, or a config
+    that is too large."""
 
 
 def is_link(st):
@@ -150,10 +173,10 @@ def open_inside(root, parts):
         os.close(folder)
 
 
-def read_inside(root, rel, limit):
-    """The bytes of rel, a `/`-separated path under root. Raises Refused if rel or a folder on
-    the way to it is a link, or rel is not a plain file of at most limit bytes; OSError if it is
-    missing or unreadable."""
+def open_plain(root, rel, limit=None):
+    """rel, a `/`-separated path under root, as a file open for reading bytes. Raises Refused if
+    rel or a folder on the way to it is a link, or rel is not a plain file (of at most limit
+    bytes, if given); OSError if it is missing or unreadable."""
     parts = rel.split("/")
     path = str(root)
     for i, part in enumerate(parts):
@@ -161,12 +184,20 @@ def read_inside(root, rel, limit):
         st = os.lstat(path)
         if is_link(st):
             raise Refused("%s is a link" % "/".join(parts[:i + 1]))
-    if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
-        raise Refused("%s is not a plain file of at most %d bytes" % (rel, limit))
-    fd = open_inside(root, parts)
-    with os.fdopen(fd, "rb") as f:
-        if not os.path.samestat(st, os.fstat(fd)):
-            raise Refused("%s changed while it was read" % rel)
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused("%s is not a plain file" % rel)
+    if limit is not None and st.st_size > limit:
+        raise Refused("%s is larger than %d bytes" % (rel, limit))
+    f = os.fdopen(open_inside(root, parts), "rb")
+    if not os.path.samestat(st, os.fstat(f.fileno())):
+        f.close()
+        raise Refused("%s changed while it was read" % rel)
+    return f
+
+
+def read_inside(root, rel, limit):
+    """The bytes of rel, at most limit of them. Raises as open_plain does."""
+    with open_plain(root, rel, limit) as f:
         return f.read(limit)
 
 
@@ -232,7 +263,9 @@ def scan_line(text, cfg):
         return
     for label, rx in PATTERNS + cfg["extra_patterns"]:
         for m in rx.finditer(text):
-            value = m.group(1) if m.groups() else m.group(0)
+            value = m.group(1) if m.groups() else None
+            if value is None:  # no group, or one that took no part, as in (a)|(k)
+                value = m.group(0)
             if label == "Assigned secret" and not is_plausible_assigned_secret(value):
                 continue
             if looks_like_placeholder(value, cfg):
@@ -240,47 +273,90 @@ def scan_line(text, cfg):
             yield label, value
 
 
+def scan_record(raw, cfg):
+    """The (label, value) findings in one LF-ended record of a file, given as bytes. Its text is
+    split on CR, U+2028 and the rest too, so that a pattern's `$` matches before each of them."""
+    text = raw.decode("utf-8", "replace")
+    found = [hit for line in text.splitlines() for hit in scan_line(line, cfg)]
+    if "\0" in text:
+        # UTF-16 and UTF-32 put NUL bytes between the characters of an ASCII value.
+        joined = text.replace("\0", "").splitlines()
+        found += [hit for line in joined for hit in scan_line(line, cfg) if hit not in found]
+    return found
+
+
 def path_ignored(path, cfg):
     return any(fnmatch.fnmatch(path, pat) for pat in cfg["ignore_paths"])
 
 
+def git_command(root, *args):
+    return ["git", "--no-replace-objects", "-C", str(root), "-c", "core.quotepath=off"] + list(args)
+
+
 def git(root, *args):
-    return subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=off"] + list(args),
-                          capture_output=True)
+    return subprocess.run(git_command(root, *args), capture_output=True)
+
+
+C_ESCAPES = {b"a": b"\a", b"b": b"\b", b"t": b"\t", b"n": b"\n", b"v": b"\v", b"f": b"\f",
+             b"r": b"\r"}
+
+
+def header_path(raw):
+    """The path in a "+++ " line of a diff, or None for /dev/null. git ends a name that holds a
+    space with a tab, and quotes one that holds a quote, a backslash or a control character."""
+    name = raw[4:].rstrip(b"\n")
+    if name.endswith(b"\t"):
+        name = name[:-1]
+    if name.startswith(b'"'):
+        name = re.sub(rb"\\([0-7]{3}|.)",
+                      lambda m: bytes([int(m.group(1), 8)]) if len(m.group(1)) == 3
+                      else C_ESCAPES.get(m.group(1), m.group(1)), name[1:-1])
+    return None if name == b"/dev/null" else os.fsdecode(name[len(b"b/"):])
+
+
+def scan_diff(records, cfg):
+    """(findings, unread) from the LF-ended records of a diff, given as bytes."""
+    # File headers run from "diff --git" to the first "@@". Only read "+++ " there: an added
+    # line whose text starts with "++ " is content, not a header. The records end at LF only, as
+    # git's do: a CR or U+2028 inside added text is content, and could otherwise forge a header.
+    findings, unread, path, lineno, in_header = [], [], None, 0, False
+    for raw in records:
+        if raw.startswith(b"diff --git "):
+            path, in_header = None, True
+        elif raw.startswith(b"* Unmerged path "):
+            path = None
+            name = os.fsdecode(raw[len(b"* Unmerged path "):].rstrip(b"\n"))
+            if not path_ignored(name, cfg):
+                unread.append((name, "it has a merge conflict"))
+        elif in_header and raw.startswith(b"+++ "):
+            path = header_path(raw)
+            if path is not None and path_ignored(path, cfg):
+                path = None
+        elif raw.startswith(b"@@"):
+            in_header = False
+            m = re.search(rb"\+(\d+)", raw)
+            lineno = int(m.group(1)) if m else 0
+        elif path is not None and not in_header and raw[:1] not in (b"-", b"\\"):
+            if raw.startswith(b"+"):
+                findings += [Finding(path, lineno, *hit) for hit in scan_record(raw[1:], cfg)]
+            lineno += 1
+    return findings, unread
 
 
 def scan_staged(root, cfg):
-    # The prefixes are fixed here: the user's git config can change or drop them, and the header
-    # parsing below would then read a wrong path.
-    proc = git(root, "diff", "--cached", "--unified=0", "--no-color", "--no-ext-diff",
-               "--src-prefix=a/", "--dst-prefix=b/")
+    # Everything the user's git config or a .gitattributes file could change about this output is
+    # fixed here: the prefixes and the folder paths start from, which the parsing relies on, and
+    # whether a file is shown as it is, converted, as "binary" or as a move without its lines.
+    # The output is read as it comes, so a large diff is never held in memory whole. What git has
+    # to say goes to stderr.
+    command = git_command(root, "-c", "diff.relative=false", "diff", "--cached", "--unified=0",
+                          "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-renames",
+                          "--src-prefix=a/", "--dst-prefix=b/")
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
+        findings, unread = scan_diff(proc.stdout, cfg)
     if proc.returncode != 0:
-        die("secret_guard: git diff failed: %s"
-            % proc.stderr.decode("utf-8", "replace").strip())
-    # File headers run from "diff --git" to the first "@@". Only read "+++ " there: an added
-    # line whose text starts with "++ " is content, not a header. Split on LF only, as git does:
-    # splitlines() also breaks on CR and U+2028 inside added text, which could forge a header.
-    findings, path, lineno, in_header = [], None, 0, False
-    for raw in proc.stdout.decode("utf-8", "replace").split("\n"):
-        if raw.startswith("diff --git "):
-            path, in_header = None, True
-        elif in_header and raw.startswith("+++ "):
-            target = raw[4:].strip().strip('"')
-            path = None if target == "/dev/null" else (
-                target[2:] if target.startswith("b/") else target)
-        elif raw.startswith("@@"):
-            in_header = False
-            m = re.search(r"\+(\d+)", raw)
-            lineno = int(m.group(1)) if m else 0
-        elif raw.startswith("+") and not in_header and path:
-            if not path_ignored(path, cfg):
-                # Match the record's text as --tree does: split on CR, U+2028 and the rest.
-                # The fragments never reach header parsing, and lineno counts LF records.
-                for text in raw[1:].splitlines():
-                    for label, value in scan_line(text, cfg):
-                        findings.append(Finding(path, lineno, label, value))
-            lineno += 1
-    return findings
+        die("secret_guard: git diff failed (exit %d)" % proc.returncode)
+    return findings, unread
 
 
 def scan_tree(root, cfg):
@@ -288,20 +364,19 @@ def scan_tree(root, cfg):
     if proc.returncode != 0:
         die("secret_guard: git ls-files failed: %s"
             % proc.stderr.decode("utf-8", "replace").strip())
-    findings = []
-    for name in proc.stdout.decode("utf-8", "replace").split("\0"):
+    findings, unread = [], []
+    for name in map(os.fsdecode, proc.stdout.split(b"\0")):
         if not name or path_ignored(name, cfg):
             continue
         try:
-            data = read_inside(root, name, MAX_FILE_BYTES)
-        except (OSError, Refused):
-            continue
-        if b"\0" in data[:8000]:
-            continue
-        for i, text in enumerate(data.decode("utf-8", "replace").splitlines(), start=1):
-            for label, value in scan_line(text, cfg):
-                findings.append(Finding(name, i, label, value))
-    return findings
+            with open_plain(root, name) as f:
+                for lineno, raw in enumerate(f, start=1):
+                    findings += [Finding(name, lineno, *hit) for hit in scan_record(raw, cfg)]
+        except Refused as exc:
+            unread.append((name, str(exc)))
+        except OSError as exc:
+            unread.append((name, exc.strerror or "cannot be read"))
+    return findings, unread
 
 
 def install_hook(root, force):
@@ -360,9 +435,14 @@ def main(argv=None):
         return install_hook(root, args.force)
 
     cfg = load_config(root)
-    findings = scan_tree(root, cfg) if args.tree else scan_staged(root, cfg)
+    for stream in (sys.stdout, sys.stderr):  # a name the console cannot show is no error
+        stream.reconfigure(errors="backslashreplace")
+    findings, unread = scan_tree(root, cfg) if args.tree else scan_staged(root, cfg)
+    for name, why in unread:
+        print("secret_guard: not scanned: %s: %s" % (shown(name), shown(why)), file=sys.stderr)
     if not findings:
-        print("secret_guard: clean")
+        print("secret_guard: clean" + (", but %d tracked path(s) not scanned, named on stderr"
+                                       % len(unread) if unread else ""))
         return 0
     for f in findings:
         print(f.render())
