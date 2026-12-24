@@ -436,7 +436,7 @@ def script_commands(body, known=True):
         plain = known and (not code or bool(PLAIN.match(shape)))
         if (code if known else text):
             out.append((n, code if known else text,
-                        sure and plain and not re.search(r"^if\s|&&|\|\|", shape)))
+                        sure and plain and not re.search(r"(?:^if\s)|&&|\|\|", shape)))
         sure = sure and plain
     return out
 
