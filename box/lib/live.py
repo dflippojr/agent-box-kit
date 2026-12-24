@@ -24,6 +24,7 @@ running, and Ctrl+Z stops only the script. A process that left its group for ano
 end(). On Windows only the process itself is killed, not what it started.
 """
 import contextlib
+import ctypes
 import os
 import signal
 import subprocess
@@ -33,6 +34,11 @@ import time
 SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
 LOOK = 1  # seconds between two looks at whether the wait for a process is over
 GRACE = 3  # seconds between SIGTERM and SIGKILL
+# glibc opens this library when the first thread ends through pthread_exit, as on Python 3.8, and
+# aborts when it cannot. A session can lower the script's file limit just then, so it is loaded now.
+_GCC = None
+with contextlib.suppress(OSError):  # not glibc
+    _GCC = ctypes.CDLL("libgcc_s.so.1")
 
 
 class Ended(OSError):
