@@ -719,6 +719,64 @@ def test_running_out_of_memory_exits_2(repo, monkeypatch, capsys, mode, error):
     assert stop.value.code == 2 and "memory" in err and "clean" not in out, (out, err)
 
 
+# --- the time for one line grows with its length ---
+
+VALUE = "hunter2hunter2X9"
+LONG_LINES = {
+    "one name of keywords": ("token", " " + ASSIGNED, "Assigned secret: hunt... (16 chars)"),
+    "one name with underscores": ("password_", " " + ASSIGNED, "Assigned secret: hunt... (16 chars)"),
+    "one run with hyphens": ("eyJ-", " " + JWT, "JWT: eyJh... (%d chars)" % len(JWT)),
+}
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+@pytest.mark.parametrize("unit,tail,finding", LONG_LINES.values(), ids=LONG_LINES.keys())
+def test_a_line_of_1_mb_is_scanned_in_seconds(repo, mode, unit, tail, finding):
+    stage(repo, "a.txt", unit * (1000000 // len(unit)) + tail + "\nk = " + AWS + "\n")
+    r = py("secret_guard.py", mode, "--dir", str(repo), timeout=20)
+    assert r.stdout.splitlines() == ["a.txt:1: " + finding,
+                                     "a.txt:2: AWS access key id: AKIA... (20 chars)"], r
+
+
+# What the two patterns with a run of any length mean, each as one regular expression.
+MEANING = {
+    "JWT": r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+    "Assigned secret":
+        r"(?i)(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)\w*[\"']?"
+        r"\s*[=:]\s*[\"']?([A-Za-z0-9/+_.\-]{12,})",
+}
+WORDS = {
+    "JWT": ["eyJ", "eyJ", "-eyJ", "-", ".", ".", " ", "_", "a" * 9, "b" * 10, "\u00e9",
+            "eyJ" + "c" * 10 + ".", "d" * 10 + ".", "d" * 10 + "."],
+    "Assigned secret": [
+        "token", "Secret", "passwd", "password", "api", "access", "key", "-key", "_key", "api-key",
+        "access-key", "-", "_", "=", "=", ":", " ", "\t", "'", '"', "a1", "x" * 11, "y" * 12, ".",
+        "\u017fecret", "to\u212aen", "\u00e9", "\x1c"],
+}
+
+
+@pytest.mark.parametrize("label", MEANING)
+def test_a_pattern_with_a_long_run_matches_what_it_means(label):
+    guard = secret_guard_module()
+    found = dict(guard.PATTERNS)[label]
+    meant = guard.re.compile(MEANING[label])
+    rnd, matches = random.Random(label), 0
+    for _ in range(30000):
+        text = "".join(rnd.choice(WORDS[label]) for _ in range(rnd.randint(1, 14)))
+        at = rnd.randint(0, len(text)) if rnd.random() < 0.3 else 0
+        want = [(m.span(), m.groups()) for m in meant.finditer(text, at)]
+        assert [(m.span(), m.groups()) for m in found.finditer(text, at)] == want, (text, at)
+        matches += len(want)
+    assert matches > 1000
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+@pytest.mark.parametrize("length", [64, 65, 5000])
+def test_a_long_name_before_the_value_is_read(repo, mode, length):
+    stage(repo, "a.txt", "token" + "_x" * length + " = " + VALUE + "\n")
+    assert scan(repo, mode).stdout == "a.txt:1: Assigned secret: hunt... (16 chars)\n"
+
+
 def test_line_numbers_count_context_lines(repo, monkeypatch):
     lines = ["line %d\n" % i for i in range(1, 13)]
     stage(repo, "a.txt", "".join(lines))
