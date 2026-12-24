@@ -53,6 +53,25 @@ def test_red_pattern_must_match_the_failure(bug):
     assert tree_is_clean(repo)
 
 
+@pytest.mark.parametrize("option,value", [
+    ("--red-pattern", "("), ("--red-pattern", "[a"), ("--red-pattern", "*"),
+    ("--red-pattern", "(?P<n>a)(?P<n>b)"), ("--red-pattern", "a{4294967296}"),
+    ("--red-pattern", "(" * 5000 + ")" * 5000), ("--timeout", "soon"), ("--tail", "x")],
+    ids=["open group", "open set", "nothing to repeat", "name twice", "overflow", "deep",
+         "timeout", "tail"])
+def test_a_bad_option_value_is_a_usage_error_before_anything_runs(bug, option, value):
+    """The class of bug: a caller's mistake ends in exit 1, which is the FAIL verdict."""
+    repo, patch = bug
+    marker = repo / "ran.txt"
+    write(repo, "check.py", "open(%r, 'w').close()\n%s" % (str(marker), REPRO_TEST))
+    r = gate(repo, patch, "check.py", option, value)
+    assert r.returncode == 2, r.stdout + r.stderr[-500:]
+    assert option in r.stderr and "Traceback" not in r.stderr
+    assert not marker.exists() and "RED->GREEN" not in r.stdout
+    assert tree_is_clean(repo)
+    assert gate(repo, patch, "check.py").returncode == 0 and marker.exists()  # the marker works
+
+
 def test_dirty_tracked_tree_is_refused_and_left_untouched(bug):
     repo, patch = bug
     write(repo, "check.py", REPRO_TEST)

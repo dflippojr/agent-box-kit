@@ -28,7 +28,9 @@ Usage:
                 existing file with other hard links. It is replaced, never written through.
 
 Exit codes: 0 evidence written; 2 usage error (REPO is not in a git checkout, --out inside it,
-a PYTHONPYCACHEPREFIX inside it without -B, an --issues-folder that is not a folder, bad option).
+or that cannot be written, a PYTHONPYCACHEPREFIX inside it without -B, an --issues-folder that is
+not a folder, bad option). A package.json that is not valid JSON, or is nested too deeply to read,
+is skipped, and so is a script name in it that is not valid Unicode.
 A missing host, `gh` or permission is not an error: each host collector records `unavailable`
 with the reason, so a repo with no remote still gets a full report. An issue folder whose files
 cannot be read is recorded the same way.
@@ -551,13 +553,14 @@ def local_gate(ctx):
     for pkg in [f for f in ctx["files"] if f.endswith("package.json") and f.count("/") <= 1]:
         try:
             data = json.loads(read(repo, pkg) or "{}")
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested too deeply to read
             continue
         scripts = data.get("scripts") if isinstance(data, dict) else None
         if not isinstance(scripts, dict):
             continue
         for name in scripts:
-            if GATE_TARGET.match(name.split(":")[0]):
+            # JSON can escape half a surrogate pair, which no output encoding can write.
+            if GATE_TARGET.match(name.split(":")[0]) and not re.search("[\ud800-\udfff]", name):
                 found.append((pkg, "npm run %s" % name))
     for name, pattern in (("justfile", r"^([\w-]+):"), ("Taskfile.yml", r"^  ([\w-]+):")):
         if name in ctx["files"]:
@@ -1443,7 +1446,11 @@ def main(argv=None):
     text = json.dumps(evidence, indent=1, default=list) if args.format == "json" else \
         render_md(evidence)
     if args.out:
-        write_outside(Path(args.out), text + "\n", repo)
+        try:
+            write_outside(Path(args.out), text + "\n", repo)
+        except OSError as e:
+            print("collect: cannot write %s: %s" % (args.out, e.strerror or e), file=sys.stderr)
+            return 2
     else:
         sys.stdout.reconfigure(encoding="utf-8")
         print(text)
