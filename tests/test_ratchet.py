@@ -356,6 +356,30 @@ def test_a_line_that_is_not_json_is_an_error(tmp_path):
     assert "ledger.jsonl row 2: not JSON" in proc.stderr
 
 
+REQUIRED = [f for f in ratchet.LEDGER_FIELDS if f not in ratchet.OPTIONAL]
+
+
+@pytest.mark.parametrize("ext", [".csv", ".jsonl"])
+@pytest.mark.parametrize("blank", ["", "  ", " \t"], ids=repr)
+@pytest.mark.parametrize("field", REQUIRED)
+def test_a_blank_required_value_is_empty_in_both_formats(tmp_path, ext, field, blank):
+    """The class of bug: the two formats disagree on the same value. Every required field, blank
+    in each way, gives the same message from a CSV and from a JSONL ledger."""
+    err = malformed(tmp_path, ext, set_field(field, blank))
+    row = 3 if ext == ".csv" else 2
+    assert err.endswith("ledger%s row %d: %s is empty\n" % (ext, row, field))
+
+
+@pytest.mark.parametrize("ext", [".csv", ".jsonl"])
+@pytest.mark.parametrize("blank", [None, "", "  "], ids=repr)
+def test_a_blank_optional_value_is_accepted(tmp_path, ext, blank):
+    row = dict(pr(1, day(-3)), **{f: blank for f in ratchet.OPTIONAL})
+    ledger = write_ledger(tmp_path / ("ledger" + ext), [row])
+    proc = run(ledger, write_changes(tmp_path / "changes.csv", []), "--as-of", AS_OF.isoformat())
+    assert proc.returncode == 0, proc.stderr
+    assert "1 PRs, 0 pending" in proc.stdout
+
+
 def refused(tmp_path, which, line, row):
     """Run with one extra JSONL line in the ledger or the change list; it must be refused as a
     malformed row, by file and row number, without a traceback."""
