@@ -22,8 +22,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 KIT = Path(__file__).resolve().parents[2]
 BOOTSTRAP = KIT / "box" / "skills" / "box-bootstrap" / "scripts" / "bootstrap.py"
 AUDIT = KIT / "box" / "skills" / "box-audit" / "scripts" / "audit.py"
-sys.path.insert(0, str(AUDIT.parent))
+sys.path[:0] = [str(AUDIT.parent), str(BOOTSTRAP.parent)]
 
+import audit as audit_script  # noqa: E402
+import bootstrap as bootstrap_script  # noqa: E402
 import collect  # noqa: E402
 import shapes  # noqa: E402
 
@@ -123,17 +125,24 @@ def undo(repo, out):
 
 
 @pytest.mark.parametrize("name", [s.name for s in shapes.available()])
-def test_a_shape(name, tmp_path):
+def test_a_shape(name, tmp_path, capsys):
+    def call(main, *args):  # in this process: a new one per call would double the time
+        code = main([str(repo)] + [str(a) for a in args])
+        return subprocess.CompletedProcess(args, code, *capsys.readouterr())
+
+    def run():
+        return call(bootstrap_script.main, "--profile", "home", *shape.args)
+
     shape, repo = shapes.SHAPES[name], make(name, tmp_path)
     start = state(repo)
     tip = git(repo, "rev-parse", "HEAD").strip() if start["refs"] else None
 
     assert missing_paths(repo, audit(repo)[0]) == []
-    bundle = script(AUDIT, repo, "--no-remote", "--bundle-only", tmp_path / "bundle")
+    bundle = call(audit_script.main, "--no-remote", "--bundle-only", tmp_path / "bundle")
     assert bundle.returncode == 0, bundle.stderr
     assert state(repo) == start, "the audit changed the repository"
 
-    first = bootstrap(repo, *shape.args)
+    first = run()
     assert first.returncode == shape.code, first.stdout + first.stderr
     assert shape.says in first.stdout + first.stderr, first.stdout + first.stderr
     after = state(repo)
@@ -150,7 +159,7 @@ def test_a_shape(name, tmp_path):
     assert changed <= named(first.stdout), "changed without saying so"
     assert after["status"] == start["status"], "it left changes that are not committed"
 
-    again = bootstrap(repo, *shape.args)
+    again = run()
     assert again.returncode == shape.code, again.stdout + again.stderr
     assert state(repo) == after, "the second run changed something"
 
