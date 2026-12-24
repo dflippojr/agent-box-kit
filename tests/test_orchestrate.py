@@ -1213,6 +1213,13 @@ def owner_key_check(repo, note, gate, tmp_path, env, key):
                   "owner@example.com", "--owner-key", key, env=env)
 
 
+def key_created(env, fpr):
+    """The creation time (epoch seconds) gpg recorded for the key `fpr`."""
+    listing = subprocess.run(["gpg", "--with-colons", "--list-keys", fpr], env=env,
+                             capture_output=True, text=True).stdout
+    return int(re.search(r"^pub:[^:]*:[^:]*:[^:]*:[^:]*:(\d+):", listing, re.M).group(1))
+
+
 def test_local_mode_an_expired_owner_key_does_not_count(branch, tmp_path, gpg_home):
     """gpg reports EXPKEYSIG, and still VALIDSIG with the owner's fingerprint, for a signature by
     an expired key. `git verify-tag` exits 1 for it on Linux and macOS but 0 on Git for Windows
@@ -1228,7 +1235,10 @@ def test_local_mode_an_expired_owner_key_does_not_count(branch, tmp_path, gpg_ho
                              env=env, capture_output=True, text=True).stdout
     expired = [k for k in re.findall(r"^fpr:+([0-9A-F]{40}):", listing, re.M)
                if k != keys["owner"]][0]
+    created = key_created(env, expired)
     raw = gpg_signed_tag(repo, head, env, expired, *then)
+    signed = int(re.search(r"VALIDSIG \S+ \S+ (\d+)", raw.stderr).group(1))
+    assert created + 3600 <= signed < created + 86400, (created, signed)
     assert "] EXPKEYSIG " in raw.stderr and "VALIDSIG " + expired in raw.stderr, raw.stderr
     r = owner_key_check(repo, note, gate, tmp_path, env, expired)
     assert r.returncode == 1, r.stdout + r.stderr
