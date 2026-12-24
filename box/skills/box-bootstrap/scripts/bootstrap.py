@@ -396,7 +396,9 @@ def present(repo, profile, evidence):
         return sorted({wf for wf, _ in lines(script, False)})
 
     def but(script):
-        found = ["%s:%d" % at for at in lines(script, True)]
+        found = ["%s:%d%s" % (wf, n, " (shell not known to be bash or sh; a bash script needs "
+                              "`shell: bash`)" if n in workflows[wf]["no_shell"] else "")
+                 for wf, n in lines(script, True)]
         return "; found, but it may not run: %s" % ", ".join(found) if found else ""
 
     def gate_workflow(wf):

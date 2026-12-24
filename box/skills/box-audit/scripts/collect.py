@@ -557,11 +557,11 @@ def parse_workflow(text):
     A command has one of three states. It never runs if it is a plain comment or its job or step
     has an `if` that is just `false`: then it is left out, and `disabled` lists the job or step.
     It runs if it is plain, and so is all that decides about it. Else it may run: it is in `runs`
-    too, and its line in `unclear`."""
+    too, and its line in `unclear`; in `no_shell` as well if only its shell is not known."""
     lines = re.split(r"\r\n|\r|\n", text)
     facts = {"triggers": [], "jobs": [], "runs": [], "uses": [], "cancel_in_progress": [],
              "continue_on_error": 0, "soft_fail": [], "secret_conditions": [], "images": [],
-             "schedules": [], "runners": [], "disabled": [], "unclear": []}
+             "schedules": [], "runners": [], "disabled": [], "unclear": [], "no_shell": []}
     section, job, child, place, skip = None, None, None, Place(), 0
     # Lines that are no comment, and scripts, each with the (job, step) it stands in; conditions
     # that are `false`; what may not run; jobs that wait for others; whether the shell set for a
@@ -724,6 +724,8 @@ def parse_workflow(text):
             facts["runs"].append((n, owner[0], cmd[:200]))
             if not (sure and placed) or both & unsure:
                 facts["unclear"].append(n)
+            if placed and not shell and not both & unsure:
+                facts["no_shell"].append(n)
             if SOFT_FAIL.search(cmd):
                 facts["soft_fail"].append((n, cmd[:120]))
     can_run = "\n".join(can_run)
@@ -749,6 +751,11 @@ def ci_config(ctx):
         for n, job, cmd in facts["runs"][:25]:
             items.append(item("%s `%s` (job %s)" % (
                 "may not run" if n in facts["unclear"] else "runs", cmd, job), "%s:%d" % (wf, n)))
+        if facts["no_shell"]:
+            items.append(item(
+                "the shell is not known to be bash or sh at lines %s, so these may not run: a bash "
+                "script on such a runner needs `shell: bash`" % ", ".join(
+                    map(str, facts["no_shell"])), "%s:%d" % (wf, facts["no_shell"][0])))
         for n, runner in facts["runners"][:8]:
             items.append(item("runs on / matrix: %s" % runner, "%s:%d" % (wf, n)))
         for n, ref in facts["uses"]:
