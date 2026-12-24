@@ -389,14 +389,51 @@ def test_a_gate_workflow_that_never_runs_the_gate_is_missing(tmp_path, edit):
     shapes.commit(repo, "Edit the gate")
     result = bootstrap(repo)
     assert result.returncode == 1 and "BOOTSTRAP_INCOMPLETE: gate\n" in result.stdout
+    assert "may not run" not in result.stdout
 
 
-def test_a_ready_script_that_only_mentions_the_gate_in_a_comment_does_not_run_it(tmp_path):
+@pytest.mark.parametrize("edit", [
+    lambda t: t.replace("run: python scripts/check.py", "run: false && python scripts/check.py"),
+    lambda t: t.replace("    runs-on:", "    if: github.actor == 'x'\n    runs-on:"),
+    lambda t: t.replace("run: python scripts/check.py", "run: |\n          cat <<'EOF' > notes\n"
+                        "            EOF\n          python scripts/check.py\n          EOF"),
+], ids=["and", "condition", "text"])
+def test_a_gate_that_may_not_run_is_no_proof_and_bootstrap_says_where_it_is(tmp_path, edit):
     repo = make("python", tmp_path)
-    shapes.put(repo, {"scripts/ready.py": "# python scripts/check.py\nprint('ready')\n"})
+    assert bootstrap(repo).returncode == 0
+    text = edit((repo / ".github/workflows/gate.yml").read_text(encoding="utf-8"))
+    shapes.put(repo, {".github/workflows/gate.yml": text})
+    shapes.commit(repo, "Edit the gate")
+    result = bootstrap(repo)
+    assert result.returncode == 1 and "BOOTSTRAP_INCOMPLETE: gate\n" in result.stdout
+    line = [n for n, held in enumerate(text.splitlines(), 1) if "scripts/check.py" in held and
+            not held.lstrip().startswith("#")][-1]
+    assert "found, but it may not run: .github/workflows/gate.yml:%d" % line in result.stdout
+
+
+@pytest.mark.parametrize("text", [
+    "# python scripts/check.py\nprint('ready')\n",
+    "print('ready')  # python scripts/check.py\n",
+    "print('# a')  # python scripts/check.py\n",
+], ids=["line", "trailing", "after-a-string"])
+def test_a_ready_script_that_only_mentions_the_gate_in_a_comment_does_not_run_it(tmp_path, text):
+    repo = make("python", tmp_path)
+    shapes.put(repo, {"scripts/ready.py": text})
     shapes.commit(repo, "Own ready script")
     result = script(BOOTSTRAP, repo, "--profile", "corporate")
     assert result.returncode == 1 and "no ready script runs scripts/check.py" in result.stdout
+
+
+@pytest.mark.parametrize("name, text, held", [
+    ("ready.py", "run('# a', 'scripts/check.py')  # b\n", True),
+    ("ready", "#!/usr/bin/env python3\nrun('# a', 'scripts/check.py')\n", True),
+    ("ready.py", "run('scripts/check.py'\n", False),
+    ("ready.sh", "echo a#b; python scripts/check.py # b\n", True),
+    ("ready.sh", "# python scripts/check.py\necho ready\n", False),
+    ("ready.sh", "echo ready # python scripts/check.py\n", False),
+])
+def test_what_a_ready_script_holds_besides_comments(name, text, held):
+    assert ("scripts/check.py" in bootstrap_script.without_comments(name, text)) == held
 
 
 ODD = "dev$(id);`id`'x"
