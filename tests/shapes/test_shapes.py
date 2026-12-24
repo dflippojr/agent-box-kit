@@ -411,6 +411,24 @@ def test_a_gate_that_may_not_run_is_no_proof_and_bootstrap_says_where_it_is(tmp_
     assert "found, but it may not run: .github/workflows/gate.yml:%d" % line in result.stdout
 
 
+@pytest.mark.parametrize("runner", ["windows-latest", "self-hosted", "${{ matrix.os }}"])
+def test_bootstrap_names_the_fix_for_a_gate_whose_shell_is_not_known(tmp_path, runner):
+    repo = make("python", tmp_path)
+    assert bootstrap(repo).returncode == 0
+    path = ".github/workflows/gate.yml"
+    text = (repo / path).read_text(encoding="utf-8").replace("ubuntu-latest", runner)
+    shapes.put(repo, {path: text})
+    shapes.commit(repo, "Another runner")
+    result = bootstrap(repo)
+    assert result.returncode == 1 and "BOOTSTRAP_INCOMPLETE: gate\n" in result.stdout
+    assert "(shell not known to be bash or sh; a bash script needs `shell: bash`)" in result.stdout
+    gate = "run: python scripts/check.py"
+    shapes.put(repo, {path: text.replace(gate, gate + "\n        shell: bash")})
+    shapes.commit(repo, "Name the shell")
+    fixed = bootstrap(repo)
+    assert fixed.returncode == 0, fixed.stdout
+
+
 @pytest.mark.parametrize("text", [
     "# python scripts/check.py\nprint('ready')\n",
     "print('ready')  # python scripts/check.py\n",

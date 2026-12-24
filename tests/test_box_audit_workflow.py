@@ -453,6 +453,19 @@ def test_the_audit_says_what_is_disabled_and_what_may_not_run(tmp_path):
     assert ("runs `echo last` (job b)", at % 13) in said
 
 
+@pytest.mark.parametrize("text, told", [
+    (on("${{ matrix.os }}"), [7, 8]), (on("windows-latest"), [7, 8]),
+    (on("self-hosted", job="pwsh"), [10, 11]), (on("ubuntu-latest"), []),
+    (on("self-hosted", shell="bash"), []),
+    (on("self-hosted").replace("- run:", "- if: inputs.a\n        run:"), []),
+])
+def test_the_audit_names_the_fix_for_a_shell_that_is_not_known(tmp_path, text, told):
+    said = [claim for claim, _ in audited(tmp_path, text) if "`shell: bash`" in claim]
+    assert said == (["the shell is not known to be bash or sh at lines %s, so these may not run: a "
+                     "bash script on such a runner needs `shell: bash`" % ", ".join(
+                         map(str, told))] if told else [])
+
+
 @pytest.mark.parametrize("text, reads", [
     (STEPS + "      - run: python scripts/pr_body_lint.py -\n", True),
     (STEPS + "      # - run: python scripts/pr_body_lint.py -\n      - run: true\n", False),
