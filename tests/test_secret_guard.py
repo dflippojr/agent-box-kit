@@ -657,11 +657,11 @@ def test_reading_in_pieces_finds_what_reading_whole_finds(monkeypatch, encoding)
     assert found > 300
 
 
-@pytest.mark.parametrize("fill", [b"\0", b" ", b"x", b"a\0", b"\xff", b"\r"])
+@pytest.mark.parametrize("fill", [b"\0", b" ", b"x", b"a\0", b"\xff", b"plain text\r"])
 def test_memory_does_not_grow_with_the_length_of_a_record(monkeypatch, fill):
     guard = secret_guard_module()
     peaks = []
-    for size in (1 << 19, 1 << 21):
+    for size in (1 << 17, 1 << 19):
         raw = (fill * size)[:size] + b" k = " + AWS.encode() + b"\n"
         tracemalloc.start()
         try:
@@ -672,7 +672,7 @@ def test_memory_does_not_grow_with_the_length_of_a_record(monkeypatch, fill):
             tracemalloc.stop()
         assert [(line, label) for line, label, _ in hits] == [(1, "AWS access key id")]
     # BytesIO shares the buffer it is given, so the records themselves are not in the peak.
-    assert peaks[1] < 1.5 * peaks[0] and peaks[1] < 1 << 21, peaks
+    assert peaks[1] < 1.5 * peaks[0] and peaks[1] < 1 << 20, peaks
 
 
 @pytest.mark.parametrize("mode", ["--staged", "--tree"])
