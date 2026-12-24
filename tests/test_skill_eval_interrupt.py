@@ -12,8 +12,8 @@ import time
 import pytest
 
 from conftest import LEAVES, MID_WRITE, TERMINAL, running, wait_for, write
-from test_skill_eval import (FAKE, SCRIPTS, env, fake_profile, needs_handles, runner,  # noqa: F401
-                             task_set)
+from test_skill_eval import (FAKE, SCRIPTS, env, fake_profile, needs_handles, run_eval,  # noqa: F401
+                             runner, skill_eval, task_set)
 
 SLEEPING = FAKE.with_name("sleeping_agent.py")
 # The stand-in sleeps 40 s and a session may take 600.
@@ -157,6 +157,63 @@ def test_a_closed_terminal_ends_the_run(harness):
     h.assert_ended(start)
     assert h.said().split() == ["3"]
     assert "SIGHUP" in json.loads((h.out / "meta.json").read_text())["stopped"]
+
+
+# Every point between two sessions, and after the last: (module, function, before it, sessions of
+# each kind that ran, whether the run counts as stopped).
+BETWEEN = {
+    "after a session's folder was deleted": ("runner", "remove_run", False, (1, 0, 0), True),
+    "as a record is written": ("skill_eval.Log", "add", True, (1, 0, 0), True),
+    "as the pairs are drawn": ("skill_eval.blind", "pairs", False, (10, 0, 0), True),
+    "before a judge's folder is deleted": ("runner.iso", "close", True, (10, 1, 0), True),
+    "as a judge's reply is read": ("skill_eval.blind", "parse", False, (10, 1, 0), True),
+    "as the report is counted": ("skill_eval.report", "tally", True, (10, 5, 6), False),
+}
+
+
+@needs_handles
+@pytest.mark.parametrize("point", BETWEEN)
+def test_no_session_starts_after_a_signal(env, monkeypatch, request, point):  # noqa: F811
+    where, name, before, ran, stopped = BETWEEN[point]
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)
+    request.addfinalizer(lambda: signal.signal(signal.SIGINT, old))
+    module = {"runner": runner, "skill_eval.Log": skill_eval.Log, "runner.iso": runner.iso,
+              "skill_eval.blind": skill_eval.blind, "skill_eval.report": skill_eval.report}[where]
+    real, sent, phases = getattr(module, name), [], []
+    real_start = live_module(env).Live.start
+
+    def wrapped(*args, **kwargs):
+        # isolation.close() also ends each session; the first one after a judge is meant.
+        due = not sent and (name != "close" or "judge" in phases)
+        if due and not before:
+            result = real(*args, **kwargs)
+        if due:
+            sent.append(len(phases))
+            os.kill(os.getpid(), signal.SIGINT)  # the main thread takes it, whichever sends it
+            time.sleep(0.3)
+        return result if due and not before else real(*args, **kwargs)
+
+    def start(self, argv, **popen):
+        if "--budget" in argv:  # not a check's command
+            cap = float(argv[argv.index("--budget") + 1])
+            phases.append("judge" if "--judge" in argv else "near" if cap == 0.11 else "task")
+        return real_start(self, argv, **popen)
+    monkeypatch.setattr(module, name, wrapped)
+    monkeypatch.setattr(live_module(env).Live, "start", start)
+    code, out = run_eval(env, env["a"], "--jobs", "1", "--repeats", "1", "--trigger-budget-usd",
+                         "0.11")
+    assert sent, "the point was not reached"
+    assert tuple(phases.count(p) for p in ("task", "judge", "near")) == ran, phases
+    assert len(phases) == sent[0], "started after the signal"
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    assert (code, meta["stopped"]) == ((3, "interrupted by SIGINT") if stopped else (0, None))
+    assert (out / "report.md").read_text(encoding="utf-8")
+    assert list(env["root"].iterdir()) == []
+
+
+def live_module(env):  # noqa: F811
+    import live
+    return live
 
 
 def one_session(env, code, *args, timeout=30, checks=()):  # noqa: F811

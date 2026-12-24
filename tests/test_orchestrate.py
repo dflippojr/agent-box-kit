@@ -1548,6 +1548,12 @@ def test_an_unclosed_comment_hides_the_rest_of_the_body():
 
 PR_BODY_LINT = (SCRIPTS.parents[1] / "skills" / "box-bootstrap" / "templates" / "scripts"
                 / "pr_body_lint.py")
+
+
+def before_proof(text):
+    return lambda body: body.replace("## Proof", text + "\n\n## Proof", 1)
+
+
 # (an edit of a good body, whether the owner still sees the whole proof on the host)
 COMMENTS = {
     "no comment": (lambda b: b, True),
@@ -1562,6 +1568,25 @@ COMMENTS = {
     "left open before the gate changes": (
         lambda b: b.replace("### Gate changes", "<!--\n\n### Gate changes"), False),
     "left open after the proof": (lambda b: b + "\n\n<!-- a note\n", True),
+    # In code it is text, and hides nothing.
+    "in a code span": (before_proof("It reads `<!--` and ``a ` <!--`` now."), True),
+    "in a fenced block": (before_proof("```html\n<!-- a note\n```"), True),
+    "in a code span in the table": (
+        lambda b: b.replace("| Negative", "| `<!--` Negative"), True),
+    "in a code span after a note of two lines": (
+        before_proof("<!-- a\nnote -->\n\nIt reads `<!--` now."), True),
+    # Not surely code on the host, so it still counts as a comment.
+    "in what may be a span of two lines": (before_proof("a ` b\n` <!-- ` c"), False),
+    "after an escaped backtick": (before_proof("a \\` <!-- ` c"), False),
+    "between backticks in two cells": (
+        lambda b: b.replace("| Negative", "| ` | <!-- ` | Negative"), False),
+    "in backticks in an HTML block": (before_proof("<details>\n`<!-- `\n</details>"), False),
+    "in backticks after a comment on its line": (before_proof("<!-- a --> `<!-- `"), False),
+    "after a fence that an indented line closed": (
+        before_proof("```\ncode\n  ```\n<!-- a note"), False),
+    "after a fence in a quote in a list": (
+        before_proof("1. > ~~~\n\n<div>`<!-- `</div>"), False),
+    "in a fence in a list item": (before_proof("- a\n\n  ```\n<!-- a note\n  ```"), False),
 }
 
 

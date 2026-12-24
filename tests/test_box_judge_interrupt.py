@@ -168,3 +168,107 @@ def test_an_empty_or_broken_login_never_replaces_a_good_one(tmp_path, capsys, ol
     odd = [p for p in original.parent.iterdir() if p != original]
     assert [p.read_text() for p in odd] == ([new] if cut and kept else [])
     assert all(p.stat().st_mode & 0o777 == 0o600 and str(p) in err for p in odd)
+
+
+# --- every point where a signal can reach an audit once its first judge is to start ---
+
+def signal_at(monkeypatch, module, name, before=False, when=lambda *args: True):
+    """Send this process SIGINT the first time module.name is called for a matching argument:
+    before the real function runs, or after it."""
+    real, sent = getattr(module, name), []
+
+    def wrapped(*args, **kwargs):
+        due = not sent and when(*args)
+        if due:
+            sent.append(name)
+        if due and before:
+            signal.raise_signal(signal.SIGINT)
+        result = real(*args, **kwargs)
+        if due and not before:
+            signal.raise_signal(signal.SIGINT)
+        return result
+    monkeypatch.setattr(module, name, wrapped)
+    return sent
+
+
+def is_run_folder(path, *args):
+    return Path(str(path)).name.startswith("box-audit-judge-")
+
+
+# point: (module, function, before it, for which argument, judges started, card written)
+POINTS = {
+    "before the first judge": ("judge", "prepare", True, None, 0, False),
+    "as the judge starts": ("live.subprocess", "Popen", False, None, 1, False),
+    "as its group is ended": ("live.Live", "stop", False, None, 1, False),
+    "before its login is written back": ("isolation", "write_back", True, None, 1, False),
+    "before its folder is deleted": ("isolation.shutil", "rmtree", True, is_run_folder, 1, False),
+    "after its folder was deleted": ("isolation.shutil", "rmtree", False, is_run_folder, 1, False),
+    "as its card is read": ("audit", "clean", False, None, 1, False),
+    "as its card is checked": ("audit.scorecard", "check", False, None, 1, False),
+    # From here on the card is on its way: it is written whole, and the exit code is its own.
+    "as the card is written": ("audit", "write_outside", True, None, 1, True),
+    "as the audit's folder is deleted": (
+        "isolation.shutil", "rmtree", True,
+        lambda path, *args: not is_run_folder(path) and "box-audit-" in str(path), 1, True),
+}
+
+
+@pytest.fixture
+def default_sigint(request):
+    """A test run started in the background ignores SIGINT."""
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)
+    request.addfinalizer(lambda: signal.signal(signal.SIGINT, old))
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["valid card", "invalid card"])
+@pytest.mark.parametrize("point", POINTS)
+def test_no_judge_starts_and_no_card_is_written_after_a_signal(repo, tmp_path, monkeypatch, capsys,
+                                                               default_sigint, point, valid):
+    from test_box_audit import judge_script, make_card
+    import audit
+    import isolation
+    import judge
+    import live
+    where, name, before, when, judges, written = POINTS[point]
+    monkeypatch.setattr(isolation, "INSTRUCTION_ENTRIES", ("BOX_AUDIT_TEST_INSTRUCTIONS.md",))
+    for folder in ("home/.agent", "work-root", "temp"):
+        (tmp_path / folder).mkdir(parents=True)
+    write(tmp_path, "home/.agent/login.json", "{}")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "temp"))
+    card = make_card(["\u2713", "~", "\u2717", "~", "\u2013", "~"])
+    cli, state = judge_script(tmp_path / "cli", [card if valid else "no card"] * 2)
+    monkeypatch.setenv("JUDGE_STATE", str(state))
+    argv = [str(repo), "--no-remote", "--date", "2026-10-19", "--out", str(tmp_path / "cards"),
+            "--work-root", str(tmp_path / "work-root"), "--copy-home", ".agent/login.json",
+            "--keep-env", "JUDGE_STATE", "--", sys.executable, str(cli)]
+    module = {"judge": judge, "live.subprocess": live.subprocess, "live.Live": live.Live,
+              "isolation": isolation, "isolation.shutil": isolation.shutil, "audit": audit,
+              "audit.scorecard": audit.scorecard}[where]
+    if name == "Popen":
+        when = lambda argv, *args: str(cli) in argv  # noqa: E731  not one of collect.py's
+    elif when is None:
+        when = lambda *args: True  # noqa: E731
+    sent = signal_at(monkeypatch, module, name, before, when)
+    try:
+        code = audit.main(argv)
+    except KeyboardInterrupt:
+        pytest.fail("the signal cut the clean-up short")
+    err = capsys.readouterr().err
+    assert sent, "the point was not reached"
+    judges = 2 if written and not valid else judges
+    assert len(list(state.glob("prompt*.md"))) <= judges, "a judge started after the signal"
+    assert len(list((tmp_path / "cards").glob("*.md"))) == written, err
+    assert code == (0 if written and valid else 1)
+    assert ("interrupted by SIGINT" in err) != written, err
+    assert list((tmp_path / "work-root").iterdir()) == list((tmp_path / "temp").iterdir()) == []
+
+
+@pytest.mark.parametrize("point", ["before its folder is deleted", "after its folder was deleted"])
+def test_a_signal_during_the_clean_up_is_not_lost(owner, monkeypatch, capsys, default_sigint,
+                                                  point):
+    import isolation
+    login, run = owner
+    signal_at(monkeypatch, isolation.shutil, "rmtree", point.startswith("before"), is_run_folder)
+    assert run("print('a card')\n") == 1
+    assert "interrupted by SIGINT" in capsys.readouterr().err
