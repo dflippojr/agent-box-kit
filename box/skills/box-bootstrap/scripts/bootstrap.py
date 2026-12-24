@@ -77,6 +77,7 @@ BOX = SKILL.parent.parent
 # box-audit's collectors, run as a script (python -B, JSON on stdout) as the owner runs them: the
 # evidence is the auditor's own, and nothing of box-audit is imported.
 COLLECT = BOX / "skills" / "box-audit" / "scripts" / "collect.py"
+COLLECT_SECONDS = 600
 
 SUPPORTED = ["python"]
 STACK_MARKERS = {
@@ -171,9 +172,13 @@ def evidence(repo):
     """box-audit's collector evidence for REPO, with no host."""
     try:
         p = subprocess.run([sys.executable, "-B", str(COLLECT), str(repo), "--no-remote"],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=COLLECT_SECONDS)
     except OSError as exc:
         raise Failure(3, "cannot run box-audit's collect.py: %s" % exc)
+    except subprocess.TimeoutExpired:
+        raise Failure(3, "box-audit's collect.py did not end within %d seconds: the files of %s "
+                         "count as not read, and nothing is proven" % (COLLECT_SECONDS, repo))
     try:
         found = json.loads(p.stdout) if p.returncode == 0 else None
     except ValueError:
@@ -349,15 +354,15 @@ def values(profile, base, project, pr_template):
 
 def ready_code(rel, text):
     """What a ready script holds besides comments: the texts in a Python file that are more than
-    a docstring, or the lines of a shell script. None for a file of another type, by its suffix
-    or, without one, its first line."""
+    a docstring, or the lines of a shell script. None, not read, for a file of another type, by its
+    suffix or, without one, its first line, and for one that Python cannot parse."""
     kind = re.match(r"#!.*\b(python|(?:ba|da|z|k)?sh\b)", text) if "." not in rel.rsplit(
         "/", 1)[-1] else None
     if rel.endswith(".py") or kind and kind.group(1) == "python":
         try:
             nodes = list(ast.walk(ast.parse(text)))
-        except (SyntaxError, ValueError, RecursionError):
-            return []  # it runs nothing
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return None
         alone = {id(node.value) for node in nodes if isinstance(node, ast.Expr)}
         return [node.value for node in nodes if isinstance(node, ast.Constant) and
                 isinstance(node.value, str) and id(node) not in alone]

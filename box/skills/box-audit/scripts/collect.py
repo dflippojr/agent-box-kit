@@ -393,11 +393,11 @@ def strip_comment(value):
     return rest[:c.start()].rstrip(" \t") if c else rest
 
 
-# A shell line that can be read with certainty: closed quotes, closed ${...} and ${{ ... }}, and
+# A shell line that can be read with certainty, in bash and in sh: closed quotes, closed ${...}, and
 # characters that open nothing; then perhaps a comment, a # after a space. Each character fits one
-# alternative only, so a line has one reading or none.
-PARAM = r"\$\{\{(?:[^}]|\}(?!\}))*\}\}|\$\{[^{}\"'`\\]*\}"
-ATOM = (r"\\.|'[^']*'|\$'(?:[^'\\]|\\.)*'|\$?\"(?:[^\"\\`$]|\\.|\$(?![({])|"
+# alternative only, so a line has one reading or none, and is read in one go.
+PARAM = r"\$\{[^{}\"'`\\]*\}"
+ATOM = (r"\\.|'[^']*'|\$?\"(?:[^\"\\`$]|\\.|\$(?![({])|"
         r"\$\([^()\"'`#\\$]*\)|" + PARAM + r")*\"|" + PARAM)
 LINE = re.compile(r"((?:" + ATOM + r"|[^\\'\"`#$]|\$(?![{'\"])|(?<=[^ \t;&|()<>])#)*)"
                   r"(?:(?:^|[ \t])#.*)?$")
@@ -413,7 +413,7 @@ STOPS = (r"(?:\.|if|then|else|elif|fi|for|while|until|do|done|case|esac|select|f
          r"(?![\w./-])")
 ASSIGN = r"\w+=[^ \t;&|(){}<>]*"
 COMMAND = (r"(?:" + ASSIGN + r"[ \t]+)*(?:" + ASSIGN + r"|(?!" + STOPS + r")"
-           r"(?:\[|[\w./-]+)(?=[ \t;|<>&]|$)(?:[^;&|(){}]|(?<=>)&|&(?=>))*)")
+           r"(?:\[|[\w./-]+)(?=[ \t;|<>&]|$)(?:[^;&|(){}]|(?<=>)&|(?<!>)&(?=>))*)")
 COMMANDS = COMMAND + r"(?:(?:;|&&|\|\|?)[ \t]*" + COMMAND + r")*"
 PLAIN = re.compile("(?:" + COMMANDS + r";?|if[ \t]+" + COMMANDS + r";[ \t]*then[ \t]+" + COMMANDS +
                    r";[ \t]*fi)$", re.I)
@@ -422,13 +422,14 @@ PLAIN = re.compile("(?:" + COMMANDS + r";?|if[ \t]+" + COMMANDS + r";[ \t]*then[
 def script_commands(body, known=True):
     """(line number, command, whether it surely runs) for a script's (line number, line) pairs.
     Only a comment is left out, and only while every line before it could be read; from the first
-    that could not (always, unless `known`), lines are given as they stand. A command surely runs
-    if nothing on its line decides that and all lines before it are plain; those are taken to
-    succeed."""
+    that could not (always, unless the shell is `known`), lines are given as they stand. A line
+    with ${{ cannot be read, comment or not: any text may stand there when the shell starts. A
+    command surely runs if nothing on its line decides that and all lines before it are plain;
+    those are taken to succeed."""
     out, sure = [], known
     for n, line in body:
         text, code = line.strip(" \t"), None
-        m = LINE.match(text) if known else None
+        m = LINE.match(text) if known and "${{" not in text else None
         if m:
             code = m.group(1).rstrip(" \t")
             shape = ATOMS.sub("'", code)
@@ -443,6 +444,9 @@ def script_commands(body, known=True):
 
 # The conditions that are read: `false`, and those that hold in every run that gets there.
 NEVER = re.compile(r"(false|\$\{\{[ \t]*false[ \t]*\}\})([ \t]+#.*)?$")
+# The runners whose own shell is known, by GitHub's names for them.
+RUNNER = re.compile(r"(?:ubuntu|macos)-(?:latest|slim|\d+(?:\.\d+)?)"
+                    r"(?:-(?:arm|intel|large|xlarge))?$")
 ALWAYS = re.compile(r"(\$\{\{[ \t]*)?(true|always\(\)|success\(\)|!cancelled\(\))(?(1)[ \t]*\}\})$")
 
 
@@ -539,6 +543,8 @@ class Place:
             return self.last
         if self.dash == -1:
             return ""
+        if self.step and self.step_keys is None:  # the first line below a bare dash
+            self.step_keys = indent
         return yaml_key(stripped) or "" if self.step_keys and indent <= self.step_keys else None
 
 
@@ -558,9 +564,11 @@ def parse_workflow(text):
              "schedules": [], "runners": [], "disabled": [], "unclear": []}
     section, job, child, place, skip = None, None, None, Place(), 0
     # Lines that are no comment, and scripts, each with the (job, step) it stands in; conditions
-    # that are `false`; what may not run; jobs that wait for others; what has a shell that is not
-    # known; the keys met. `whole`, in unsure or shells, is for all jobs.
-    kept, scripts, off, unsure, needs, shells, seen = [], [], {}, set(), set(), set(), set()
+    # that are `false`; what may not run; jobs that wait for others; whether the shell set for a
+    # step, a job or all is bash or sh, and whether a job's runner has one of them; the keys met.
+    # `whole`, in unsure or shells, is for all jobs.
+    kept, scripts, off, unsure, needs, shells, seen = [], [], {}, set(), set(), {}, set()
+    runners = {}
     whole, owner = (None, None), (None, None)
     limit = next((k for k, held in enumerate(lines) if UNREADABLE.search(held)), len(lines))
     for n, raw in enumerate(lines, 1):
@@ -584,7 +592,7 @@ def parse_workflow(text):
             # From here on nothing can be told: every line may hold a command, or a key that
             # changes what was read before.
             unsure.add(whole)
-            shells.add(whole)
+            shells[whole] = False
             scripts.append((owner, False, [(k, lines[k - 1]) for k in range(n, len(lines) + 1)],
                             False))
             break
@@ -606,7 +614,7 @@ def parse_workflow(text):
             if section == "jobs" and rest:
                 scripts.append((whole, False, text_lines, False))
             if section == "defaults" and rest:
-                shells.add(whole)
+                shells[whole] = False
             if (whole, section) in seen:
                 unsure.add(whole)
             seen.add((whole, section))
@@ -631,13 +639,16 @@ def parse_workflow(text):
             unsure.add(owner)
         if own:
             seen.add((owner, own))
+        in_defaults = section == "defaults" or place.last == "defaults" and not place.step
         if own == "needs":
             needs.add(owner)
-        in_defaults = section == "defaults" or place.last == "defaults" and not place.step
-        if (in_defaults or own == "shell") and not (
-                key == "shell" and strip_comment(value) in ("bash", "sh", "pwsh", "powershell") or
-                key == "working-directory" or key in ("defaults", "run") and not value):
-            shells.add(whole if section == "defaults" else owner)
+        elif own == "runs-on":
+            runners[place.job] = bool(RUNNER.match(strip_comment(value)))
+        if (in_defaults or own == "shell") and key != "working-directory" and (
+                value or key not in ("defaults", "run")):
+            level = whole if section == "defaults" else owner
+            shells[level] = shells.get(level, True) and key == "shell" and \
+                strip_comment(value) in ("bash", "sh")
         if own == "" and rest != "" or own == "steps" and value or \
                 last > n and section == "jobs" and key != "run":
             unsure.add(owner)
@@ -705,7 +716,10 @@ def parse_workflow(text):
         both = {owner, (owner[0], None), whole}
         if both & set(off):
             continue
-        for n, cmd, sure in script_commands(script, known and not shells & both):
+        # The shell set nearest to the step counts, then the runner's own.
+        shell = next((shells[level] for level in (owner, (owner[0], None), whole)
+                      if level in shells), runners.get(owner[0], False))
+        for n, cmd, sure in script_commands(script, known and shell):
             can_run.append(cmd)
             facts["runs"].append((n, owner[0], cmd[:200]))
             if not (sure and placed) or both & unsure:
