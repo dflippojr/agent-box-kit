@@ -185,7 +185,8 @@ What was done to test them:
    findings was the same with and without binary files. NUL-terminated strings in wide text are read one by one, and a
    long line in pieces of 1 MB: a line of 150 MB was scanned within 120 MB of memory. Tests compare reading in pieces
    with reading whole on random records. Speed on one Linux machine: 10 MB of source text in 2 seconds, 10 MB of random
-   bytes in 7, 5 MB of UTF-16 text in 5.
+   bytes in 4, 5 MB of UTF-16 text in 2. Each built-in pattern was timed on lines of 16 KB to 1 MB made of its own
+   parts: the time grows with the length, and 1 MB takes 0.2 seconds or less.
 
 ## Cross-platform decisions (2026-10-01)
 

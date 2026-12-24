@@ -73,6 +73,38 @@ MAX_FILE_BYTES = 1_000_000  # of the config
 PIECE = 1 << 20  # bytes read at a time from a record, however long it is
 OVERLAP = 1 << 16  # characters of a piece read again with the next: the longest match to rely on
 
+# UTF-16 and UTF-32: a NUL character next to the zero bytes of an ASCII one makes at least 2 of
+# them in a row, or 4.
+WIDE_GAPS = (2, 4)
+
+
+class PerRun:
+    """The regex start + rest, for a rest that begins with a run of any length. How a try ends
+    depends on what follows the run, so it is the same for each start in that run: one try per run
+    is enough, and the time for a line grows with its length. finditer() gives what the regex's
+    own gives."""
+    LONGEST = len("access")  # the part before the hyphen of a start that goes over the run's end
+
+    def __init__(self, start, run, rest):
+        self.start, self.run = re.compile(start), re.compile(run)
+        self.whole = re.compile(start + rest)
+
+    def finditer(self, text, at=0):
+        first = self.start.search(text, at)
+        return self.matches(text, first) if first else ()  # most lines have no start at all
+
+    def matches(self, text, first):
+        while first:
+            m = self.whole.match(text, first.start())
+            if m:
+                yield m
+                at = m.end()
+            else:
+                run_end = self.run.match(text, first.end()).end()
+                at = max(first.start() + 1, run_end - self.LONGEST)
+            first = self.start.search(text, at)
+
+
 # (label, regex). Group 1, if present, is the value to inspect; otherwise the whole match.
 PATTERNS = [
     ("AWS access key id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
@@ -81,15 +113,16 @@ PATTERNS = [
      re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |PGP |DSA )?PRIVATE KEY-----")),
     ("Slack token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}")),
     ("GitHub token", re.compile(r"\b(?:gh[pousr]_[0-9A-Za-z]{30,}|github_pat_[0-9A-Za-z_]{40,})")),
-    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
+    ("JWT", PerRun(r"\beyJ", r"[A-Za-z0-9_-]*",
+                   r"[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
     ("API key (sk-/pa- prefix)", re.compile(r"\b(?:sk|pa)-[A-Za-z0-9_-]{32,}")),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])")),
     ("Hugging Face token", re.compile(r"\bhf_[0-9A-Za-z]{34}\b")),
     ("npm token", re.compile(r"\bnpm_[0-9A-Za-z]{36}\b")),
     ("Live payment key", re.compile(r"\b[sr]k_live_[0-9A-Za-z]{24,}\b")),
     ("Assigned secret",
-     re.compile(r"(?i)(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)\w*[\"']?"
-                r"\s*[=:]\s*[\"']?([A-Za-z0-9/+_.\-]{12,})")),
+     PerRun(r"(?i)(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)", r"\w*",
+            r"\w*[\"']?\s*[=:]\s*[\"']?([A-Za-z0-9/+_.\-]{12,})")),
 ]
 
 # A matched value containing any of these is treated as a placeholder.
@@ -292,10 +325,19 @@ def scan_line(text, cfg):
                 yield label, value
 
 
+def scan_lines(text, cfg):
+    return [hit for line in text.splitlines() for hit in scan_line(line, cfg)]
+
+
 def places(text, start, end):
     """How many characters of text[start:end] are neither NUL nor LF. A place in a record is
     counted this way, since it is then the same in every Reading of the record."""
     return end - start - text.count("\0", start, end) - text.count("\n", start, end)
+
+
+def as_wide(text, gap):
+    """text without its NUL characters, where gap or more of them in a row end a string."""
+    return re.sub("\0{%d,}" % gap, "\n", text).replace("\0", "")
 
 
 class Reading:
@@ -331,7 +373,7 @@ class Reading:
             text = self.nuls + text
             body = text.rstrip("\0")
             self.nuls = "\0" * min(len(text) - len(body), self.gap)
-            text = re.sub("\0{%d,}" % self.gap, "\n", body).replace("\0", "")
+            text = as_wide(body, self.gap)
         for part in text.splitlines(True):
             self.line += part
             text = part.splitlines()[0]
@@ -404,17 +446,19 @@ def scan_record(raw, stream, cfg):
     bytes, and the rest is read from stream, at most PIECE bytes at a time. The text is split on
     CR, U+2028 and the rest too, so that a pattern's `$` matches before each of them."""
     more = b"" if raw.endswith(b"\n") else stream.readline(PIECE)
-    if not more and b"\0" not in raw:
+    if not more:
         text = raw.decode("utf-8", "replace")
-        return [hit for line in text.splitlines() for hit in scan_line(line, cfg)]
+        found = scan_lines(text, cfg)
+        # Most records with NUL bytes hold nothing in any reading. That is quick to see here.
+        if "\0" not in text or not (found or any(
+                scan_lines(wide, cfg) for wide in {as_wide(text, gap) for gap in WIDE_GAPS})):
+            return found
     readings = [Reading(cfg)]
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     while raw:
         text = decoder.decode(raw, final=not more)
         if len(readings) == 1 and "\0" in text:
-            # UTF-16 and UTF-32: a NUL character next to the zero bytes of an ASCII one makes at
-            # least 2 of them in a row, or 4.
-            readings += [readings[0].with_gap(gap) for gap in (2, 4)]
+            readings += [readings[0].with_gap(gap) for gap in WIDE_GAPS]
         for reading in readings:
             reading.feed(text)
         raw, more = more, b"" if more.endswith(b"\n") or not more else stream.readline(PIECE)
