@@ -1100,7 +1100,7 @@ def test_heading_does_not_backtrack_on_a_long_run_of_closing_hashes(line):
 
 @pytest.mark.parametrize("line, heading", [
     ("# Title", (1, "Title")), ("## Title ##", (2, "Title")), ("#  a # b #  ", (1, "a # b")),
-    ("### C# \t#", (3, "C")), ("# #", (1, "")), ("#\t", (1, "")), ("   ###### x", (6, "x")),
+    ("### C# \t#", (3, "C#")), ("# #", (1, "")), ("#\t", (1, "")), ("   ###### x", (6, "x")),
     ("    # x", None), ("####### x", None), ("#x", None),
 ])
 def test_heading_still_strips_the_closing_sequence(line, heading):
