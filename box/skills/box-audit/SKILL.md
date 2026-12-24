@@ -155,8 +155,10 @@ evidence as partial at best.
   collector counts them. The same goes for submodules and for tracked files that are not on disk.
 - Tests, oracles and AGENTS.md files under `vendor/`, `third_party/` or `node_modules/` belong to
   another project and are not counted.
-- Workflows are read line by line, not by a YAML parser: anchors, aliases and multi-line flow
-  collections are not followed.
+- Workflows are read line by line, not by a YAML parser. Read are block mappings and sequences whose
+  values are plain, block scalars, or quoted and closed on their line. Any other form (`{...}` or
+  `[...]` where a job, a step or a shell belongs, a value over several lines, an anchor, an alias)
+  is listed as "may not run", and nothing around it counts as disabled or as surely running.
 - A workflow command is left out only if it is a plain comment, or its job or step has an `if` that
   is just `false`; those jobs and steps are listed as disabled. Whatever is not certain (another
   `if`, here-document text, a quote left open, a line after a branch or an `exit`) is listed as

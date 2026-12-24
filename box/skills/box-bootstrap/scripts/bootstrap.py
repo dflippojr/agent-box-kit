@@ -58,14 +58,13 @@ from pathlib import Path  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lib"))
 
 import argparse  # noqa: E402
-import io  # noqa: E402
+import ast  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import shlex  # noqa: E402
 import stat  # noqa: E402
 import subprocess  # noqa: E402
-import tokenize  # noqa: E402
 
 import profiles  # noqa: E402
 from git_env import IDENTITY, git_env  # noqa: E402
@@ -348,16 +347,28 @@ def values(profile, base, project, pr_template):
 
 # ----- what the collectors find -------------------------------------------------------------
 
-def without_comments(rel, text):
-    """A ready script without its comments. A Python file that cannot be read runs nothing; in
-    another file, what follows a # after a space is no proof, whatever it is."""
-    if not (rel.endswith(".py") or re.match(r"#!.*python", text)):
-        return re.sub(r"(^|\s)#.*", "", text, flags=re.M)
-    try:
-        return "\n".join(t.string for t in tokenize.generate_tokens(io.StringIO(text).readline)
-                         if t.type != tokenize.COMMENT)
-    except (tokenize.TokenError, SyntaxError):
-        return ""
+def ready_code(rel, text):
+    """What a ready script holds besides comments: the texts in a Python file that are more than
+    a docstring, or the lines of a shell script. None for a file of another type, by its suffix
+    or, without one, its first line."""
+    kind = re.match(r"#!.*\b(python|(?:ba|da|z|k)?sh\b)", text) if "." not in rel.rsplit(
+        "/", 1)[-1] else None
+    if rel.endswith(".py") or kind and kind.group(1) == "python":
+        try:
+            nodes = list(ast.walk(ast.parse(text)))
+        except (SyntaxError, ValueError, RecursionError):
+            return []  # it runs nothing
+        alone = {id(node.value) for node in nodes if isinstance(node, ast.Expr)}
+        return [node.value for node in nodes if isinstance(node, ast.Constant) and
+                isinstance(node.value, str) and id(node) not in alone]
+    if rel.endswith(".sh") or kind:
+        return re.sub(r"(^|[ \t;&|()<>])#.*", "", text, flags=re.M).split("\n")
+    return None
+
+
+def names(code, script):
+    """Whether a text is or holds the script's path, or is its file name, as in `HERE / name`."""
+    return any(script in held or held == script.rsplit("/", 1)[-1] for held in code)
 
 
 def present(repo, profile, evidence):
@@ -366,8 +377,11 @@ def present(repo, profile, evidence):
     by_name = dict((c["name"], c) for c in evidence["collectors"])
     ci, proof = by_name["ci_config"]["data"], by_name["proof_rules"]["data"]
     workflows = ci["workflows"]
-    ready_text = "\n".join(without_comments(f, read(repo, f) or "")
-                           for f in by_name["protection"]["data"]["ready_scripts"])
+    ready = {f: ready_code(f, read(repo, f) or "")
+             for f in by_name["protection"]["data"]["ready_scripts"]}
+    ready_text = [held for code in ready.values() for held in code or []]
+    unread = ", ".join(sorted(f for f, code in ready.items() if code is None))
+    unread = "; not read: %s" % unread if unread else ""
 
     def lines(script, unclear):
         return [(wf, n) for wf, facts in sorted(workflows.items()) for n, _, cmd in facts["runs"]
@@ -383,7 +397,7 @@ def present(repo, profile, evidence):
     def gate_workflow(wf):
         facts = workflows[wf]
         return ("pull_request" in facts["triggers"] and "push" in facts["triggers"] and
-                not any(v.strip().lower() == "true" for _, v in facts["cancel_in_progress"]))
+                not any(v.strip(" \t").lower() == "true" for _, v in facts["cancel_in_progress"]))
 
     gh_gate = variant(profile, "required_checks") == "github"
     gh_checks = variant(profile, "tamper_guard_lint") == "github"
@@ -395,13 +409,14 @@ def present(repo, profile, evidence):
         out["gate"] = (bool(ok), "no workflow runs %s on pull_request and push without "
                                  "cancelling default-branch runs%s" % (GATE, but(GATE)))
     else:
-        out["gate"] = (GATE in ready_text, "no ready script runs %s" % GATE)
+        out["gate"] = (names(ready_text, GATE), "no ready script runs %s%s" % (GATE, unread))
     for key, script in (("tamper_guard", "scripts/tamper_guard.py"),
                         ("pr_body_lint", "scripts/pr_body_lint.py")):
         if gh_checks:
             out[key] = (bool(running(script)), "no workflow runs %s%s" % (script, but(script)))
         else:
-            out[key] = (script in ready_text, "no ready script runs %s" % script)
+            out[key] = (names(ready_text, script),
+                        "no ready script runs %s%s" % (script, unread))
     out["local_gate"] = (any(target == GATE for _, target in ci["local_gate"]),
                          "box-audit finds no local gate at %s" % GATE)
     out["agents_proof"] = (bool(proof.get("proof_excerpt")) and GATE in agents,

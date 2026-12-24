@@ -374,23 +374,23 @@ def repo_facts(ctx):
                      "default_branch": ctx["default_branch"], "remote": ctx["slug"]}}
 
 
-SOFT_FAIL = re.compile(r"\|\|\s*(true|exit 0)|; *exit 0$")
+SOFT_FAIL = re.compile(r"\|\|[ \t]*(true|exit 0)|; *exit 0$")
 # A YAML block scalar header: | or >, then optional chomping and indentation indicators in either
 # order, then an optional comment.
-BLOCK_SCALAR = re.compile(r"^[|>](?:[+-]?[1-9]?|[1-9][+-])\s*(#.*)?$")
+BLOCK_SCALAR = re.compile(r"^[|>](?:[+-]?[1-9]?|[1-9][+-])[ \t]*(#.*)?$")
 
 
 def strip_comment(value):
     """A single-line YAML value without its comment, and without its quotes if it is quoted.
-    A comment is a # at the start or after whitespace, outside a quoted scalar."""
+    A comment is a # at the start or after a space or tab, outside a quoted scalar."""
     m = re.match(r"\"((?:[^\"\\]|\\.)*)\"|'((?:[^']|'')*)'", value)
     rest = value[m.end():] if m else value
-    c = re.search(r"(?:^|\s)#", rest)
+    c = re.search(r"(?:^|[ \t])#", rest)
     if m:
         if m.group(1) is not None:
             return re.sub(r"\\([\"\\])", r"\1", m.group(1))
         return m.group(2).replace("''", "'")
-    return rest[:c.start()].rstrip() if c else rest
+    return rest[:c.start()].rstrip(" \t") if c else rest
 
 
 # A shell line that can be read with certainty: closed quotes, closed ${...} and ${{ ... }}, and
@@ -399,8 +399,8 @@ def strip_comment(value):
 PARAM = r"\$\{\{(?:[^}]|\}(?!\}))*\}\}|\$\{[^{}\"'`\\]*\}"
 ATOM = (r"\\.|'[^']*'|\$'(?:[^'\\]|\\.)*'|\$?\"(?:[^\"\\`$]|\\.|\$(?![({])|"
         r"\$\([^()\"'`#\\$]*\)|" + PARAM + r")*\"|" + PARAM)
-LINE = re.compile(r"((?:" + ATOM + r"|[^\\'\"`#$]|\$(?![{'\"])|(?<=[^\s;&|()<>])#)*)"
-                  r"(?:(?:^|\s)#.*)?$")
+LINE = re.compile(r"((?:" + ATOM + r"|[^\\'\"`#$]|\$(?![{'\"])|(?<=[^ \t;&|()<>])#)*)"
+                  r"(?:(?:^|[ \t])#.*)?$")
 ATOMS = re.compile(ATOM)
 # What may go on over the next lines and change how they read: a here-document, arithmetic, a
 # pattern list.
@@ -409,14 +409,14 @@ OPENS = re.compile(r"(?<!<)<<(?!<)|\(\(|\$\[|[?*+@!]\(")
 # the words that branch, end the script or change how the rest is read.
 STOPS = (r"(?:\.|if|then|else|elif|fi|for|while|until|do|done|case|esac|select|function|time|"
          r"coproc|in|exit|return|break|continue|exec|eval|source|trap|command|builtin|enable|"
-         r"alias|shopt|set(?!\s+(?:--\s|[-+][eux]*(?:o\s+pipefail)?(?:;|$))))"
+         r"alias|shopt|set(?![ \t]+(?:--[ \t]|[-+][eux]*(?:o[ \t]+pipefail)?(?:;|$))))"
          r"(?![\w./-])")
-ASSIGN = r"\w+=[^\s;&|(){}<>]*"
-COMMAND = (r"(?:" + ASSIGN + r"\s+)*(?:" + ASSIGN + r"|(?!" + STOPS + r")(?:\[|[\w./-]+)(?=[\s;|<>&]|$)"
-           r"(?:[^;&|(){}]|(?<=>)&|&(?=>))*)")
-COMMANDS = COMMAND + r"(?:(?:;|&&|\|\|?)\s*" + COMMAND + r")*"
-PLAIN = re.compile("(?:" + COMMANDS + r";?|if\s+" + COMMANDS + r";\s*then\s+" + COMMANDS +
-                   r";\s*fi)$", re.I)
+ASSIGN = r"\w+=[^ \t;&|(){}<>]*"
+COMMAND = (r"(?:" + ASSIGN + r"[ \t]+)*(?:" + ASSIGN + r"|(?!" + STOPS + r")"
+           r"(?:\[|[\w./-]+)(?=[ \t;|<>&]|$)(?:[^;&|(){}]|(?<=>)&|&(?=>))*)")
+COMMANDS = COMMAND + r"(?:(?:;|&&|\|\|?)[ \t]*" + COMMAND + r")*"
+PLAIN = re.compile("(?:" + COMMANDS + r";?|if[ \t]+" + COMMANDS + r";[ \t]*then[ \t]+" + COMMANDS +
+                   r";[ \t]*fi)$", re.I)
 
 
 def script_commands(body, known=True):
@@ -427,27 +427,27 @@ def script_commands(body, known=True):
     succeed."""
     out, sure = [], known
     for n, line in body:
-        text, code = line.strip(), None
+        text, code = line.strip(" \t"), None
         m = LINE.match(text) if known else None
         if m:
-            code = m.group(1).rstrip()
+            code = m.group(1).rstrip(" \t")
             shape = ATOMS.sub("'", code)
         known = bool(m) and not OPENS.search(shape)
         plain = known and (not code or bool(PLAIN.match(shape)))
         if (code if known else text):
             out.append((n, code if known else text,
-                        sure and plain and not re.search(r"(?:^if\s)|&&|\|\|", shape)))
+                        sure and plain and not re.search(r"(?:^if[ \t])|&&|\|\|", shape)))
         sure = sure and plain
     return out
 
 
 # The conditions that are read: `false`, and those that hold in every run that gets there.
-NEVER = re.compile(r"(false|\$\{\{\s*false\s*\}\})(\s+#.*)?$")
-ALWAYS = re.compile(r"(\$\{\{\s*)?(true|always\(\)|success\(\)|!cancelled\(\))(?(1)\s*\}\})$")
+NEVER = re.compile(r"(false|\$\{\{[ \t]*false[ \t]*\}\})([ \t]+#.*)?$")
+ALWAYS = re.compile(r"(\$\{\{[ \t]*)?(true|always\(\)|success\(\)|!cancelled\(\))(?(1)[ \t]*\}\})$")
 
 
 # Job ids and event names are letters, digits, `-` and `_`, so a quoted key needs no escapes.
-YAML_KEY = re.compile(r"^(?:\"([\w-]+)\"|'([\w-]+)'|([\w-]+))\s*:(?:\s|$)")
+YAML_KEY = re.compile(r"^(?:\"([\w-]+)\"|'([\w-]+)'|([\w-]+))[ \t]*:(?:[ \t]|$)")
 
 
 def yaml_key(line):
@@ -459,7 +459,7 @@ def yaml_key(line):
 def flow_names(value):
     """The names a one-line value lists: the entries of a flow sequence, the keys of a flow
     mapping (nested collections skipped), or the words of a plain scalar."""
-    value = strip_comment(value.strip())
+    value = strip_comment(value.strip(" \t"))
     if not value.startswith(("[", "{")):
         return re.findall(r"[\w-]+", value)
     names, depth, entry = [], 0, ""
@@ -477,8 +477,43 @@ def flow_names(value):
             entry += ch
     names.append(entry)
     if value.startswith("{"):
-        names = [yaml_key(e.strip() + " ") or e for e in names]
-    return [strip_comment(e.strip()) for e in names if e and e.strip()]
+        names = [yaml_key(e.strip(" \t") + " ") or e for e in names]
+    return [strip_comment(e.strip(" \t")) for e in names if e and e.strip(" \t")]
+
+
+QUOTED = r"\"(?:[^\"\\]|\\(?s:.))*\"|'(?:[^']|'')*'"
+OTHER_KEY = re.compile(r"(?:(?:" + QUOTED + r")[ \t]*|(?![?:-](?:[ \t]|$))[^ \t\"'#{}\[\],&*!|>%@`]"
+                       r"(?:[^#:]|(?<=[^ \t])#|:(?![ \t]|$))*):(?=[ \t]|$)")
+PLAIN_VALUE = re.compile(r"(?![?:-](?:[ \t]|$))[^\"'#{}\[\],&*!|>%@`]")
+# What matters inside quotes and brackets: a quoted text (a quote opens one only where a value may
+# begin), a quote that stays open, a comment, a bracket.
+INSIDE = re.compile(r"(?<![^\[{,: \t\n])(?:" + QUOTED + r"|[\"'])|(?<![^ \t\n])#[^\n]*|[\[\]{}]")
+ENDS = re.compile(r"[ \t]*(?:$|\n|(?<=[ \t])#)")
+# Characters that some readers take for the end of a line, or that YAML does not allow.
+UNREADABLE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
+
+
+def last_line(lines, n, value):
+    """The one place that says which forms of YAML are read: the number of the last line of a
+    value that begins on line n, or None if it cannot be told. Read are the entries of block
+    mappings and sequences whose value is empty, plain, a block scalar, or quoted and closed on
+    its line. {...} and [...], and what goes on over several lines, can only be followed to the
+    end: the caller takes such lines for text that may hold anything. So it does with an anchor,
+    an alias and a tag, which also say that the file may use its parts twice."""
+    if not value or value[0] in "#&*!" or PLAIN_VALUE.match(value) or BLOCK_SCALAR.match(value):
+        return n
+    size = 0
+    while value[0] in "\"'[{" and n + size <= len(lines):
+        depth, text = 0, "\n".join([value] + lines[n:n + size])
+        for m in INSIDE.finditer(text):
+            if m.group() in ("'", '"'):
+                break
+            if m.group()[0] != "#":
+                depth += {"[": 1, "{": 1, "]": -1, "}": -1}.get(m.group(), 0)
+                if depth <= 0:
+                    return n + text.count("\n", 0, m.end()) if ENDS.match(text, m.end()) else None
+        size = size * 2 or 1
+    return None
 
 
 class Place:
@@ -486,21 +521,25 @@ class Place:
 
     def __init__(self, job=None):
         self.job, self.step, self.job_keys, self.dash, self.step_keys = job, None, None, None, None
+        self.last = None  # the job's own key that the line stands under
 
     def key(self, n, indent, stripped):
         """The line's key if it is one of the job's or the step's own, "" if that cannot be read,
         None for a line nested deeper."""
         self.job_keys = indent if self.job_keys is None else self.job_keys
-        dash = re.match(r"-(\s+|$)", stripped)
+        dash = re.match(r"-( +|$)", stripped)
         if dash and self.dash in (-1, indent):  # -1: the first entry after `steps:`
             self.dash, self.step, rest = indent, n, stripped[dash.end():]
             self.step_keys = indent + dash.end() if rest else None
             return yaml_key(rest) or ""
-        if indent == self.job_keys and not dash:
+        if indent <= self.job_keys and not dash:
             self.step = self.step_keys = None
-            self.dash = -1 if yaml_key(stripped) == "steps" else None
-            return yaml_key(stripped) or ""
-        return yaml_key(stripped) or "" if indent == self.step_keys else None
+            self.last = yaml_key(stripped) or ""
+            self.dash = -1 if self.last == "steps" else None
+            return self.last
+        if self.dash == -1:
+            return ""
+        return yaml_key(stripped) or "" if self.step_keys and indent <= self.step_keys else None
 
 
 def parse_workflow(text):
@@ -513,122 +552,160 @@ def parse_workflow(text):
     has an `if` that is just `false`: then it is left out, and `disabled` lists the job or step.
     It runs if it is plain, and so is all that decides about it. Else it may run: it is in `runs`
     too, and its line in `unclear`."""
-    lines = text.splitlines()
+    lines = re.split(r"\r\n|\r|\n", text)
     facts = {"triggers": [], "jobs": [], "runs": [], "uses": [], "cancel_in_progress": [],
              "continue_on_error": 0, "soft_fail": [], "secret_conditions": [], "images": [],
              "schedules": [], "runners": [], "disabled": [], "unclear": []}
-    section, job, child, place, skip, text_end = None, None, None, Place(), 0, 0
-    # Lines that are no comment, and scripts, each with the (job, step) it stands in; what never
-    # runs; what may not; jobs that wait for others; what has a shell that is not known.
-    kept, scripts, off, unsure, needs, shells = [], [], set(), set(), set(), set()
+    section, job, child, place, skip = None, None, None, Place(), 0
+    # Lines that are no comment, and scripts, each with the (job, step) it stands in; conditions
+    # that are `false`; what may not run; jobs that wait for others; what has a shell that is not
+    # known; the keys met. `whole`, in unsure or shells, is for all jobs.
+    kept, scripts, off, unsure, needs, shells, seen = [], [], {}, set(), set(), set(), set()
+    whole, owner = (None, None), (None, None)
+    limit = next((k for k, held in enumerate(lines) if UNREADABLE.search(held)), len(lines))
     for n, raw in enumerate(lines, 1):
-        line = raw.rstrip()
-        stripped = line.strip()
+        line = raw.rstrip(" \t")
+        stripped = line.strip(" \t")
         if n <= skip or not stripped:
             continue
-        if stripped.startswith("#"):
-            if n <= text_end:  # in a block scalar it is text
-                kept.append((place.job, place.step, line))
+        indent = len(line) - len(line.lstrip(" "))
+        content = re.sub(r"^- +", "", stripped)
+        inner = re.sub(r"^(?:-(?: +|$))+", "", stripped)
+        other = OTHER_KEY.match(inner)
+        rest = inner[other.end():].strip(" \t") if other else inner
+        rest = "" if rest[:1] == "#" else rest
+        top, key, item = yaml_key(stripped), yaml_key(content), re.match(r"-( |$)", stripped)
+        last = last_line(lines, n, rest)
+        if n > limit or stripped[0] != "#" and (
+                # An escape can spell any key.
+                last is None or other and inner[0] == '"' and "\\" in other.group() or
+                line[indent] == "\t" or 0 < indent < (child or 0) or
+                not indent and not top and not item and stripped != "---"):
+            # From here on nothing can be told: every line may hold a command, or a key that
+            # changes what was read before.
+            unsure.add(whole)
+            shells.add(whole)
+            scripts.append((owner, False, [(k, lines[k - 1]) for k in range(n, len(lines) + 1)],
+                            False))
+            break
+        if stripped[0] == "#":
             continue
-        indent = len(line) - len(line.lstrip())
-        if indent == 0 and section == "on" and re.match(r"-(\s|$)", stripped):
+        skip = last
+        text_lines = [(k, lines[k - 1]) for k in range(n, last + 1)]
+        if rest[:1] in tuple("&*!") or inner.startswith("<<"):
+            unsure.add(whole)
+        if indent == 0 and section == "on" and item:
             # A block sequence of triggers may sit at its key's own column.
             facts["triggers"] += flow_names(stripped[1:])
             continue
-        if indent == 0:
-            key = yaml_key(stripped)
-            section, child, place = ("on" if key in ("on", "true") else key), None, Place()
-            value = YAML_KEY.sub("", stripped, count=1) if key is not None else ""
-            if section in ("on", "jobs") and value:
-                facts["triggers" if section == "on" else "jobs"] += flow_names(value)
+        if indent == 0 and not item:
+            section, child, place = ("on" if top in ("on", "true") else top), None, Place()
+            owner = whole
+            if section in ("on", "jobs") and rest:
+                facts["triggers" if section == "on" else "jobs"] += flow_names(rest)
+            if section == "jobs" and rest:
+                scripts.append((whole, False, text_lines, False))
+            if section == "defaults" and rest:
+                shells.add(whole)
+            if (whole, section) in seen:
+                unsure.add(whole)
+            seen.add((whole, section))
             continue
         child = indent if child is None else child
         if section == "on" and indent == child:
-            key = yaml_key(stripped)
-            if key is not None:
-                facts["triggers"].append(key)
-            elif re.match(r"-(\s|$)", stripped):
+            if top is not None:
+                facts["triggers"].append(top)
+            elif item:
                 facts["triggers"] += flow_names(stripped[1:])
+        own, value = None, rest if key else ""
         if section == "jobs" and indent == child:
-            key = yaml_key(stripped)
-            if key is not None:
-                job = key
+            place = Place(top)
+            own = "" if rest or not top else "job"
+            if top is not None:
+                job = top
                 facts["jobs"].append(job)
-                place = Place(job)
-        own = place.key(n, indent, stripped) if section == "jobs" and job is not None and \
-            indent > child else None
-        owner, content = (place.job, place.step), re.sub(r"^-\s+", "", stripped)
-        key = yaml_key(content)
-        value = YAML_KEY.sub("", content, count=1).strip() if key else ""
-        if key == "run" and not value and place.step is None:
-            key = None  # `defaults: run:` holds settings
-        if own == "":
+        elif section == "jobs" and place.job is not None:
+            own = place.key(n, indent, stripped)
+        owner = (place.job, place.step)
+        if own == "" or (owner, own) in seen:
             unsure.add(owner)
-        elif own == "needs":
+        if own:
+            seen.add((owner, own))
+        if own == "needs":
             needs.add(owner)
-        elif key == "shell" and strip_comment(value) not in ("bash", "sh", "pwsh", "powershell"):
-            shells.add(owner if own and place.step else None)
-        scalar, end = BLOCK_SCALAR.match(value), n
-        if scalar or key in ("run", "if"):
-            # The value goes on while lines are deeper than the key's own column, so sibling step
-            # keys after a "- run:" line are parsed, not read as commands.
-            column = indent + len(stripped) - len(content)
-            while end < len(lines) and (not lines[end].strip() or
-                                        len(lines[end]) - len(lines[end].lstrip()) > column):
+        in_defaults = section == "defaults" or place.last == "defaults" and not place.step
+        if (in_defaults or own == "shell") and not (
+                key == "shell" and strip_comment(value) in ("bash", "sh", "pwsh", "powershell") or
+                key == "working-directory" or key in ("defaults", "run") and not value):
+            shells.add(whole if section == "defaults" else owner)
+        if own == "" and rest != "" or own == "steps" and value or \
+                last > n and section == "jobs" and key != "run":
+            unsure.add(owner)
+            scripts.append((owner, False, text_lines, False))
+            continue
+        # A value goes on while lines are deeper than its key's own column.
+        scalar, end, column = BLOCK_SCALAR.match(value), last, indent + len(stripped) - len(content)
+        if scalar or key in ("run", "if") and not in_defaults:
+            while end < limit and (not lines[end].strip(" \t") or
+                                   re.match(" {%d}" % (column + 1), lines[end])):
                 end += 1
-            text_end = max(text_end, end if scalar else 0)
-        below = [(k, lines[k - 1]) for k in range(n + 1, end + 1) if lines[k - 1].strip()]
-        if key == "run":
-            skip = end
+        below = [(k, lines[k - 1]) for k in range(n + 1, end + 1) if lines[k - 1].strip(" \t")]
+        skip = end
+        if key == "run" and not in_defaults:
             if scalar:  # `>` joins its lines
                 script, known = below, value[0] == "|" or len(below) < 2
             elif below:
                 script, known = [(n, value)] + below, False
             else:
                 script = [(n, strip_comment(value))]
-                known = value[:1] != '"' or not re.search(r'\\[^"\\]', value)
+                known = value[:1] not in tuple("\"[{&*!") or \
+                    value[0] == '"' and not re.search(r'\\[^"\\]', value)
             scripts.append((owner, own == "run", script, known))
         else:
-            kept.append(owner + (line,))
+            kept += [owner + (held,) for _, held in [(n, line)] + below]
+            # Text of another key: an action may take a `run:` in it for a command.
+            scripts += [(owner, False, [(k, held)], False) for k, held in below if
+                        yaml_key(re.sub(r"^- +", "", held.strip(" \t"))) == "run"]
         if own == "if" and NEVER.match(value) and not below:
-            off.add(owner)
-            facts["disabled"].append((n, "a step of job %s" % job if place.step else
-                                      "job %s" % job, strip_comment(value)))
+            off[owner] = (n, "a step of job %s" % job if place.step else "job %s" % job,
+                          strip_comment(value))
         elif own == "if" and (below or not ALWAYS.match(strip_comment(value))):
             unsure.add(owner)
-        m = re.match(r"^-?\s*uses:\s*(\S+)", stripped)
+        m = re.match(r"^-?[ \t]*uses:[ \t]*([^ \t]+)", stripped)
         if m:
             facts["uses"].append((n, m.group(1)))
-        m = re.match(r"^cancel-in-progress:\s*(.+)$", stripped)
+        m = re.match(r"^cancel-in-progress:[ \t]*(.+)$", stripped)
         if m:
             facts["cancel_in_progress"].append((n, m.group(1)))
-        if re.match(r"^continue-on-error:\s*true", stripped):
+        if re.match(r"^continue-on-error:[ \t]*true", stripped):
             facts["continue_on_error"] += 1
-        m = re.match(r"^-?\s*if:\s*(.+)$", stripped)
+        m = re.match(r"^-?[ \t]*if:[ \t]*(.+)$", stripped)
         if m and re.search(r"secrets\.|env\.\w*(TOKEN|KEY)", m.group(1)):
             facts["secret_conditions"].append((n, m.group(1)[:120]))
-        m = re.match(r"^-?\s*(image|container):\s*([\w./:@${}-]+)$", stripped)
+        m = re.match(r"^-?[ \t]*(image|container):[ \t]*([\w./:@${}-]+)$", stripped)
         if m:
             facts["images"].append((n, m.group(2)))
-        m = re.match(r"^-?\s*runs-on:\s*(.+)$", stripped)
+        m = re.match(r"^-?[ \t]*runs-on:[ \t]*(.+)$", stripped)
         if m:
             facts["runners"].append((n, m.group(1)[:120]))
-        elif re.match(r"^-\s*\{.*\b(os|runner|platform)\b.*\}$", stripped) or \
-                re.match(r"^(os|platform|python(-version)?|node(-version)?):\s*\[", stripped):
+        elif re.match(r"^-[ \t]*\{.*\b(os|runner|platform)\b.*\}$", stripped) or \
+                re.match(r"^(os|platform|python(-version)?|node(-version)?):[ \t]*\[", stripped):
             facts["runners"].append((n, stripped[:160]))
-        m = re.match(r"^-\s*cron:\s*(.+)$", stripped)
+        m = re.match(r"^-[ \t]*cron:[ \t]*(.+)$", stripped)
         if m:
             facts["schedules"].append(m.group(1).strip("'\""))
     facts["triggers"] = sorted(set(facts["triggers"]))
 
-    if any(step is None for _, step in off | unsure):
+    if any(step is None for _, step in unsure.union(off)):
         unsure |= needs  # skipped with the job they wait for
-    can_run = [line for j, step, line in kept if not off & {(j, step), (j, None)}]
+    off = {k: found for k, found in off.items() if not unsure & {k, whole}}
+    facts["disabled"] = sorted(off.values())
+    can_run = [line for j, step, line in kept if (j, step) not in off and (j, None) not in off]
     for owner, placed, script, known in scripts:
-        both = {owner, (owner[0], None)}
-        if both & off:
+        both = {owner, (owner[0], None), whole}
+        if both & set(off):
             continue
-        for n, cmd, sure in script_commands(script, known and not shells & {owner, None}):
+        for n, cmd, sure in script_commands(script, known and not shells & both):
             can_run.append(cmd)
             facts["runs"].append((n, owner[0], cmd[:200]))
             if not (sure and placed) or both & unsure:

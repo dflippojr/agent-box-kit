@@ -103,6 +103,8 @@ collectors, but they prove nothing until a worker fills them in from the code.
 
 ## Limits
 
+- A ready script is proof only if it is a `.py` or `.sh` file, or has no suffix and a Python or shell
+  first line; comments and docstrings do not count. Others are reported as not read.
 - Python only. The gate runs pytest; add lint, type-check or coverage steps to
   `scripts/check.py`, never to the CI config alone.
 - The tamper guard matches file paths and added lines. It flags deleted or skipped tests, added
