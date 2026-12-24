@@ -374,7 +374,7 @@ def repo_facts(ctx):
                      "default_branch": ctx["default_branch"], "remote": ctx["slug"]}}
 
 
-SOFT_FAIL = re.compile(r"\|\|[ \t]*(true|exit 0)|; *exit 0$")
+SOFT_FAIL = re.compile(r"(?:\|\|[ \t]*(?:true|exit 0))|(?:; *exit 0$)")
 # A YAML block scalar header: | or >, then optional chomping and indentation indicators in either
 # order, then an optional comment.
 BLOCK_SCALAR = re.compile(r"^[|>](?:[+-]?[1-9]?|[1-9][+-])[ \t]*(#.*)?$")
@@ -674,24 +674,24 @@ def parse_workflow(text):
         m = re.match(r"^-?[ \t]*uses:[ \t]*([^ \t]+)", stripped)
         if m:
             facts["uses"].append((n, m.group(1)))
-        m = re.match(r"^cancel-in-progress:[ \t]*(.+)$", stripped)
+        m = re.match(r"^cancel-in-progress:[ \t]*([^ \t].*)$", stripped)
         if m:
             facts["cancel_in_progress"].append((n, m.group(1)))
         if re.match(r"^continue-on-error:[ \t]*true", stripped):
             facts["continue_on_error"] += 1
-        m = re.match(r"^-?[ \t]*if:[ \t]*(.+)$", stripped)
+        m = re.match(r"^-?[ \t]*if:[ \t]*([^ \t].*)$", stripped)
         if m and re.search(r"secrets\.|env\.\w*(TOKEN|KEY)", m.group(1)):
             facts["secret_conditions"].append((n, m.group(1)[:120]))
         m = re.match(r"^-?[ \t]*(image|container):[ \t]*([\w./:@${}-]+)$", stripped)
         if m:
             facts["images"].append((n, m.group(2)))
-        m = re.match(r"^-?[ \t]*runs-on:[ \t]*(.+)$", stripped)
+        m = re.match(r"^-?[ \t]*runs-on:[ \t]*([^ \t].*)$", stripped)
         if m:
             facts["runners"].append((n, m.group(1)[:120]))
         elif re.match(r"^-[ \t]*\{.*\b(os|runner|platform)\b.*\}$", stripped) or \
                 re.match(r"^(os|platform|python(-version)?|node(-version)?):[ \t]*\[", stripped):
             facts["runners"].append((n, stripped[:160]))
-        m = re.match(r"^-[ \t]*cron:[ \t]*(.+)$", stripped)
+        m = re.match(r"^-[ \t]*cron:[ \t]*([^ \t].*)$", stripped)
         if m:
             facts["schedules"].append(m.group(1).strip("'\""))
     facts["triggers"] = sorted(set(facts["triggers"]))
