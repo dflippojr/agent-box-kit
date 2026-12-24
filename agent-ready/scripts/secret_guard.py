@@ -250,7 +250,10 @@ def git(root, *args):
 
 
 def scan_staged(root, cfg):
-    proc = git(root, "diff", "--cached", "--unified=0", "--no-color", "--no-ext-diff")
+    # The prefixes are fixed here: the user's git config can change or drop them, and the header
+    # parsing below would then read a wrong path.
+    proc = git(root, "diff", "--cached", "--unified=0", "--no-color", "--no-ext-diff",
+               "--src-prefix=a/", "--dst-prefix=b/")
     if proc.returncode != 0:
         die("secret_guard: git diff failed: %s"
             % proc.stderr.decode("utf-8", "replace").strip())

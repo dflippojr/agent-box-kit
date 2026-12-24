@@ -399,6 +399,65 @@ def test_read_inside_reads_a_plain_file_in_a_folder(repo, monkeypatch, by_path):
     root = sg.Path(str(repo)).resolve()
     assert sg.read_inside(root, "d/e/notes.txt", sg.MAX_FILE_BYTES) == b"inside\n"
 
+# --- the user's git config never changes what --staged reads or how it names a file (issue #56) ---
+
+def git_older_than(repo, *version):
+    text = git(repo, "version").split()[2]
+    return tuple(int(n) for n in text.split(".")[:2]) < version
+
+
+def set_config(repo, settings):
+    """In the test's own repository, never globally."""
+    for key, value in settings:
+        if key in ("diff.srcPrefix", "diff.dstPrefix") and git_older_than(repo, 2, 45):
+            pytest.skip("git before 2.45 does not know %s" % key)
+        git(repo, "config", key, value)
+
+
+DIFF_CONFIGS = {
+    "none": [],
+    "mnemonicPrefix": [("diff.mnemonicPrefix", "true")],
+    "noprefix": [("diff.noprefix", "true")],
+    "src and dst prefix": [("diff.srcPrefix", "old/"), ("diff.dstPrefix", "new/")],
+    "dst prefix /dev/": [("diff.dstPrefix", "/dev/")],
+    "dst prefix empty": [("diff.dstPrefix", "")],
+    "all prefixes": [("diff.mnemonicPrefix", "true"), ("diff.noprefix", "true"),
+                     ("diff.srcPrefix", "x"), ("diff.dstPrefix", "y")],
+    "color": [("color.ui", "always"), ("color.diff", "always")],
+    "hunks joined": [("diff.interHunkContext", "9"), ("diff.context", "9")],
+    "quotepath": [("core.quotepath", "true")],
+}
+
+
+@pytest.mark.parametrize("settings", DIFF_CONFIGS.values(), ids=DIFF_CONFIGS.keys())
+def test_staged_names_and_ignores_files_as_tree_does(repo, settings):
+    """The class of bug: output of git that the user's config shapes is parsed as if it had its
+    default form. Whatever the config, --staged and --tree report the same lines."""
+    write(repo, ".secret-guard.json", json.dumps({"ignore_paths": ["fixtures/*"]}))
+    for name in ("fixtures/s.txt", "null", "a.txt", "b/x.txt", "i/y.txt", "new/z.txt",
+                 "b/b/deep.txt", "caf\u00e9.txt"):
+        write(repo, name, "one\nk = " + AWS + "\n")
+    git(repo, "add", ".")
+    set_config(repo, settings)
+    tree = py("secret_guard.py", "--tree", "--dir", str(repo))
+    staged = py("secret_guard.py", "--staged", "--dir", str(repo))
+    assert (tree.returncode, staged.returncode) == (1, 1), staged.stdout + staged.stderr
+    assert sorted(staged.stdout.splitlines()) == sorted(tree.stdout.splitlines())
+    named = {line.split(":")[0] for line in staged.stdout.splitlines()}
+    # `null`: under the prefix /dev/ its header reads as "no file", and it went unscanned.
+    assert {"a.txt", "b/x.txt", "b/b/deep.txt", "null"} <= named
+    assert "fixtures/s.txt" not in named
+
+
+@pytest.mark.parametrize("settings", DIFF_CONFIGS.values(), ids=DIFF_CONFIGS.keys())
+def test_an_ignored_file_does_not_block_the_commit(repo, settings):
+    write(repo, ".secret-guard.json", json.dumps({"ignore_paths": ["fixtures/*"]}))
+    stage(repo, "fixtures/s.txt", "k = " + AWS + "\n")
+    set_config(repo, settings)
+    r = py("secret_guard.py", "--staged", "--dir", str(repo))
+    assert r.returncode == 0, r.stdout
+
+
 def test_not_a_git_repo_is_an_error(tmp_path):
     # The ceiling stops git's walk up at the temp dir, so a checkout around pytest's base temp
     # dir (a sandbox that keeps scratch files in the working copy) is not found instead.

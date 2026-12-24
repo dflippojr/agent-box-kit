@@ -164,7 +164,7 @@ def parse_issue_text(name, text):
     if not m:
         raise InputError("%s: no header between --- lines" % name)
     fields = {}
-    for line in m.group(1).splitlines():
+    for line in m.group(1).split("\n"):  # as filing.issue_file writes them: no other line end
         if line.strip():
             key, sep, value = line.partition(":")
             if not sep:
