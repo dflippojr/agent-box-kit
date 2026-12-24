@@ -397,7 +397,11 @@ def refused(tmp_path, which, line, row):
 
 @pytest.mark.parametrize("which", ["ledger", "changes"])
 def test_a_deeply_nested_jsonl_line_is_an_error(tmp_path, which):
-    assert "nested too deeply" in refused(tmp_path, which, "[" * 100000, 2)
+    err = refused(tmp_path, which, "[" * 100000, 2)
+    # Python 3.14.11 on Linux parses this deep, and then finds that the lists never end.
+    assert "nested too deeply" in err or "not JSON" in err
+    closed = refused(tmp_path, which, "[" * 100000 + "]" * 100000, 2)
+    assert "nested too deeply" in closed or "not a JSON object" in closed
 
 
 @pytest.mark.parametrize("which, field", [
