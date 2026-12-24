@@ -75,6 +75,14 @@ def lines(body):
         pos += len(raw)
 
 
+def heading_text(rest):
+    """A heading line's text after its marker. As in CommonMark, a closing run of `#` is dropped
+    only after a space or tab, or when there is nothing else: `C#` keeps its `#`."""
+    text = rest.rstrip(" \t")
+    cut = text.rstrip("#")
+    return (cut if not cut or cut[-1] in " \t" else text).strip()
+
+
 def headings(body):
     """(level, text, start of the heading line, its section's text, stripped) for each heading
     outside fenced code. A section runs to the next such heading of the same or a higher
@@ -83,8 +91,7 @@ def headings(body):
     for pos, _, line, fenced, problem in lines(body):
         m = not fenced and not problem and HEADING.match(line)
         if m:
-            text = line[m.end():].rstrip(" \t#").strip()
-            found.append([len(m.group(1)), text, pos, pos + len(line) + 1])
+            found.append([len(m.group(1)), heading_text(line[m.end():]), pos, pos + len(line) + 1])
     out = []
     for i, (level, text, start, after) in enumerate(found):
         end = next((h[2] for h in found[i + 1:] if h[0] <= level), len(body))
