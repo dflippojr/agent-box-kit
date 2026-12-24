@@ -417,7 +417,8 @@ def build(repo, items, found, vals):
     """Plan the files of each missing item that do not exist yet, writing nothing. Returns
     ({repo path: text to write}, {item key: why it could not be built})."""
     writes, stuck = {}, {}
-    by_case = {f.lower(): f for f in tracked_files(repo)}
+    tracked = tracked_files(repo)
+    by_case = {f.lower(): f for f in tracked}
     for key, _, _, files in items:
         if found[key][0]:
             continue
@@ -426,6 +427,11 @@ def build(repo, items, found, vals):
             path = repo / rel
             if rel in writes:
                 wrote = True
+                continue
+            # Before any look at the disk, which may ignore case and find that file under rel.
+            if rel not in tracked and rel.lower() in by_case:
+                stuck[key] = ("%s exists, and %s would be a second one; box-audit does not accept "
+                              "it: %s; fix by hand" % (by_case[rel.lower()], rel, found[key][1]))
                 continue
             if rel == "AGENTS.md" and path.is_file():
                 if not_added_to(repo):
@@ -442,10 +448,6 @@ def build(repo, items, found, vals):
                     wrote = True
                 continue
             if os.path.lexists(str(path)):
-                continue
-            if rel.lower() in by_case:
-                stuck[key] = ("%s exists, and %s would be a second one; box-audit does not accept "
-                              "it: %s; fix by hand" % (by_case[rel.lower()], rel, found[key][1]))
                 continue
             if git(repo, "check-ignore", "-q", "--", rel, check=False) is not None:
                 stuck[key] = "%s is ignored by git; bootstrap does not force-add it" % rel

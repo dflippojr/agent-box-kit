@@ -311,6 +311,17 @@ def test_a_hard_linked_agents_md_leaves_its_other_name_alone(tmp_path):
     assert (repo / "scripts" / "check.py").is_file()  # the other items were built
 
 
+def test_an_agents_md_in_small_letters_is_named_as_it_is(tmp_path):
+    """On a disk that ignores case, a look at AGENTS.md finds this file too."""
+    repo = make("python", tmp_path)
+    shapes.put(repo, {"agents.md": "# Notes\n"})
+    shapes.commit(repo)
+    result = bootstrap(repo)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "agents.md exists, and AGENTS.md would be a second one" in result.stdout
+    assert (repo / "agents.md").read_bytes() == b"# Notes\n"
+
+
 def test_undo_gives_an_existing_branch_its_commit_back(tmp_path):
     for start in ("box-bootstrap", "main"):
         folder = tmp_path / start
