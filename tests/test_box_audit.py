@@ -2559,6 +2559,19 @@ def test_file_mode_usage(tmp_path):
     assert script("file_issues.py", path, "--repo", "o/r", "--offline").returncode == 1
 
 
+def test_a_title_that_ends_in_a_hash_is_filed_whole(tmp_path):
+    """`C#` has no space before its `#`, so the `#` is text, not a closing run (issue #62)."""
+    path, folder = tmp_path / "card.md", tmp_path / "q"
+    folder.mkdir()
+    text = make_card(["✓", "~", "✗", "~", "–", "~"])
+    assert text.count("#### Fix R gap 0\n") == 1
+    path.write_text(text.replace("#### Fix R gap 0\n", "#### Add tests for C#\n"),
+                    encoding="utf-8")
+    r = script("file_issues.py", path, "--folder", folder, "--only", "Add tests for C#")
+    assert r.returncode == 0, r.stderr
+    assert "] Add tests for C#\n" in r.stdout
+
+
 @pytest.mark.parametrize("gh", ["gh '", str(Path("no-such-dir") / "gh")])
 def test_file_mode_bad_gh_command_exits_2(tmp_path, gh):
     """Exit 1 means the card or a label failed; a --gh that cannot run is a usage error."""
