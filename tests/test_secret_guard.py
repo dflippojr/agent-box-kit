@@ -246,8 +246,10 @@ def test_every_wrongly_shaped_config_value_exits_2_and_names_its_key(repo, monke
 @pytest.mark.parametrize("text,needle", [
     ('{"allow_substrings": [123]}', "allow_substrings"),
     ('{"ignore_paths": [1]}', "ignore_paths"),
-    ("[" * 100000, "nested too deeply"),
-], ids=["allow_substrings", "ignore_paths", "deep"])
+    # "nested too deeply", or, from a Python that parses this deep, that the lists never end.
+    ("[" * 100000, "cannot read .secret-guard.json"),
+    ("[" * 100000 + "]" * 100000, ".secret-guard.json"),
+], ids=["allow_substrings", "ignore_paths", "deep", "deep and closed"])
 def test_a_bad_config_prints_no_traceback(repo, mode, text, needle):
     """As a user runs it. Exit 1 would read as "potential secrets found"."""
     write(repo, ".secret-guard.json", text)
