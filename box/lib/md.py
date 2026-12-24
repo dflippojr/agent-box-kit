@@ -75,10 +75,13 @@ def lines(body):
         pos += len(raw)
 
 
-COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
-OPENS = re.compile(r"^ {0,3}<!--(?!-*>)")
+COMMENT = re.compile(r"<!--.*?-->")
+LONG_COMMENT = re.compile(r"\0<!--.*?-->", re.S)
 TAG = re.compile(r"~~~|<[A-Za-z/!?]")
+MARKERS = " \t>-*+.)0123456789"  # what a line in a list item or a quote may start with
 MASK = "\0!--"
+HIDES = ("the `<!--` on line %d counts as a comment that hides everything after it; close it on "
+         "the same line, or remove it")
 
 
 def beside_code(line):
@@ -96,34 +99,76 @@ def beside_code(line):
     return out + line[at:]
 
 
-def mask_code(body):
-    """body with each `<!--` that a host surely shows as code written as MASK. The reading stops at
-    the first line that could be something else, so what follows it is left as it is: a fence that
-    lines() does not read exactly; outside a fence, a backtick or `<` of a tag that is left over
-    beside the code spans of its line; a `<!--` in a line whose code spans hold a `|`, which may
-    end a table cell; anything after a comment on its last line."""
-    raw, comment = raw_lines(body), False
+def certain_code(line):
+    """Whether every `<!--` in a line outside fences is in a code span: nothing beside the spans
+    is a backtick, a fence or the start of a tag, and beside a `<!--` no span holds a `|`, which
+    may end a table cell."""
+    rest = beside_code(line)
+    return not (rest is None or TAG.search(rest)
+                or "<!--" in line and rest.count("|") != line.count("|"))
+
+
+def is_comment(line):
+    """Whether the line is one comment and nothing else."""
+    text = line.strip(" \t")
+    return text.startswith("<!--") and text.find("-->", 4) == len(text) - 3
+
+
+def odd_start(line, fenced, comment):
+    """Whether a block that lines() does not know may start here: at a fence in a list item, a
+    quote or a comment, or indented; or at HTML other than a comment, outside a fence."""
+    start = line.lstrip(MARKERS)
+    if start.startswith(("```", "~~~")):
+        return comment or start != line
+    return not (fenced or comment or start.startswith("<!--")) and bool(HTML.match(start))
+
+
+def marked(body):
+    """body with MASK for each `<!--` that a host surely shows as code, and a NUL before each one
+    that surely starts a comment over several lines: at column 0, outside a fence. The reading
+    stops at the first line that is not read exactly or is an odd_start(); what follows it is left
+    as it is. Code spans are read up to the first line that is not a comment or certain_code()."""
+    raw, comment, spans = raw_lines(body), False, True
     for n, (_, _, line, fenced, problem) in enumerate(lines(body)):
-        if problem or comment and fenced:
+        if problem or odd_start(line, fenced, comment):
             break
-        if comment or not fenced and OPENS.match(line):
-            if "-->" in line.rstrip(" \t")[:-3]:
-                break
+        if comment:
             comment = "-->" not in line
-            continue
-        if not fenced:
-            rest = beside_code(line)
-            if rest is None or TAG.search(rest) or (
-                    "<!--" in line and rest.count("|") != line.count("|")):
-                break
-        raw[n] = raw[n].replace("<!--", MASK)
+            spans = spans and not line.partition("-->")[2].strip(" \t")
+        elif fenced:
+            raw[n] = raw[n].replace("<!--", MASK)
+        elif line.startswith("<!--") and "-->" not in line:
+            raw[n], comment = "\0" + raw[n], True
+        elif not is_comment(line):
+            spans = spans and certain_code(line)
+            if spans:
+                raw[n] = raw[n].replace("<!--", MASK)
     return "".join(raw)
 
 
+def left_open(line):
+    """Where the first `<!--` is that the line does not close, or -1."""
+    at = line.find("<!--")
+    while at >= 0:
+        end = line.find("-->", at + 4)
+        if end < 0:
+            break
+        at = line.find("<!--", end + 3)
+    return at
+
+
 def without_comments(body):
-    """body without HTML comments. One left open hides the rest, and so does a `<!--` in code when
-    mask_code() is not sure of it."""
-    return COMMENT.sub("", mask_code(body)).replace(MASK, "<!--")
+    """(body without HTML comments, the number of the line whose `<!--` hides everything after it,
+    or None). A `<!--` that its line does not close hides the rest, unless marked() is sure that
+    it is code or that a later `-->` closes it. The lines keep their numbers."""
+    text = LONG_COMMENT.sub(lambda m: re.sub(r"[^\r\n]+", "", m.group()), marked(body))
+    read, hidden = raw_lines(text.replace("\0<!--", "<!--")), None
+    for n, line in enumerate(read):
+        at = left_open(line)
+        if at >= 0:
+            read[n:], hidden = [line[:at]], n + 1
+            break
+    return COMMENT.sub("", "".join(read)).replace(MASK, "<!--"), hidden
 
 
 def heading_text(rest):

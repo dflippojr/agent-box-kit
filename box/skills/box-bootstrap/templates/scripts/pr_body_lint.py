@@ -14,9 +14,11 @@ these parts (a link in <>, a common HTML tag such as <br>, and code in backticks
   - a closing reference: a line starting `Closes`, `Fixes` or `Resolves` and naming the issue
     (`#12`, `owner/repo#12`, `PROJ-12` or the issue's URL).
 
-A comment left open hides the rest. `<!--` in code is no comment, but only where that is certain:
-in a fence at column 0, or in a code span on one line, with no unread HTML, backtick or fence
-before it. Everywhere else it counts as a comment, though a host may show it.
+A `<!--` that is not closed on its own line hides the rest, also where a host may show it, but for
+two cases that are certain. It starts at column 0 and a later line closes it: a comment over
+several lines. Or it is code: in a fence at column 0, or in a code span on one line, with no tag
+or leftover backtick before it. Neither is certain after a line that starts with a tag, or after a
+fence elsewhere (indented, or in a list item, a quote or a comment).
 
 Exit codes: 0 the description passes; 1 it does not (a verdict; each problem is printed);
 2 usage error, or FILE unreadable.
@@ -37,7 +39,9 @@ CLOSING = re.compile(r"^[ \t]*(closes|fixes|resolves):?[ \t]+([\w./-]*#\d+|[A-Z]
                      r"https?://\S+|#?<[^<>\n]+>)", re.I | re.M)
 # A code fence's run and the rest of its line. It may open in a list item or a quote.
 FENCE = re.compile(r"[ \t>]*((?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}|~{3,})(.*)")
-
+# What a line in a list item or a quote may start with, and what may start an HTML block.
+MARKERS = " \t>-*+.)0123456789"
+HTML = re.compile(r"<(?!!--)(?:[!?]|/?[A-Za-z][A-Za-z0-9-]*(?:[ \t/>]|$))")
 
 
 def section(text, heading):
@@ -93,9 +97,9 @@ def without_code(line):
 
 
 def certain_code(line):
-    """Whether every `<!--` in a line outside fences is in a code span: nothing beside the spans is
-    a backtick, a fence or the start of a tag, and beside a `<!--` no span holds a `|`, which may end a
-    cell."""
+    """Whether every `<!--` in a line outside fences is in a code span: nothing beside the spans
+    is a backtick, a fence or the start of a tag, and beside a `<!--` no span holds a `|`, which
+    may end a cell."""
     parts, rest, i = re.split(r"(`+)", line), "", 0  # every odd part is a run of backticks
     while i < len(parts):
         rest += parts[i]
@@ -108,33 +112,79 @@ def certain_code(line):
                 or "<!--" in line and rest.count("|") != line.count("|"))
 
 
-def without_comments(text):
-    """The text without its comments. It is read from the top for `<!--` in code, up to the first
-    line that is not certain; from there on each one is a comment."""
-    read, fence, comment = text.split("\n"), "", False
+def is_comment(line):
+    """Whether the line is one comment and nothing else."""
+    text = line.strip(" \t")
+    return text.startswith("<!--") and text.find("-->", 4) == len(text) - 3
+
+
+def fence_after(line, fence, comment):
+    """The code fence that is open after this line ("" for none), or None when that is not certain:
+    at a fence in a list item, a quote or a comment, or indented; or at HTML other than a comment,
+    outside a fence. `fence` is the one open before the line."""
+    start = line.lstrip(MARKERS)
+    run = re.match(r"(?:`{3,}|~{3,})?", start).group()
+    if not run:
+        return None if not (fence or comment) and HTML.match(start) else fence
+    rest = start[len(run):]
+    if comment or start != line or not fence and run[0] == "`" and "`" in rest:
+        return None
+    if not fence:
+        return run
+    return "" if run.startswith(fence) and not rest.strip(" \t") else fence
+
+
+def marked(text):
+    """text with a NUL for the `<` of each `<!--` that is certainly code, and a NUL before each one
+    that certainly starts a comment over several lines: at column 0, outside a fence. The reading
+    stops where fence_after() is not certain; what follows is left as it is. Code spans are read up
+    to the first line that is not a comment or certain_code()."""
+    read, fence, comment, spans = text.split("\n"), "", False, True
     for i, line in enumerate(read):
-        m = FENCE.match(line)
-        if m:
-            run, rest = m.group(2), m.group(3)
-            if comment or not line.startswith(run) or not fence and run[0] == "`" and "`" in rest:
-                break
-            if not fence:
-                fence = run
-            elif run.startswith(fence) and not rest.strip(" \t"):
-                fence = ""
-        elif comment or not fence and re.match(r" {0,3}<!--(?!-*>)", line):
-            if "-->" in line.rstrip(" \t")[:-3]:
-                break  # more follows the comment on its last line
-            comment = "-->" not in line
-            continue
-        elif not fence and not certain_code(line):
+        before, fence = fence, fence_after(line, fence, comment)
+        if fence is None:
             break
-        read[i] = line.replace("<!--", "\0!--")
-    return re.sub(r"<!--.*?(?:-->|\Z)", "", "\n".join(read), flags=re.S).replace("\0!--", "<!--")
+        if comment:
+            comment = "-->" not in line
+            spans = spans and not line.partition("-->")[2].strip(" \t")
+        elif before or fence:
+            read[i] = line.replace("<!--", "\0!--")
+        elif line.startswith("<!--") and "-->" not in line:
+            read[i], comment = "\0" + line, True
+        elif not is_comment(line):
+            spans = spans and certain_code(line)
+            if spans:
+                read[i] = line.replace("<!--", "\0!--")
+    return "\n".join(read)
+
+
+def left_open(line):
+    """Where the first `<!--` is that the line does not close, or -1."""
+    at = line.find("<!--")
+    while at >= 0:
+        end = line.find("-->", at + 4)
+        if end < 0:
+            break
+        at = line.find("<!--", end + 3)
+    return at
+
+
+def without_comments(text):
+    """(text without comments, the number of the line whose `<!--` hides everything after it, or
+    None). A `<!--` that its line does not close hides the rest, unless marked() is certain that it
+    is code or that a later `-->` closes it. The lines keep their numbers."""
+    text = re.sub(r"\0<!--.*?-->", lambda m: "\n" * m.group().count("\n"), marked(text), flags=re.S)
+    read, hidden = text.replace("\0<!--", "<!--").split("\n"), None
+    for i, line in enumerate(read):
+        at = left_open(line)
+        if at >= 0:
+            read[i:], hidden = [line[:at]], i + 1
+            break
+    return re.sub(r"<!--.*?-->", "", "\n".join(read)).replace("\0!--", "<!--"), hidden
 
 
 def problems(body):
-    text = without_comments(body)
+    text, hidden = without_comments(body)
     found, checked = [], []
     proof = section(text, "## Proof")
     if proof is None:
@@ -161,6 +211,9 @@ def problems(body):
     filled = "\n".join(map(without_code, "\n".join(checked + closing).split("\n")))
     for left in sorted(p for p in set(PLACEHOLDER.findall(filled)) if not MARKUP.fullmatch(p)):
         found.append("template placeholder left in: %s" % left)
+    if found and hidden:
+        found.append("the `<!--` on line %d counts as a comment that hides everything after it; "
+                     "close it on the same line, or remove it" % hidden)
     return found
 
 

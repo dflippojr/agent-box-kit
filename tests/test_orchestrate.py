@@ -1542,7 +1542,10 @@ def test_a_proof_the_host_renders_as_code_or_html_is_not_ready(wrap):
 
 def test_an_unclosed_comment_hides_the_rest_of_the_body():
     good = fixture("pr_cases.json")["base"]["repos/owner/app/pulls/12"]["body"]
-    assert handoff.proof_problems("<!--\n" + proof_of(good)) == ["no '## Proof' section"]
+    assert handoff.proof_problems("<!--\n" + proof_of(good)) == [
+        "no '## Proof' section",
+        "the `<!--` on line 1 counts as a comment that hides everything after it; close it on the "
+        "same line, or remove it"]
     assert handoff.proof_problems(proof_of(good) + "\n\n<!-- left open\n") == []
 
 
@@ -1587,6 +1590,25 @@ COMMENTS = {
     "after a fence in a quote in a list": (
         before_proof("1. > ~~~\n\n<div>`<!-- `</div>"), False),
     "in a fence in a list item": (before_proof("- a\n\n  ```\n<!-- a note\n  ```"), False),
+    # A comment over several lines ends at its `-->` only when nothing can end its block earlier.
+    "over two lines, in a list item": (before_proof("- <!--\n-->"), False),
+    "over two lines, in a quote": (before_proof("> <!--\n-->"), False),
+    "over two lines, indented under a list item": (before_proof("- a\n\n  <!--\n-->"), False),
+    "over two lines, after a closed one": (before_proof("<!-- a --><!--\n-->"), False),
+    "over two lines, after the end of a longer one": (
+        before_proof("<!-- a\nnote --><!--\n-->"), False),
+    "over several lines, in an HTML block": (before_proof("<div>\n<!--\n\n-->"), False),
+    "over two lines, after an empty one and a list item": (
+        before_proof("<!-->\n- <!--\n-->"), False),
+    "over two lines, after a fence that an indented line closed": (
+        before_proof("```\ncode\n  ```\n<!-- a\nnote -->"), False),
+    "over several lines, with a blank line and a list in it": (
+        before_proof("<!-- a\n\n- note\n-->"), True),
+    "over two lines, right after a list item": (before_proof("- a\n<!-- a\nnote -->"), True),
+    "over two lines, after a tag and a backtick in a line": (
+        before_proof("Reads a<br>b, <https://ci.example.com/1> and 5 ` now.\n\n<!-- a\nnote -->"),
+        True),
+    "closed on its line, in a list item": (before_proof("- <!-- a -->\n- b"), True),
 }
 
 
@@ -1601,6 +1623,41 @@ def test_the_pr_body_lint_and_handoff_check_agree_on_what_a_comment_hides(tmp_pa
                           capture_output=True, text=True)
     assert (handoff.proof_problems(body) == []) == seen, handoff.proof_problems(body)
     assert (lint.returncode, lint.stderr) == (0 if seen else 1, ""), lint.stdout
+
+
+@pytest.mark.parametrize("before,line", [("<!--", 3), ("- a\n- <!--\n-->", 4),
+                                         ("<!-- a\nnote -->\n\n> <!--\n-->", 6)])
+def test_both_scripts_name_the_line_of_a_comment_that_hides_the_proof(tmp_path, before, line):
+    body = "Fixes #7\n\n%s\n\n## Proof\n\nnone\n" % before
+    message = ("the `<!--` on line %d counts as a comment that hides everything after it; close it "
+               "on the same line, or remove it" % line)
+    lint = subprocess.run([sys.executable, str(PR_BODY_LINT), str(write(tmp_path, "b.md", body))],
+                          capture_output=True, text=True)
+    assert lint.returncode == 1 and "PR BODY: %s\n" % message in lint.stdout, lint.stdout
+    assert handoff.proof_problems(body) == ["no '## Proof' section", message]
+
+
+def filled_in_template(what, evidence):
+    """The kit's pull request template with its comments kept, two of them over several lines."""
+    text = (PR_BODY_LINT.parents[1] / "pull_request_template.md").read_text(encoding="utf-8")
+    assert len(re.findall(r"^<!--[^>]*\n[^>]*-->$", text, re.M)) == 2
+    for left, filled in (("Closes #<issue>", what + "\n\nCloses #7"),
+                         ("<criterion>", "it works"), ("<output, link or file>", evidence),
+                         ("<command you ran, or what you observed>", "`python scripts/check.py`")):
+        assert text.count(left) == 1
+        text = text.replace(left, filled)
+    return text.replace("### Gate changes", "Nothing on Windows.\n\n### Gate changes") + "\nnone\n"
+
+
+@pytest.mark.parametrize("what", ["A few words.", "- one\n- `List<int>` and a <kbd>key</kbd>",
+                                  "It reads `<!--` now.\n\n5 ` here.", "```\n<!-- code\n```"])
+@pytest.mark.parametrize("evidence", ["GATE_PASS", "see<br>log", "<https://ci.example.com/1>"])
+def test_the_filled_in_template_with_its_comments_passes_both(tmp_path, what, evidence):
+    body = filled_in_template(what, evidence)
+    lint = subprocess.run([sys.executable, str(PR_BODY_LINT), str(write(tmp_path, "b.md", body))],
+                          capture_output=True, text=True)
+    assert lint.returncode == 0, lint.stdout
+    assert handoff.proof_problems(body) == []
 
 
 def test_html_and_odd_fences_after_the_proof_do_not_count():
