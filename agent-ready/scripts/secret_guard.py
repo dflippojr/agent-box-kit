@@ -73,6 +73,10 @@ MAX_FILE_BYTES = 1_000_000  # of the config
 PIECE = 1 << 20  # bytes read at a time from a record, however long it is
 OVERLAP = 1 << 16  # characters of a piece read again with the next: the longest match to rely on
 
+# UTF-16 and UTF-32: a NUL character next to the zero bytes of an ASCII one makes at least 2 of
+# them in a row, or 4.
+WIDE_GAPS = (2, 4)
+
 
 class PerRun:
     """The regex start + rest, for a rest that begins with a run of any length. How a try ends
@@ -318,10 +322,19 @@ def scan_line(text, cfg):
                 yield label, value
 
 
+def scan_lines(text, cfg):
+    return [hit for line in text.splitlines() for hit in scan_line(line, cfg)]
+
+
 def places(text, start, end):
     """How many characters of text[start:end] are neither NUL nor LF. A place in a record is
     counted this way, since it is then the same in every Reading of the record."""
     return end - start - text.count("\0", start, end) - text.count("\n", start, end)
+
+
+def as_wide(text, gap):
+    """text without its NUL characters, where gap or more of them in a row end a string."""
+    return re.sub("\0{%d,}" % gap, "\n", text).replace("\0", "")
 
 
 class Reading:
@@ -357,7 +370,7 @@ class Reading:
             text = self.nuls + text
             body = text.rstrip("\0")
             self.nuls = "\0" * min(len(text) - len(body), self.gap)
-            text = re.sub("\0{%d,}" % self.gap, "\n", body).replace("\0", "")
+            text = as_wide(body, self.gap)
         for part in text.splitlines(True):
             self.line += part
             text = part.splitlines()[0]
@@ -430,17 +443,19 @@ def scan_record(raw, stream, cfg):
     bytes, and the rest is read from stream, at most PIECE bytes at a time. The text is split on
     CR, U+2028 and the rest too, so that a pattern's `$` matches before each of them."""
     more = b"" if raw.endswith(b"\n") else stream.readline(PIECE)
-    if not more and b"\0" not in raw:
+    if not more:
         text = raw.decode("utf-8", "replace")
-        return [hit for line in text.splitlines() for hit in scan_line(line, cfg)]
+        found = scan_lines(text, cfg)
+        # Most records with NUL bytes hold nothing in any reading. That is quick to see here.
+        if "\0" not in text or not (found or any(
+                scan_lines(wide, cfg) for wide in {as_wide(text, gap) for gap in WIDE_GAPS})):
+            return found
     readings = [Reading(cfg)]
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     while raw:
         text = decoder.decode(raw, final=not more)
         if len(readings) == 1 and "\0" in text:
-            # UTF-16 and UTF-32: a NUL character next to the zero bytes of an ASCII one makes at
-            # least 2 of them in a row, or 4.
-            readings += [readings[0].with_gap(gap) for gap in (2, 4)]
+            readings += [readings[0].with_gap(gap) for gap in WIDE_GAPS]
         for reading in readings:
             reading.feed(text)
         raw, more = more, b"" if more.endswith(b"\n") or not more else stream.readline(PIECE)
