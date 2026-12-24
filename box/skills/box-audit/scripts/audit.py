@@ -56,7 +56,10 @@ but what startup already wrote cannot be undone, and a Python installed inside t
 not detected. The script turns bytecode off at its first statement.
 
 Exit codes: 0 card written and valid (or bundle written); 1 judge failed, or the card is still
-invalid after the retry (it is written anyway, with the problems printed); 2 usage error.
+invalid after the retry (it is written anyway, with the problems printed); 2 usage error,
+including an --out or --bundle-only folder that cannot be made or written to. An --out like that
+is refused before the judge runs; if it stops being writable while the judge runs, the card is
+lost and the exit is 2 too.
 """
 import sys
 # Before any other import: a self-audit runs these scripts from inside the audited checkout, and
@@ -65,6 +68,7 @@ sys.dont_write_bytecode = True
 
 import argparse  # noqa: E402
 import datetime  # noqa: E402
+import errno  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
@@ -91,6 +95,12 @@ def clean(text):
     if text.endswith("```"):
         text = text[:-3].rstrip()
     return text + "\n"
+
+
+def cannot_write(path, error):
+    """Say that path cannot be written, and return the usage error's exit code."""
+    print("audit: cannot write %s: %s" % (path, error.strerror or error), file=sys.stderr)
+    return 2
 
 
 def temp_dir(repo):
@@ -186,7 +196,11 @@ def main(argv=None):
                 print("audit: %s; it must be outside" % problems[0], file=sys.stderr)
                 return 2
             for f in files:
-                write_outside(out / f.name, f.read_text(encoding="utf-8"), repo)
+                text = f.read_text(encoding="utf-8")
+                try:
+                    write_outside(out / f.name, text, repo)
+                except OSError as e:
+                    return cannot_write(out / f.name, e)
             print(out / "prompt.md")
             return 0
         out_dir = Path(args.out)
@@ -195,7 +209,12 @@ def main(argv=None):
         if problem:
             print("audit: %s; it must be outside" % problem, file=sys.stderr)
             return 2
-        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if not os.access(str(out_dir), os.W_OK | os.X_OK):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+        except OSError as e:
+            return cannot_write(out_dir, e)
         standard = scorecard.standard_hash()
         feedback, problems, text = None, None, ""
         for attempt in (1, 2):
@@ -215,7 +234,10 @@ def main(argv=None):
             feedback.write_text("Problems found by card.py check:\n\n%s\n\nYour previous card:\n\n"
                                 "%s" % ("\n".join("- " + p for p in problems), text),
                                 encoding="utf-8")
-        write_outside(target, text, repo)
+        try:
+            write_outside(target, text, repo)
+        except OSError as e:
+            return cannot_write(target, e)
         sys.stdout.reconfigure(encoding="utf-8")
         print(target)
         if problems:

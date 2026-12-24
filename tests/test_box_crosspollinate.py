@@ -615,3 +615,74 @@ def test_compare_reads_the_header_score_not_an_evidence_bullet(tmp_path):
     card = compare.read_card(path)
     assert (card["marks"], card["score"], card["proven"], card["standard"]) == \
         (want["marks"], want["score"], want["proven"], want["standard"])
+
+
+# ----- --out writes every proposal file or none (issue #72) -----------------------------------
+
+def test_a_dangling_link_at_a_proposal_name_already_exists(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    link = out / "crosspollinate-repo-beta-2026-11-05.md"
+    try:
+        link.symlink_to("nowhere")
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create a symlink here")
+    r = compare_run(*CARDS, "--out", out)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "already exists" in r.stderr and "Traceback" not in r.stderr
+    assert [p.name for p in out.iterdir()] == [link.name]
+    assert link.is_symlink() and not link.exists()
+
+
+class FullDisk:
+    """An open file whose write fails, as on a full disk."""
+
+    def __init__(self, f):
+        self.f = f
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+    def write(self, text):
+        self.f.write(text[:10])
+        raise OSError(28, "No space left on device")
+
+
+@pytest.mark.parametrize("nth", [1, 2, 3])
+@pytest.mark.parametrize("how", ["open refused", "write failed", "name taken since the check"])
+def test_a_failed_write_leaves_no_proposal_of_this_run(tmp_path, monkeypatch, capsys, how, nth):
+    """Whichever file fails, and however: exit 2 naming it, and the folder as it was, plus only a
+    file somebody else put there."""
+    out, control = tmp_path / "out", tmp_path / "control"
+    control.mkdir()
+    assert compare.main([str(c) for c in CARDS] + ["--out", str(control)]) == 0
+    assert len(list(control.iterdir())) == 3  # so each nth write below exists
+    capsys.readouterr()
+    out.mkdir()
+    (out / "notes.md").write_text("mine\n", encoding="utf-8")
+    opened, real = [], open
+
+    def fake(path, mode="r", *args, **kw):
+        if mode != "x":
+            return real(path, mode, *args, **kw)
+        opened.append(Path(path))
+        if len(opened) != nth:
+            return real(path, mode, *args, **kw)
+        if how == "open refused":
+            raise PermissionError(13, "Permission denied", str(path))
+        if how == "write failed":
+            return FullDisk(real(path, mode, *args, **kw))
+        Path(path).write_text("theirs\n", encoding="utf-8")
+        return real(path, mode, *args, **kw)
+    monkeypatch.setattr(compare, "open", fake, raising=False)
+    code = compare.main([str(c) for c in CARDS] + ["--out", str(out)])
+    printed = capsys.readouterr()
+    assert code == 2, printed.out + printed.err
+    assert len(opened) == nth and str(opened[-1]) in printed.err
+    assert len(printed.err.splitlines()) == 1 and printed.out == ""
+    left = {p.name: p.read_text(encoding="utf-8") for p in out.iterdir()}
+    theirs = {opened[-1].name: "theirs\n"} if how.startswith("name taken") else {}
+    assert left == dict(theirs, **{"notes.md": "mine\n"})

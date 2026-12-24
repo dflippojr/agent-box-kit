@@ -183,6 +183,61 @@ def test_the_card_rules_skip_a_fenced_example_of_a_part():
         "```\n## G: Enforced gate\n```\n" + card)] == scorecard.DIMENSIONS
 
 
+# ----- issue files: what the kit writes it can read back (#60) --------------------------------
+
+# Every character str.splitlines() ends a line at, except LF, which issue_file refuses.
+SEPARATORS = [c for c in map(chr, range(sys.maxunicode + 1))
+              if c != "\n" and len(("a%sb" % c).splitlines()) > 1]
+
+
+def test_an_issue_title_with_any_line_separator_reads_back(tmp_path):
+    """The reader ends a header line where the writer does, at LF only."""
+    import filing
+    assert {"\r", "\x85", "\u2028"} <= set(SEPARATORS) and len(SEPARATORS) >= 9
+    titles = ["Fix it%snow: a test" % c for c in SEPARATORS]
+    for n, title in enumerate(titles, 1):
+        text = filing.issue_file(n, title, ["ready", "P1"], "Body%s.\n" % SEPARATORS[n - 1],
+                                 "2026-10-19T00:00:00Z")
+        (tmp_path / ("%d.md" % n)).write_bytes(text.encode("utf-8"))
+    issues = {i["number"]: i for i in issue_folder.read_folder(tmp_path)}
+    assert [ascii(issues[n]["title"]) for n in sorted(issues)] == [ascii(t) for t in titles]
+    assert all(i["labels"] == ["ready", "P1"] and i["state"] == "OPEN" for i in issues.values())
+
+
+@pytest.mark.parametrize("separator", [c for c in SEPARATORS if c != "\r"], ids=ascii)
+def test_a_filed_title_with_a_line_separator_leaves_the_folder_readable(tmp_path, separator):
+    """From a card to the folder and back, with the scripts themselves. A card's own line ends
+    at CR, so a title cannot hold one."""
+    from test_box_audit import make_card, script
+    card, folder = tmp_path / "card.md", tmp_path / "q"
+    folder.mkdir()
+    text = make_card(["✓", "~", "✗", "~", "–", "~"])
+    assert text.count("#### Fix R gap 0") == 1
+    card.write_bytes(text.replace("#### Fix R gap 0", "#### Fix R%sgap 0" % separator)
+                     .encode("utf-8"))
+    assert script("card.py", "check", card).returncode == 0
+    r = script("file_issues.py", card, "--folder", folder, "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = script("file_issues.py", card, "--folder", folder)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.count("SKIP: an open issue has this title") == r.stdout.count("=== [") > 0
+    select = ROOT / "box" / "orchestrate" / "scripts" / "select.py"
+    r = script(select, "--folder", folder)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_a_header_line_without_a_colon_is_still_refused_and_crlf_still_reads(tmp_path):
+    text = "---\nnumber: 1\ntitle: a\u2028b\nstate: open\nlabels: ready, P1\n---\nLine one.\nTwo.\n"
+    want = issue_folder.parse_issue_text("1.md", text)
+    assert want["title"] == "a\u2028b" and want["labels"] == ["ready", "P1"]
+    (tmp_path / "1.md").write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+    assert issue_folder.read_folder(tmp_path) == [want]
+    for eol in ("\n", "\r\n"):
+        bad = text.replace("state: open", "state: open\nno colon here").replace("\n", eol)
+        with pytest.raises(issue_folder.InputError, match="without a colon: no colon here$"):
+            issue_folder.parse_issue_text("1.md", bad)
+
+
 # ----- the closing `#`s of a heading (#62) ----------------------------------------------------
 
 @pytest.mark.parametrize("line, text", [
