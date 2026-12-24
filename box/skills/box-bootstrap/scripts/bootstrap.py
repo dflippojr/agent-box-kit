@@ -31,10 +31,11 @@ host-side setting as an owner step.
 
 Before a round writes anything it checks every file it will write: a target behind a link, or
 one that resolves outside REPO, refuses the round (exit 3) with nothing written. If writing,
-`git add` or `git commit` fails, the round's files are removed again and unstaged. An AGENTS.md
-that git does not track (untracked or ignored) is left alone and its item reported missing. One
-that is not UTF-8 stops the round (exit 3) with nothing written. The section added to it uses the
-file's own line endings.
+`git add` or `git commit` fails, the round's files are removed again and unstaged; one that
+could not be put back is named, with the git command that does it. An AGENTS.md that git does not
+track (untracked or ignored) is left alone and its item reported missing. One that is not UTF-8
+stops the round (exit 3) with nothing written. The section added to it uses the file's own line
+endings.
 
 Exit codes: 0 every item bootstrap can create is present; 1 items still missing after the
 last round (a verdict; each is printed with the reason); 2 usage error, including no profile or
@@ -316,6 +317,13 @@ def present(repo, profile, evidence):
     return out
 
 
+# What a failed round says about a file it could not put back. A round adds only to a tracked
+# AGENTS.md and otherwise creates files, so git has every old version and tracks no new file.
+RESTORE = "{0} may be incomplete, restore it with `git checkout HEAD -- {0}`"
+REMOVE = "{0} could not be removed, remove it with `git clean -f -- {0}`"
+UNSTAGE = "the round's files are still staged, unstage them with `git reset -q`"
+
+
 # ----- building -----------------------------------------------------------------------------
 
 def in_line_endings_of(text, section):
@@ -388,10 +396,27 @@ def check_targets(repo, rels):
                       % "; ".join(refused))
 
 
+def put_back(path, old):
+    """Give path its `old` bytes again, or remove it if `old` is None. Returns whether it is now
+    as it was, which it also is when a refused write never changed it."""
+    try:
+        if old is None:
+            path.unlink()
+        else:
+            path.write_bytes(old)
+        return True
+    except OSError:
+        try:
+            return path.read_bytes() == old if old is not None else not os.path.lexists(str(path))
+        except OSError:
+            return False
+
+
 def commit_round(repo, writes, message):
     """Write, add and commit the round's files. If any step fails, put every file and folder
-    back as it was and unstage them, so a failed round leaves nothing behind."""
-    before, made = [], []
+    back as it was and unstage them, so a failed round leaves nothing behind. A file that could
+    not be put back is named in the Failure, with the git command that does it."""
+    before, made, left = [], [], []
     try:
         for rel, text in sorted(writes.items()):
             path = repo / rel
@@ -406,20 +431,21 @@ def commit_round(repo, writes, message):
         git(repo, "add", "--", *sorted(writes))
         git(repo, "commit", "-q", "-m", message)
     except (Failure, OSError) as exc:
-        git(repo, "reset", "-q", "--", *sorted(writes), check=False)
+        if git(repo, "reset", "-q", "--", *sorted(writes), check=False) is None and \
+                git(repo, "diff", "--cached", "--quiet", check=False) is None:
+            left.append(UNSTAGE)
         for path, old in reversed(before):
-            try:
-                if old is None:
-                    path.unlink()
-                else:
-                    path.write_bytes(old)
-            except OSError:
-                pass
+            if not put_back(path, old):
+                left.append((REMOVE if old is None else RESTORE).format(
+                    path.relative_to(repo).as_posix()))
         for folder in sorted(made, key=lambda f: len(f.parts), reverse=True):
             try:
                 folder.rmdir()
             except OSError:
                 pass
+        if left:
+            raise Failure(3, "%s; the round was not fully undone (run these in the repo): %s"
+                          % (exc, "; ".join(left)))
         raise Failure(3, "%s; the round's files were removed again" % exc)
 
 
