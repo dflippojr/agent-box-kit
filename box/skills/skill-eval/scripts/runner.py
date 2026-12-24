@@ -45,10 +45,10 @@ The run folder and the workspace are opened as folder handles before the session
 after it goes through those handles, one folder at a time with no link followed: the file
 checks, the snapshot and the fixture diffs. exit_zero starts inside the workspace from its
 handle (fchdir), never by its path. The agent runs in its own process group, ended when it
-returns or times out, or when the run is stopped (box/lib/live.py). The snapshot walks folders without
-recursion, down to MAX_DEPTH (64)
-levels: a folder below that is named as "(too deep, not read)" and no file check under it passes.
-It holds one handle per level of the path it is on, so at most MAX_DEPTH besides the workspace's.
+returns or times out, or when the run is stopped (box/lib/live.py). The snapshot walks folders
+without recursion, down to MAX_DEPTH (64) levels: a folder below that is named as "(too deep, not
+read)" and no file check under it passes. It holds one handle per level of the path it is on, so
+at most MAX_DEPTH besides the workspace's.
 A name that is not valid UTF-8 is shown with the bad bytes escaped (\\xff).
 
 Every read is capped by the file's size (fstat) before it starts, and never reads more than one

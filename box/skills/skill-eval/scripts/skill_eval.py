@@ -69,11 +69,11 @@ baseline's.
 
 On Ctrl+C, SIGTERM or a closed terminal (SIGHUP) the run starts nothing more, ends each agent,
 judge and exit_zero command that runs, with its process group (SIGTERM, and SIGKILL 3 seconds
-later: box/lib/live.py), deletes their folders, writes the report on what ran and exits 3, all within seconds. A session or judge call it
-ended is left out of the comparison and charged at its cap. Another signal meanwhile changes
-nothing. One the harness was started to ignore (nohup) stays ignored. Not covered: kill -9 and
-Ctrl+\\ leave the agents running, Ctrl+Z stops only the harness, and on Windows Ctrl+C may be
-seen only when a session ends.
+later: box/lib/live.py), deletes their folders, writes the report on what ran and exits 3, all
+within seconds. A session or judge call it ended is left out of the comparison and charged at its
+cap. Another signal meanwhile changes nothing. One the harness was started to ignore (nohup) stays
+ignored. Not covered: kill -9 and Ctrl+\\ leave the agents running, Ctrl+Z stops only the harness,
+and on Windows Ctrl+C may be seen only when a session ends.
 
 Text from a session or a judge that holds a lone surrogate, which UTF-8 cannot encode, is written
 with it escaped (\\ud83d); a task set that holds one is refused (exit 2).
@@ -89,7 +89,8 @@ folder, budget, an agent command that is not on PATH, looked for before any sess
 keys); 3 the run stopped early: the cost cap left too little for the next session, a session
 lowered a hard resource limit of the harness's, a limit of the harness's was lowered between
 sessions, a record could not be written to runs.jsonl or judgments.jsonl, a judge folder could
-not be written or read, or a signal stopped it (Ctrl+C, SIGTERM, SIGHUP). Exit 3 also means meta.json, report.md or results.json could not
+not be written or read, or a signal stopped it (Ctrl+C, SIGTERM, SIGHUP).
+Exit 3 also means meta.json, report.md or results.json could not
 be written or was replaced during the run (for `report`, report.md or results.json could not be
 written). Each is said on stderr, naming the session or pair where there is one, and a file
 written in part is removed. The report and meta.json, where they could be written, cover what ran

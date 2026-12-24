@@ -10,10 +10,10 @@ failed or timed out, 2 usage error). check_copy, unsafe_root, sweep, copy_home a
 its parts, which skill-eval's runner reuses with its own folder prefix and mark text.
 
 Every path digest, copy_home and write_back read, hash or copy comes from the command line
-(issue #47). Anything the session started can outlive it (run ends only the
-command's process group) and can rename or replace anything in its run folder, the isolated home
-included. So both homes are opened as a paths.Anchor before the session starts, and every later read and
-write goes through those descriptors without following a link: the isolated home is never
+(issue #47). Anything the session started can outlive it (run ends only the command's process
+group) and can rename or replace anything in its run folder, the isolated home included. So both
+homes are opened as a paths.Anchor before the session starts, and every later read and write goes
+through those descriptors without following a link: the isolated home is never
 resolved again (review r2). Owner-side links that stay in the owner's home are resolved once,
 with paths.contained, when the file is copied. Each file is read once and only the bytes read are
 hashed or copied; each write is a new file renamed into place, so nothing at the destination is
@@ -284,8 +284,8 @@ def write_back(original, copy, before, home, real_home, cut=False):
     was resolved when it was copied and is reached from the owner's home descriptor; a folder on
     it that has become a link since is refused. A copy that is a link, not a regular file or
     hard linked is refused, and so is one that is broken(): `cut` says that the session was stopped.
-    The copy is read once, and the bytes hashed are the bytes written,
-    as a new file renamed over the original with the original's mode."""
+    The copy is read once, and the bytes hashed are the bytes written, as a new file renamed over
+    the original with the original's mode."""
     try:
         try:
             data = home.read(copy, single=True)[0]
