@@ -224,3 +224,15 @@ def test_a_filed_title_with_a_line_separator_leaves_the_folder_readable(tmp_path
     select = ROOT / "box" / "orchestrate" / "scripts" / "select.py"
     r = script(select, "--folder", folder)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_a_header_line_without_a_colon_is_still_refused_and_crlf_still_reads(tmp_path):
+    text = "---\nnumber: 1\ntitle: a\u2028b\nstate: open\nlabels: ready, P1\n---\nLine one.\nTwo.\n"
+    want = issue_folder.parse_issue_text("1.md", text)
+    assert want["title"] == "a\u2028b" and want["labels"] == ["ready", "P1"]
+    (tmp_path / "1.md").write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+    assert issue_folder.read_folder(tmp_path) == [want]
+    for eol in ("\n", "\r\n"):
+        bad = text.replace("state: open", "state: open\nno colon here").replace("\n", eol)
+        with pytest.raises(issue_folder.InputError, match="without a colon: no colon here$"):
+            issue_folder.parse_issue_text("1.md", bad)
