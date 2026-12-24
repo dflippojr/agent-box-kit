@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 
 import pytest
 
@@ -121,6 +122,37 @@ def test_timeout_during_the_green_run_restores_the_tree(bug):
     assert "timed out" in r.stderr
     assert (repo / "calc.py").read_text() == BUGGY
     assert tree_is_clean(repo)
+
+
+# The test command: on one tree it hangs, having started a process that writes late.txt 4 s later.
+LATE = ("import pathlib, time\n"
+        "pathlib.Path('started.txt').write_text('x')\n"
+        "time.sleep(4)\n"
+        "pathlib.Path('late.txt').write_text('x')\n")
+HANGS = ("import subprocess, sys, time\n"
+         "if ('n == 0' in open('calc.py').read()) == %r:\n"
+         "    subprocess.Popen([sys.executable, 'late.py'])\n"
+         "    time.sleep(30)\n"
+         "import calc\n"
+         "assert calc.avg(10, 0) == 0\n")
+
+
+@pytest.mark.parametrize("fixed", [False, True], ids=["red run", "green run"])
+def test_a_timeout_stops_what_the_command_started(bug, fixed):
+    """Issue #75. On Windows only the command itself is stopped, as the header says, so the last
+    check is for POSIX. The late process ends by itself, so a failure leaves nothing running."""
+    repo, patch = bug
+    write(repo, "late.py", LATE)
+    write(repo, "check.py", HANGS % fixed)
+    r = gate(repo, patch, "check.py", "--timeout", "3")
+    assert r.returncode == 2 and "timed out after 3s" in r.stderr, r.stdout + r.stderr
+    assert ("[red]" in r.stdout) == fixed  # it hung in the run this case is about
+    assert (repo / "calc.py").read_text() == BUGGY
+    assert tree_is_clean(repo)
+    assert (repo / "started.txt").exists()
+    if os.name == "posix":
+        time.sleep(5)  # it started before the timeout, so it would have written by now
+        assert not (repo / "late.txt").exists()
 
 
 def test_missing_command_separator_and_patch_are_usage_errors(bug):

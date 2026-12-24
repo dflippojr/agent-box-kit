@@ -406,6 +406,31 @@ def test_pr_body_lint(tmp_path, edit, problem):
     assert run([sys.executable, lint, tmp_path / "missing.md"]).returncode == 2
 
 
+FENCED = ["```sh\n# run the check\n## twice\n```", "~~~\n# a\n```\n# b\n~~~",
+          "````\n```\n# a\n```\n# b\n````", "1. ```sh\n# a\n   ```", "> ```\n# a\n> ```",
+          "```\n### Gate changes\n```"]
+
+
+@pytest.mark.parametrize("heading", ["## Proof", "### Not verified", "### Gate changes"])
+@pytest.mark.parametrize("block", FENCED)
+def test_pr_body_lint_a_hash_line_in_a_fence_ends_no_section(tmp_path, block, heading):
+    """Issue #75. The section's own content comes after the block, and an empty one still fails."""
+    lint = TEMPLATES / "scripts" / "pr_body_lint.py"
+    body = GOOD_BODY.replace(heading + "\n", "%s\n\n%s\n" % (heading, block))
+    assert body != GOOD_BODY
+    result = run([sys.executable, lint, write(tmp_path, "body.md", body)])
+    assert result.returncode == 0, result.stdout
+
+
+def test_pr_body_lint_a_heading_in_a_fence_starts_no_section(tmp_path):
+    lint = TEMPLATES / "scripts" / "pr_body_lint.py"
+    body = GOOD_BODY.replace("### Gate changes\n\nnone\n",
+                             "```\n### Gate changes\n\nnone\n```\n")
+    assert body != GOOD_BODY
+    result = run([sys.executable, lint, write(tmp_path, "body.md", body)])
+    assert result.returncode == 1 and "no `### Gate changes` section" in result.stdout
+
+
 def lint_evidence(tmp_path, evidence, text=None):
     """Lint the good body with this evidence cell; (exit code, output)."""
     lint = TEMPLATES / "scripts" / "pr_body_lint.py"

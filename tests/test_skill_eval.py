@@ -349,6 +349,14 @@ def test_judge_reply_parsing():
     assert blind.parse(None, dims) is None
 
 
+def test_a_json_boolean_is_not_a_score():
+    """Issue #75: in Python, True == 1."""
+    v = blind.parse('{"winner": "X", "scores": {"X": {"a": true, "b": 1}, "Y": {"a": false}}}',
+                    ["a", "b"])
+    assert v["scores"]["X"]["a"] is None and v["scores"]["X"]["b"] == 1
+    assert v["scores"]["Y"] == {"a": None, "b": None}
+
+
 # --- end to end with the stand-in CLI -------------------------------------------------------
 
 @needs_handles
