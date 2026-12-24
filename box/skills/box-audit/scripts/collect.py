@@ -160,10 +160,12 @@ def item(claim, source, basis="read"):
 # ----- local access (read-only) -------------------------------------------------------------
 
 def git(repo, *args):
-    """Run a read-only git command. Returns stdout, or None if git failed."""
+    """Run a read-only git command. Returns stdout, with non-ASCII paths unquoted whatever the
+    user's core.quotepath says, or None if git failed."""
     env = git_env()
     try:
-        p = subprocess.run(["git", "-C", str(repo), "-c", "core.fsmonitor=false"] + list(args),
+        p = subprocess.run(["git", "-C", str(repo), "-c", "core.fsmonitor=false",
+                            "-c", "core.quotepath=off"] + list(args),
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
                            env=env)
     except OSError:
@@ -1194,7 +1196,7 @@ def _local_defects(ctx):
     log = git(repo, "log", ref, "-n", "300", "--no-merges", "--format=%H%x09%cs%x09%s",
               "--name-only") or ""
     commits, current = [], None
-    for line in log.splitlines():
+    for line in log.split("\n"):  # not splitlines(): a path or subject may hold U+2028
         if re.match(r"^[0-9a-f]{40}\t", line):
             sha, date, subject = line.split("\t", 2)
             current = {"sha": sha, "date": date, "subject": subject, "files": []}
