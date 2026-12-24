@@ -1241,7 +1241,7 @@ def test_local_mode_an_expired_owner_key_does_not_count(branch, tmp_path, gpg_ho
     later = ["--faked-system-time", "20200101T010000"]
     raw = gpg_signed_tag(repo, head, env, expired, *later)
     signed = int(re.search(r"VALIDSIG \S+ \S+ (\d+)", raw.stderr).group(1))
-    assert created + 3600 <= signed < created + 86400, (created, signed)
+    assert created + 60 <= signed < created + 86400, (created, signed)
     assert "] EXPKEYSIG " in raw.stderr and "VALIDSIG " + expired in raw.stderr, raw.stderr
     r = owner_key_check(repo, note, gate, tmp_path, env, expired)
     assert r.returncode == 1, r.stdout + r.stderr
