@@ -1,6 +1,9 @@
+import io
 import json
 import os
+import random
 import sys
+import tracemalloc
 
 import pytest
 
@@ -556,6 +559,142 @@ def test_a_value_split_by_nul_bytes_is_reported_once(repo):
     assert_both_report(repo, "a.bin:1")
 
 
+WIDE = ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"]
+STRING_TABLES = {
+    "string before": ("name\0%s\0\0", AWS),
+    "string after": (" %s\0Next\0", AWS),
+    "string after a token": (" %s\0Next\0", HF),
+    "strings on both sides": ("name\0%s\0Next\0", SKKEY),
+    "two terminators": ("name\0\0%s\0\0Next\0", GITHUB),
+}
+
+
+@pytest.mark.parametrize("encoding", ["ascii"] + WIDE)
+@pytest.mark.parametrize("table,value", STRING_TABLES.values(), ids=STRING_TABLES.keys())
+def test_both_modes_read_nul_terminated_strings_one_by_one(repo, encoding, table, value):
+    (repo / "a.bin").write_bytes((table % value).encode(encoding))
+    git(repo, "add", "a.bin")
+    assert_both_report(repo, "a.bin:1")
+    assert "(%d chars)" % len(value) in scan(repo, "--tree").stdout
+
+
+# --- a record is read in pieces ---
+
+PIECE = 1 << 20
+
+
+def assert_each_mode_prints(repo, *lines):
+    for mode in ("--staged", "--tree"):
+        assert scan(repo, mode).stdout.splitlines() == list(lines), mode
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "utf-16-le", "utf-32-be"])
+@pytest.mark.parametrize("pieces", [1, 2])
+def test_a_value_across_two_pieces_is_reported_once_on_its_line(repo, encoding, pieces):
+    width = len("x".encode(encoding))
+    start = pieces * PIECE - 10 * width
+    line = " " * (start // width) + SKKEY + " " * 3000
+    (repo / "a.txt").write_bytes((line + "\nplain\nk = " + AWS + "\n").encode(encoding))
+    git(repo, "add", "a.txt")
+    assert_each_mode_prints(
+        repo, "a.txt:1: API key (sk-/pa- prefix): sk-a... (%d chars)" % len(SKKEY),
+        "a.txt:3: AWS access key id: AKIA... (20 chars)")
+
+
+@pytest.mark.parametrize("sign", ["added", "removed"])
+def test_a_later_piece_of_a_diff_line_is_content(repo, sign):
+    """The second piece starts with text that has the form of a diff header or an added line."""
+    first = "x" * (PIECE - 1)
+    stage(repo, "a.txt", first + "diff --git a/b b/b\n")
+    stage(repo, "b.txt", first + "+k = " + AWS + "\n")
+    if sign == "added":
+        assert_both_report(repo, "b.txt:1")
+        return
+    git(repo, "commit", "-q", "-m", "long lines")
+    stage(repo, "a.txt", "short\nk = " + AWS + "\n")
+    stage(repo, "b.txt", "short\n")
+    assert_both_report(repo, "a.txt:2")
+
+
+def test_an_allow_marker_counts_for_its_whole_line(repo):
+    stage(repo, "a.txt", "k = " + SKKEY + " " * (2 * PIECE) + "# secret-guard: allow test vector\n"
+          "k = " + AWS + "\n")
+    assert_both_report(repo, "a.txt:2")
+
+
+def findings_in(guard, raw, piece, overlap, monkeypatch, patterns=()):
+    monkeypatch.setattr(guard, "PIECE", piece, raising=False)
+    monkeypatch.setattr(guard, "OVERLAP", overlap, raising=False)
+    cfg = {"extra_patterns": [(p, guard.re.compile(p)) for p in patterns],
+           "allow_substrings": [], "ignore_paths": []}
+    stream = io.BytesIO(raw)
+    out, lineno = [], 0
+    for first in iter(lambda: stream.readline(guard.PIECE), b""):
+        lineno += 1
+        out += [(lineno,) + hit for hit in guard.scan_record(first, stream, cfg)]
+    return sorted(out)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8"] + WIDE)
+def test_reading_in_pieces_finds_what_reading_whole_finds(monkeypatch, encoding):
+    """Random records, several piece sizes: the findings and their lines are the same."""
+    guard = secret_guard_module()
+    rnd = random.Random(encoding)
+    parts = [AWS, SKKEY, HF, SLACK, ASSIGNED, "k = ", " ", "-", "x", "\u00e9", "\0", "\0\0", "\r",
+             "\u2028", "\n", "word word", "=", "'", "# secret-guard: allow y", "sk-"]
+    patterns = [r"^k = \w+", r"\w+word$", r"(?<=k = )\w{3}"]
+    found = 0
+    for _ in range(300):
+        raw = "".join(rnd.choice(parts) for _ in range(rnd.randint(1, 25))).encode(encoding)
+        whole = findings_in(guard, raw, 1 << 20, 1 << 16, monkeypatch, patterns)
+        found += len(whole)
+        for piece in (1, 7, 64, 501):
+            assert findings_in(guard, raw, piece, 700, monkeypatch, patterns) == whole, (piece, raw)
+        # An overlap that is shorter than the record, and longer than any of these values.
+        if encoding == "utf-8" and b"word word" * 2 not in raw:
+            short = findings_in(guard, raw, 40, 150, monkeypatch)
+            assert short == findings_in(guard, raw, 1 << 20, 1 << 16, monkeypatch), raw
+    assert found > 300
+
+
+@pytest.mark.parametrize("fill", [b"\0", b" ", b"x", b"a\0", b"\xff", b"\r"])
+def test_memory_does_not_grow_with_the_length_of_a_record(monkeypatch, fill):
+    guard = secret_guard_module()
+    peaks = []
+    for size in (1 << 19, 1 << 21):
+        raw = (fill * size)[:size] + b" k = " + AWS.encode() + b"\n"
+        tracemalloc.start()
+        try:
+            base = tracemalloc.get_traced_memory()[0]
+            hits = findings_in(guard, raw, 1 << 14, 1 << 10, monkeypatch)
+            peaks.append(tracemalloc.get_traced_memory()[1] - base)
+        finally:
+            tracemalloc.stop()
+        assert [(line, label) for line, label, _ in hits] == [(1, "AWS access key id")]
+    # BytesIO shares the buffer it is given, so the records themselves are not in the peak.
+    assert peaks[1] < 1.5 * peaks[0] and peaks[1] < 1 << 21, peaks
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+@pytest.mark.parametrize("error", [MemoryError(), OSError(12, "Cannot allocate memory")],
+                         ids=["MemoryError", "ENOMEM"])
+def test_running_out_of_memory_exits_2(repo, monkeypatch, capsys, mode, error):
+    guard = secret_guard_module()
+    stage(repo, "a.txt", "k = " + AWS + "\n")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    if isinstance(error, MemoryError):
+        monkeypatch.setattr(guard, "scan_line", fail)
+    else:
+        monkeypatch.setattr(guard.subprocess, "Popen", fail)
+    with pytest.raises(SystemExit) as stop:
+        guard.main([mode, "--dir", str(repo)])
+    out, err = capsys.readouterr()
+    assert stop.value.code == 2 and "memory" in err and "clean" not in out, (out, err)
+
+
 def test_line_numbers_count_context_lines(repo, monkeypatch):
     lines = ["line %d\n" % i for i in range(1, 13)]
     stage(repo, "a.txt", "".join(lines))
@@ -652,6 +791,23 @@ def test_output_escapes_control_characters_in_a_value(repo, mode):
     stage(repo, "a.txt", "mark\x1b[2Jabcdef\n")
     r = scan(repo, mode)
     assert r.returncode == 1 and "\x1b" not in r.stdout and "\\x1b[2J" in r.stdout, r
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+def test_output_escapes_control_characters_in_a_label(repo, mode):
+    write(repo, ".secret-guard.json", json.dumps({
+        "extra_patterns": [{"label": "x\x1b[2K\nnext line", "regex": "marked"}]}))
+    stage(repo, "a.txt", "marked\n")
+    r = scan(repo, mode)
+    assert r.stdout == "a.txt:1: x\\x1b[2K\\nnext line: mark... (6 chars)\n", r
+    assert r.returncode == 1
+
+
+def test_output_escapes_control_characters_in_a_config_error(repo):
+    write(repo, ".secret-guard.json", json.dumps({
+        "extra_patterns": [{"label": "x", "regex": "(?\x1b)"}]}))
+    r = scan(repo, "--tree")
+    assert r.returncode == 2 and "\x1b" not in r.stderr and "extra_patterns" in r.stderr, r
 
 
 @pytest.mark.parametrize("mode", ["--staged", "--tree"])
