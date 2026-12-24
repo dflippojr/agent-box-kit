@@ -22,7 +22,8 @@ ledger has no times, so it cannot tell which version was in force.
 
 Exit codes: 0 report printed, including "too few PRs to say"; 2 usage error, or a ledger or
 change list that is unreadable or has a malformed row (a missing or unknown field, a bad date or
-number, a duplicate PR). The error names the file and the row. Exit 1 is not used.
+number, a duplicate PR, text UTF-8 cannot hold, JSON nested too deeply). The error names the file
+and the row. Exit 1 is not used.
 """
 import argparse
 import csv
@@ -42,6 +43,7 @@ DAYS = 30
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 INT_RE = re.compile(r"^\d+$")
+SURROGATE_RE = re.compile("[\ud800-\udfff]")  # json.loads joins a pair, so one left is alone
 
 
 class Malformed(Exception):
@@ -127,9 +129,18 @@ def jsonl_records(path, handle, fields):
             row = json.loads(line)
         except ValueError as err:
             raise Malformed("%s: not JSON: %s" % (where, err))
+        except RecursionError:
+            raise Malformed("%s: nested too deeply" % where)
         if not isinstance(row, dict):
             raise Malformed("%s: not a JSON object" % where)
         check_keys(where, row.keys(), fields)
+        for name, value in row.items():
+            # Not shown in the message: a nested value can be too deep for repr().
+            if isinstance(value, (dict, list)):
+                raise Malformed("%s: %s: want text or a number, got a nested value" % (where, name))
+            if isinstance(value, str) and SURROGATE_RE.search(value):
+                raise Malformed("%s: %s: a lone surrogate, which UTF-8 cannot hold: %r"
+                                % (where, name, value))
         yield where, {k: ("" if v is None else v) for k, v in row.items()}
 
 
