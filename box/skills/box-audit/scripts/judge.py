@@ -55,8 +55,8 @@ add it to COMMAND as well.
 
 Exit codes: 0 judge exited 0 and wrote output (probe: PASS); 1 judge failed, timed out or wrote
 nothing (probe: LEAK, the isolated judge quoted FILE); 2 usage error (missing prompt or evidence,
-refused --copy-home, unsafe --work-root, command not found); 3 probe inconclusive (the baseline did
-not quote FILE either, or a judge call failed).
+a probe FILE that is missing or cannot be read, refused --copy-home, unsafe --work-root, command
+not found); 3 probe inconclusive (the baseline did not quote FILE either, or a judge call failed).
 """
 import sys
 # Before any other import: box/lib sits in the kit, which may be the audited checkout.
@@ -110,7 +110,15 @@ def shingles(text, n=8):
 
 def probe(instructions, command, keep=(), copy=(), timeout=600, work_root=None):
     """PASS (0) only if a normal run quotes `instructions` and the isolated run does not."""
-    marks = shingles(Path(instructions).read_text(encoding="utf-8", errors="replace"))
+    try:
+        if not Path(instructions).is_file():
+            print("judge: %s not found" % instructions, file=sys.stderr)
+            return 2
+        text = Path(instructions).read_text(encoding="utf-8", errors="replace")
+    except OSError as e:  # is_file raises too, before Python 3.14
+        print("judge: cannot read %s: %s" % (instructions, e.strerror or e), file=sys.stderr)
+        return 2
+    marks = shingles(text)
     if not marks:
         print("judge: %s has too little text to probe with" % instructions, file=sys.stderr)
         return 2
@@ -188,9 +196,6 @@ def main(argv=None):
         print("judge: %s needs `-- COMMAND [ARG...]`" % args.cmd, file=sys.stderr)
         return 2
     if args.cmd == "probe":
-        if not Path(args.instructions).is_file():
-            print("judge: %s not found" % args.instructions, file=sys.stderr)
-            return 2
         sys.stdout.reconfigure(encoding="utf-8")
         return probe(args.instructions, command, args.keep_env, args.copy_home, args.timeout,
                      args.work_root)
