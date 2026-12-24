@@ -729,3 +729,14 @@ def test_the_proof_section_is_appended_in_the_files_own_line_endings(tmp_path, e
     if end:  # else git counts the last line, which had no newline, as changed
         numstat = git(repo, "diff", "--numstat", "HEAD~1", "HEAD", "--", "AGENTS.md").split()
         assert numstat[1] == "0" and int(numstat[0]) > 3
+
+
+@pytest.mark.parametrize("old, eol", [(b"# A\r\n\r\nOne.\r\nTwo.\n", b"\r\n"),
+                                      (b"# A\n\nOne.\nTwo.\r\n", b"\n")], ids=["crlf", "lf"])
+def test_a_file_with_both_line_endings_keeps_them_and_gets_the_common_one(tmp_path, old, eol):
+    repo = with_agents(tmp_path / "r", old)
+    result = bootstrap(repo, "--profile", "home", "--rounds", "1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    new = (repo / "AGENTS.md").read_bytes()
+    assert new.startswith(old + eol + b"## Proving a change" + eol)
+    assert (b"\r" in new[len(old):]) == (eol == b"\r\n")
