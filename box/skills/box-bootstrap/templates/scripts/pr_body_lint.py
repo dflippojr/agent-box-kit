@@ -4,7 +4,7 @@
 Usage:
   python scripts/pr_body_lint.py FILE     Read the description from FILE, or stdin for `-`.
 
-The description passes when it has, outside HTML comments, with no `<placeholder>` left in
+The description passes when it has, outside HTML comments (one left open hides the rest), with no `<placeholder>` left in
 these parts (a link in <>, a common HTML tag such as <br>, and code in backticks are not one):
   - a `## Proof` section holding a table with at least one row: criterion, how verified,
     evidence, each filled in;
@@ -88,7 +88,7 @@ def without_code(line):
 
 
 def problems(body):
-    text = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+    text = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.S)
     found, checked = [], []
     proof = section(text, "## Proof")
     if proof is None:

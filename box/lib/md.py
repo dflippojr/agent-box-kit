@@ -1,6 +1,6 @@
 """Markdown sections, read one way for every box script (issue #36). Stdlib only; Python 3.8+.
-Not a script: queue-fill's issue_lint rules (issue_shape), box-audit's score card rules
-(scorecard) and orchestrate's handoff_check.py import it from box/lib.
+Not a script: box/lib's issue_shape.py and scorecard.py, queue-fill's hunt.py and refine.py,
+box-audit's collect.py and orchestrate's handoff_check.py import it.
 
 A heading is `#` to `######` after at most three spaces, outside fenced code. A fence is read
 only at column 0, as CommonMark reads it there: three or more backticks (with no backtick after
