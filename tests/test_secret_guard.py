@@ -1,5 +1,9 @@
+import io
 import json
 import os
+import random
+import sys
+import tracemalloc
 
 import pytest
 
@@ -135,7 +139,7 @@ def test_output_never_contains_the_full_secret(repo):
     assert SKKEY[4:] not in r.stdout + r.stderr
 
 
-def test_tree_scan_covers_tracked_text_files_only(repo):
+def test_tree_scan_covers_tracked_files_only(repo):
     write(repo, "tracked.txt", "k = " + SKKEY + "\n")
     git(repo, "add", "tracked.txt")
     write(repo, "untracked.txt", "k = " + SKKEY + "\n")
@@ -145,7 +149,7 @@ def test_tree_scan_covers_tracked_text_files_only(repo):
     assert r.returncode == 1
     assert "tracked.txt:1:" in r.stdout
     assert "untracked.txt" not in r.stdout
-    assert "bin.dat" not in r.stdout
+    assert "bin.dat:1:" in r.stdout
 
 
 def test_tree_scan_clean_repo(repo):
@@ -324,7 +328,6 @@ def test_a_linked_config_is_refused_not_read(repo, tmp_path, mode):
 # A folder swapped for a link after the guard checked it, before it opens the file inside: the
 # check must not be the only defence. The hook runs right after the guard's lstat of the folder.
 def secret_guard_module():
-    import sys
     from conftest import SCRIPTS
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
@@ -456,6 +459,453 @@ def test_an_ignored_file_does_not_block_the_commit(repo, settings):
     set_config(repo, settings)
     r = py("secret_guard.py", "--staged", "--dir", str(repo))
     assert r.returncode == 0, r.stdout
+
+
+# --- both modes read the same files, whatever git attributes, config or content say ---
+
+def scan(repo, mode, folder="."):
+    return py("secret_guard.py", mode, "--dir", str(repo / folder))
+
+
+def assert_both_report(repo, *places):
+    """Both modes exit 1 and print the same findings, one per place (`path:line`)."""
+    tree, staged = scan(repo, "--tree"), scan(repo, "--staged")
+    assert (tree.returncode, staged.returncode) == (1, 1), (tree, staged)
+    lines = sorted(staged.stdout.splitlines())
+    assert lines == sorted(tree.stdout.splitlines())
+    assert [line.split(": ")[0] for line in lines] == sorted(places)
+
+
+@pytest.mark.parametrize("attribute", ["-diff", "binary", "diff=conv", "-text", "diff=marked"])
+def test_both_modes_scan_a_file_whatever_its_attributes(repo, attribute):
+    git(repo, "config", "diff.conv.textconv", "echo converted")
+    git(repo, "config", "diff.marked.binary", "true")
+    write(repo, ".gitattributes", "*.dat %s\n" % attribute)
+    write(repo, "a.dat", "one\nk = " + AWS + "\n")
+    git(repo, "add", ".")
+    assert_both_report(repo, "a.dat:2")
+
+
+def test_staged_scan_reads_converted_text_as_well(repo):
+    git(repo, "config", "diff.conv.textconv", "echo 'k = %s' #" % AWS)
+    write(repo, ".gitattributes", "*.dat diff=conv\n")
+    write(repo, "a.dat", "packed\nk = " + GITHUB + "\n")
+    git(repo, "add", ".")
+    r = scan(repo, "--staged")
+    assert r.returncode == 1, r
+    assert "a.dat:2: GitHub token" in r.stdout and "a.dat:1: AWS access key id" in r.stdout
+
+
+def test_staged_scan_covers_the_whole_index_from_a_subfolder(repo):
+    git(repo, "config", "diff.relative", "true")
+    write(repo, "sub/in.txt", "k = " + AWS + "\n")
+    write(repo, "out.txt", "k = " + AWS + "\n")
+    git(repo, "add", ".")
+    r = scan(repo, "--staged", "sub")
+    assert r.returncode == 1 and "sub/in.txt:1:" in r.stdout and "out.txt:1:" in r.stdout, r
+    assert "in.txt:1:" in scan(repo, "--tree", "sub").stdout
+
+
+@pytest.mark.parametrize("setting", ["true", "copies"])
+def test_both_modes_scan_a_file_at_its_new_path(repo, setting):
+    """fixtures/ is ignored; the same content at a path that is not ignored is scanned."""
+    git(repo, "config", "diff.renames", setting)
+    write(repo, ".secret-guard.json", json.dumps({"ignore_paths": ["fixtures/*"]}))
+    write(repo, "fixtures/s.txt", "k = " + AWS + "\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "fixture")
+    git(repo, "mv", "fixtures/s.txt", "moved.txt")
+    assert_both_report(repo, "moved.txt:1")
+
+
+def test_staged_scan_reads_the_blob_that_will_be_committed(repo):
+    stage(repo, "a.txt", "k = " + AWS + "\n")
+    write(repo, "other.txt", "harmless\n")
+    blob = git(repo, "rev-parse", ":a.txt").strip()
+    git(repo, "replace", blob, git(repo, "hash-object", "-w", "other.txt").strip())
+    write(repo, "a.txt", "harmless\n")  # else git may read the unchanged working file instead
+    r = scan(repo, "--staged")
+    assert r.returncode == 1 and "a.txt:1:" in r.stdout, r
+
+
+BIG = b"filler\n" * 200000  # 1.4 MB
+CONTENTS = {
+    "NUL first": (b"\0\0\nk = %s\n", 2),
+    "NUL next to the value": (b"one\nk = \0%s\0tail\n", 2),
+    "NUL after 8000 bytes": (b"one\nk = %s\n" + b"x" * 9000 + b"\0\n", 2),
+    "over 1 MB": (BIG + b"k = %s\n", 200001),
+    "over 1 MB with a NUL": (b"\0\n" + BIG + b"k = %s\n", 200002),
+}
+
+
+@pytest.mark.parametrize("content,line", CONTENTS.values(), ids=CONTENTS.keys())
+def test_both_modes_scan_every_size_and_content(repo, content, line):
+    (repo / "a.bin").write_bytes(content.replace(b"%s", AWS.encode()))
+    git(repo, "add", "a.bin")
+    assert_both_report(repo, "a.bin:%d" % line)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32"])
+def test_both_modes_scan_wide_text(repo, encoding):
+    (repo / "a.env").write_bytes(("one\r\nk = " + AWS + "\r\n").encode(encoding))
+    git(repo, "add", "a.env")
+    assert_both_report(repo, "a.env:2")
+
+
+def test_a_value_split_by_nul_bytes_is_reported_once(repo):
+    """A record is read as it is and with its NUL bytes left out; one value is one finding."""
+    (repo / "a.bin").write_bytes(b"\0 k = " + AWS.encode() + b" \0\n")
+    git(repo, "add", "a.bin")
+    assert_both_report(repo, "a.bin:1")
+
+
+WIDE = ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"]
+STRING_TABLES = {
+    "string before": ("name\0%s\0\0", AWS),
+    "string after": (" %s\0Next\0", AWS),
+    "string after a token": (" %s\0Next\0", HF),
+    "strings on both sides": ("name\0%s\0Next\0", SKKEY),
+    "two terminators": ("name\0\0%s\0\0Next\0", GITHUB),
+}
+
+
+@pytest.mark.parametrize("encoding", ["ascii"] + WIDE)
+@pytest.mark.parametrize("table,value", STRING_TABLES.values(), ids=STRING_TABLES.keys())
+def test_both_modes_read_nul_terminated_strings_one_by_one(repo, encoding, table, value):
+    (repo / "a.bin").write_bytes((table % value).encode(encoding))
+    git(repo, "add", "a.bin")
+    assert_both_report(repo, "a.bin:1")
+    assert "(%d chars)" % len(value) in scan(repo, "--tree").stdout
+
+
+# --- a record is read in pieces ---
+
+PIECE = 1 << 20
+
+
+def assert_each_mode_prints(repo, *lines):
+    for mode in ("--staged", "--tree"):
+        assert scan(repo, mode).stdout.splitlines() == list(lines), mode
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "utf-16-le", "utf-32-be"])
+@pytest.mark.parametrize("pieces", [1, 2])
+def test_a_value_across_two_pieces_is_reported_once_on_its_line(repo, encoding, pieces):
+    width = len("x".encode(encoding))
+    start = pieces * PIECE - 10 * width
+    line = " " * (start // width) + SKKEY + " " * 3000
+    (repo / "a.txt").write_bytes((line + "\nplain\nk = " + AWS + "\n").encode(encoding))
+    git(repo, "add", "a.txt")
+    assert_each_mode_prints(
+        repo, "a.txt:1: API key (sk-/pa- prefix): sk-a... (%d chars)" % len(SKKEY),
+        "a.txt:3: AWS access key id: AKIA... (20 chars)")
+
+
+@pytest.mark.parametrize("sign", ["added", "removed"])
+def test_a_later_piece_of_a_diff_line_is_content(repo, sign):
+    """The second piece starts with text that has the form of a diff header or an added line."""
+    first = "x" * (PIECE - 1)
+    stage(repo, "a.txt", first + "diff --git a/b b/b\n")
+    stage(repo, "b.txt", first + "+k = " + AWS + "\n")
+    if sign == "added":
+        assert_both_report(repo, "b.txt:1")
+        return
+    git(repo, "commit", "-q", "-m", "long lines")
+    stage(repo, "a.txt", "short\nk = " + AWS + "\n")
+    stage(repo, "b.txt", "short\n")
+    assert_both_report(repo, "a.txt:2")
+
+
+def test_an_allow_marker_counts_for_its_whole_line(repo):
+    stage(repo, "a.txt", "k = " + SKKEY + " " * (2 * PIECE) + "# secret-guard: allow test vector\n"
+          "k = " + AWS + "\n")
+    assert_both_report(repo, "a.txt:2")
+
+
+MARKER = "# secret-guard: allow test vector"
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+@pytest.mark.parametrize("encoding,strings", [
+    ("ascii", AWS + "\0\0" + MARKER),
+    ("utf-16-le", AWS + "\0" + MARKER),
+], ids=["ascii", "utf-16-le"])
+def test_an_allow_marker_counts_for_every_string_on_its_line(repo, mode, encoding, strings):
+    (repo / "a.bin").write_bytes((strings + "\n").encode(encoding))
+    git(repo, "add", "a.bin")
+    r = scan(repo, mode)
+    assert (r.returncode, r.stdout) == (0, "secret_guard: clean\n"), r
+
+
+@pytest.mark.parametrize("encoding", ["ascii"] + WIDE)
+@pytest.mark.parametrize("end", ["\n", "\r"])
+def test_an_allow_marker_ends_with_its_line(repo, encoding, end):
+    (repo / "a.bin").write_bytes(
+        ("name\0\0" + MARKER + end + "k = " + AWS + "\0\0").encode(encoding))
+    git(repo, "add", "a.bin")
+    assert_both_report(repo, "a.bin:%d" % (2 if end == "\n" else 1))
+
+
+def findings_in(guard, raw, piece, overlap, monkeypatch, patterns=()):
+    monkeypatch.setattr(guard, "PIECE", piece, raising=False)
+    monkeypatch.setattr(guard, "OVERLAP", overlap, raising=False)
+    cfg = {"extra_patterns": [(p, guard.re.compile(p)) for p in patterns],
+           "allow_substrings": [], "ignore_paths": []}
+    stream = io.BytesIO(raw)
+    out, lineno = [], 0
+    for first in iter(lambda: stream.readline(guard.PIECE), b""):
+        lineno += 1
+        out += [(lineno,) + hit for hit in guard.scan_record(first, stream, cfg)]
+    return sorted(out)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8"] + WIDE)
+def test_reading_in_pieces_finds_what_reading_whole_finds(monkeypatch, encoding):
+    """Random records, several piece sizes: the findings and their lines are the same."""
+    guard = secret_guard_module()
+    rnd = random.Random(encoding)
+    parts = [AWS, SKKEY, HF, SLACK, ASSIGNED, "k = ", " ", "-", "x", "\u00e9", "\0", "\0\0", "\r",
+             "\u2028", "\n", "word word", "=", "'", "# secret-guard: allow y", "sk-"]
+    patterns = [r"^k = \w+", r"\w+word$", r"(?<=k = )\w{3}"]
+    found = 0
+    for _ in range(300):
+        raw = "".join(rnd.choice(parts) for _ in range(rnd.randint(1, 25))).encode(encoding)
+        whole = findings_in(guard, raw, 1 << 20, 1 << 16, monkeypatch, patterns)
+        found += len(whole)
+        for piece in (1, 7, 64, 501):
+            assert findings_in(guard, raw, piece, 700, monkeypatch, patterns) == whole, (piece, raw)
+        # An overlap that is shorter than the record, and longer than any of these values.
+        if encoding == "utf-8" and b"word word" * 2 not in raw:
+            short = findings_in(guard, raw, 40, 150, monkeypatch)
+            assert short == findings_in(guard, raw, 1 << 20, 1 << 16, monkeypatch), raw
+    assert found > 300
+
+
+@pytest.mark.parametrize("fill", [b"\0", b" ", b"x", b"a\0", b"\xff", b"plain text\r"])
+def test_memory_does_not_grow_with_the_length_of_a_record(monkeypatch, fill):
+    guard = secret_guard_module()
+    peaks = []
+    for size in (1 << 17, 1 << 19):
+        raw = (fill * size)[:size] + b" k = " + AWS.encode() + b"\n"
+        tracemalloc.start()
+        try:
+            base = tracemalloc.get_traced_memory()[0]
+            hits = findings_in(guard, raw, 1 << 14, 1 << 10, monkeypatch)
+            peaks.append(tracemalloc.get_traced_memory()[1] - base)
+        finally:
+            tracemalloc.stop()
+        assert [(line, label) for line, label, _ in hits] == [(1, "AWS access key id")]
+    # BytesIO shares the buffer it is given, so the records themselves are not in the peak.
+    assert peaks[1] < 1.5 * peaks[0] and peaks[1] < 1 << 20, peaks
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+@pytest.mark.parametrize("error", [MemoryError(), OSError(12, "Cannot allocate memory")],
+                         ids=["MemoryError", "ENOMEM"])
+def test_running_out_of_memory_exits_2(repo, monkeypatch, capsys, mode, error):
+    guard = secret_guard_module()
+    stage(repo, "a.txt", "k = " + AWS + "\n")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    if isinstance(error, MemoryError):
+        monkeypatch.setattr(guard, "scan_line", fail)
+    else:
+        monkeypatch.setattr(guard.subprocess, "Popen", fail)
+    with pytest.raises(SystemExit) as stop:
+        guard.main([mode, "--dir", str(repo)])
+    out, err = capsys.readouterr()
+    assert stop.value.code == 2 and "memory" in err and "clean" not in out, (out, err)
+
+
+# --- the time for one line grows with its length ---
+
+VALUE = "hunter2hunter2X9"
+LONG_LINES = {
+    "one name of keywords": ("token", " " + ASSIGNED, "Assigned secret: hunt... (16 chars)"),
+    "one name with underscores": ("password_", " " + ASSIGNED, "Assigned secret: hunt... (16 chars)"),
+    "one run with hyphens": ("eyJ-", " " + JWT, "JWT: eyJh... (%d chars)" % len(JWT)),
+}
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+@pytest.mark.parametrize("unit,tail,finding", LONG_LINES.values(), ids=LONG_LINES.keys())
+def test_a_line_of_1_mb_is_scanned_in_seconds(repo, mode, unit, tail, finding):
+    stage(repo, "a.txt", unit * (1000000 // len(unit)) + tail + "\nk = " + AWS + "\n")
+    r = py("secret_guard.py", mode, "--dir", str(repo), timeout=20)
+    assert r.stdout.splitlines() == ["a.txt:1: " + finding,
+                                     "a.txt:2: AWS access key id: AKIA... (20 chars)"], r
+
+
+# What the two patterns with a run of any length mean, each as one regular expression.
+MEANING = {
+    "JWT": r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+    "Assigned secret":
+        r"(?i)(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)\w*[\"']?"
+        r"\s*[=:]\s*[\"']?([A-Za-z0-9/+_.\-]{12,})",
+}
+WORDS = {
+    "JWT": ["eyJ", "eyJ", "-eyJ", "-", ".", ".", " ", "_", "a" * 9, "b" * 10, "\u00e9",
+            "eyJ" + "c" * 10 + ".", "d" * 10 + ".", "d" * 10 + "."],
+    "Assigned secret": [
+        "token", "Secret", "passwd", "password", "api", "access", "key", "-key", "_key", "api-key",
+        "access-key", "-", "_", "=", "=", ":", " ", "\t", "'", '"', "a1", "x" * 11, "y" * 12, ".",
+        "\u017fecret", "to\u212aen", "\u00e9", "\x1c"],
+}
+
+
+@pytest.mark.parametrize("label", MEANING)
+def test_a_pattern_with_a_long_run_matches_what_it_means(label):
+    guard = secret_guard_module()
+    found = dict(guard.PATTERNS)[label]
+    meant = guard.re.compile(MEANING[label])
+    rnd, matches = random.Random(label), 0
+    for _ in range(30000):
+        text = "".join(rnd.choice(WORDS[label]) for _ in range(rnd.randint(1, 14)))
+        at = rnd.randint(0, len(text)) if rnd.random() < 0.3 else 0
+        want = [(m.span(), m.groups()) for m in meant.finditer(text, at)]
+        assert [(m.span(), m.groups()) for m in found.finditer(text, at)] == want, (text, at)
+        matches += len(want)
+    assert matches > 1000
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+@pytest.mark.parametrize("length", [64, 65, 5000])
+def test_a_long_name_before_the_value_is_read(repo, mode, length):
+    stage(repo, "a.txt", "token" + "_x" * length + " = " + VALUE + "\n")
+    assert scan(repo, mode).stdout == "a.txt:1: Assigned secret: hunt... (16 chars)\n"
+
+
+def test_line_numbers_count_context_lines(repo, monkeypatch):
+    lines = ["line %d\n" % i for i in range(1, 13)]
+    stage(repo, "a.txt", "".join(lines))
+    git(repo, "commit", "-q", "-m", "a")
+    lines[3], lines[7] = "changed\n", "k = " + AWS + "\n"
+    stage(repo, "a.txt", "".join(lines))
+    git(repo, "config", "diff.interHunkContext", "9")
+    assert "a.txt:8:" in scan(repo, "--staged").stdout
+    monkeypatch.setenv("GIT_DIFF_OPTS", "--unified=3")
+    assert "a.txt:8:" in scan(repo, "--staged").stdout
+
+
+# --- a tracked path that was not read is named ---
+
+def test_tree_scan_names_each_tracked_path_it_did_not_read(repo):
+    for name in ("gone.txt", "swapped/x.txt", "read.txt"):
+        stage(repo, name, "harmless\n")
+    (repo / "gone.txt").unlink()
+    (repo / "swapped" / "x.txt").unlink()
+    (repo / "swapped" / "x.txt").mkdir()
+    r = scan(repo, "--tree")
+    assert r.returncode == 0, r
+    assert "not scanned: gone.txt: " in r.stderr and "not scanned: swapped/x.txt: " in r.stderr
+    assert "read.txt" not in r.stderr
+    assert "2 tracked path(s) not scanned" in r.stdout
+
+
+def test_tree_scan_names_a_tracked_link(repo):
+    symlink_or_skip("README.md", repo / "link.md")
+    git(repo, "add", "link.md")
+    r = scan(repo, "--tree")
+    assert r.returncode == 0 and "not scanned: link.md: " in r.stderr, r
+    assert "1 tracked path(s) not scanned" in r.stdout
+
+
+def test_unread_paths_are_named_next_to_findings_too(repo):
+    stage(repo, "gone.txt", "harmless\n")
+    (repo / "gone.txt").unlink()
+    stage(repo, "a.txt", "k = " + AWS + "\n")
+    r = scan(repo, "--tree")
+    assert r.returncode == 1 and "a.txt:1:" in r.stdout and "gone.txt" in r.stderr, r
+
+
+def test_staged_scan_names_an_unmerged_path(repo):
+    base = git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    git(repo, "checkout", "-q", "-b", "other")
+    write(repo, "README.md", "theirs\n")
+    git(repo, "commit", "-q", "-am", "theirs")
+    git(repo, "checkout", "-q", base)
+    write(repo, "README.md", "ours\n")
+    git(repo, "commit", "-q", "-am", "ours")
+    assert run(["git", "-C", str(repo), "merge", "other"]).returncode != 0
+    r = scan(repo, "--staged")
+    assert r.returncode == 0 and "not scanned: README.md: " in r.stderr, r
+    assert "1 tracked path(s) not scanned" in r.stdout
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+def test_a_full_scan_says_only_clean(repo, mode):
+    stage(repo, "a.txt", "harmless\n")
+    r = scan(repo, mode)
+    assert (r.returncode, r.stdout, r.stderr) == (0, "secret_guard: clean\n", "")
+
+
+# --- names git quotes, and patterns whose first group may not take part ---
+
+ODD_NAMES = ['quo"te.txt', "tab\there.txt", "trailing ", " leading", "back\\slash.txt",
+             "new\nline.txt", "a b.txt", "caf\u00e9 \"x\".txt", "\"b/x\"", "bell\a.txt"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows allows none of these names")
+@pytest.mark.parametrize("name", ODD_NAMES)
+def test_both_modes_name_and_ignore_an_odd_path_alike(repo, name):
+    stage(repo, name, "k = " + AWS + "\n")
+    tree, staged = scan(repo, "--tree"), scan(repo, "--staged")
+    assert (tree.returncode, staged.returncode) == (1, 1), (tree, staged)
+    assert staged.stdout == tree.stdout and len(staged.stdout.splitlines()) == 1
+    write(repo, ".secret-guard.json", json.dumps({"ignore_paths": [name]}))
+    assert [scan(repo, m).returncode for m in ("--tree", "--staged")] == [0, 0]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a file system that takes any bytes")
+def test_both_modes_scan_a_file_whose_name_is_not_utf_8(repo):
+    with open(os.path.join(os.fsencode(str(repo)), b"bad\xff.txt"), "wb") as f:
+        f.write(("k = " + AWS + "\n").encode())
+    git(repo, "add", ".")
+    assert_both_report(repo, "bad\\udcff.txt:1")
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+def test_output_escapes_control_characters_in_a_value(repo, mode):
+    write(repo, ".secret-guard.json", json.dumps({
+        "extra_patterns": [{"label": "after mark", "regex": "mark(.{6,})"}]}))
+    stage(repo, "a.txt", "mark\x1b[2Jabcdef\n")
+    r = scan(repo, mode)
+    assert r.returncode == 1 and "\x1b" not in r.stdout and "\\x1b[2J" in r.stdout, r
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+def test_output_escapes_control_characters_in_a_label(repo, mode):
+    write(repo, ".secret-guard.json", json.dumps({
+        "extra_patterns": [{"label": "x\x1b[2K\nnext line", "regex": "marked"}]}))
+    stage(repo, "a.txt", "marked\n")
+    r = scan(repo, mode)
+    assert r.stdout == "a.txt:1: x\\x1b[2K\\nnext line: mark... (6 chars)\n", r
+    assert r.returncode == 1
+
+
+def test_output_escapes_control_characters_in_a_config_error(repo):
+    write(repo, ".secret-guard.json", json.dumps({
+        "extra_patterns": [{"label": "x", "regex": "(?\x1b)"}]}))
+    r = scan(repo, "--tree")
+    assert r.returncode == 2 and "\x1b" not in r.stderr and "extra_patterns" in r.stderr, r
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+@pytest.mark.parametrize("regex,text,shown", [
+    ("(alpha)|(kilo)", "a kilo b", "kilo... (4 chars)"),
+    ("(alpha)|(kilo)", "a alpha b", "alph... (5 chars)"),
+    ("(?:id=(\\d+)|code-\\d+)", "code-77", "code... (7 chars)"),
+])
+def test_a_first_group_that_takes_no_part_falls_back_to_the_match(repo, mode, regex, text, shown):
+    write(repo, ".secret-guard.json", json.dumps({
+        "ignore_paths": [".secret-guard.json"],
+        "extra_patterns": [{"label": "word", "regex": regex}]}))
+    stage(repo, "a.txt", text + "\n")
+    r = scan(repo, mode)
+    assert r.returncode == 1 and "Traceback" not in r.stderr, r
+    assert r.stdout == "a.txt:1: word: %s\n" % shown
 
 
 def test_not_a_git_repo_is_an_error(tmp_path):
