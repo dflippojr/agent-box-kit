@@ -583,8 +583,8 @@ def local_gate(ctx):
     repo, found = ctx["repo"], []
     for f in ctx["files"]:
         base = f.rsplit("/", 1)[-1]
-        if f.count("/") <= 1 and not NOT_RUN.search(f) and re.match(r"^(ready|check|verify|ci|gate|preflight)"
-                                          r"([-_.][\w.-]*)?$", base) and \
+        if f.count("/") <= 1 and not NOT_RUN.search(f) and \
+                re.match(r"^(ready|check|verify|ci|gate|preflight)([-_.][\w.-]*)?$", base) and \
                 (f.startswith(("scripts/", "bin/", "tools/")) or "/" not in f):
             found.append((f, f))
     if "Makefile" in ctx["files"]:
@@ -693,8 +693,9 @@ def protection(ctx):
     # `_` is both a separator and a word character, so only `-` and `.` may start a later part.
     ready = r"(^|/)ready(?:[-_.]\w+(?:[-.]\w+)*)?$|(^|/)ready\.\w+$"
     # Only where a gate lives, as local_gate reads it: the top level, scripts/, bin/ or tools/.
-    items, data = [], {"ready_scripts": [f for f in ctx["files"] if re.search(ready, f) and not NOT_RUN.search(f) and (
-        "/" not in f or (f.count("/") == 1 and f.startswith(("scripts/", "bin/", "tools/"))))]}
+    items, data = [], {"ready_scripts": [
+        f for f in ctx["files"] if re.search(ready, f) and not NOT_RUN.search(f) and (
+            "/" not in f or (f.count("/") == 1 and f.startswith(("scripts/", "bin/", "tools/"))))]}
     for f in data["ready_scripts"]:
         items.append(item("ready script present: %s" % f, f))
     for f in ctx["files"]:
@@ -1433,7 +1434,8 @@ def collect(repo, slug=None, no_remote=False, runs=100, prs=20, runner=None, gh=
     absent = [f for f in listed if f not in inner and not os.path.lexists(str(repo / f))]
     gone = inner.union(absent)
     files = [f for f in listed if f not in gone]
-    ctx = {"repo": repo, "submodules": sorted(inner), "absent": absent, "files": [f for f in files if not COPY_DIR.search(f)],
+    ctx = {"repo": repo, "submodules": sorted(inner), "absent": absent,
+           "files": [f for f in files if not COPY_DIR.search(f)],
            "copies": [f for f in files if COPY_DIR.search(f)],
            "links": linked_files(repo, files), "slug": slug,
            "host": host, "host_reason": reason, "runs": runs, "prs": prs,

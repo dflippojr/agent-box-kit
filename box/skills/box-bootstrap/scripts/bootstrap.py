@@ -32,14 +32,13 @@ host-side setting as an owner step.
 
 Before a round writes anything it checks every file it will write: a target behind a link, in a
 submodule or another repository, under a file where a folder is needed, or one that resolves
-outside REPO, refuses the round (exit 3) with nothing written. If writing,
-`git add` or `git commit` fails, the round's files are removed again and unstaged; one that
-could not be put back is named, with the git command that does it. An AGENTS.md that git does not
-track (untracked or ignored), that is a link, read-only or has other hard links is left alone and
-its item reported missing. So is an item whose file exists under a name that differs only in case.
-An AGENTS.md that is not UTF-8
-stops the round (exit 3) with nothing written. The section added to it uses the file's own line
-endings.
+outside REPO, refuses the round (exit 3) with nothing written. If writing, `git add` or
+`git commit` fails, the round's files are removed again and unstaged; one that could not be put
+back is named, with the git command that does it. An AGENTS.md that git does not track (untracked
+or ignored), that is a link, read-only or has other hard links is left alone and its item reported
+missing. So is an item whose file exists under a name that differs only in case. An AGENTS.md that
+is not UTF-8 stops the round (exit 3) with nothing written. The section added to it uses the
+file's own line endings.
 
 It prints the git commands that undo its work. It refuses (exit 3) a checkout whose tracked files
 are not all on disk (a sparse checkout). A script or workflow that was there under the name of one
