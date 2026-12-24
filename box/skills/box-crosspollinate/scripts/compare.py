@@ -30,8 +30,9 @@ source paths the strongest card's evidence cites.
 Exit codes: 0 report printed (and any proposal files written), stale or mixed-standard warning
 or not; 1 a card fails `card.py check`, nothing compared; 2 usage error (fewer than two cards, an
 unreadable card, two cards for one repo, a bad --max-age, an --out that is not a folder or a
-proposal file that already exists, or, with --strict, cards with different or unknown standards;
-nothing is written).
+proposal file that already exists, a link included, or, with --strict, cards with different or
+unknown standards; nothing is written) or a proposal file that cannot be written (the ones this
+run wrote are removed again).
 """
 import sys
 # Before any other import: box/lib gets no bytecode beside the helpers.
@@ -45,6 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lib"))
 
 import argparse  # noqa: E402
 import datetime  # noqa: E402
+import os  # noqa: E402
 import re  # noqa: E402
 
 import scorecard  # noqa: E402
@@ -297,6 +299,27 @@ def safe_name(repo):
     return re.sub(r"[^\w.-]+", "-", repo).strip(".-") or "repo"
 
 
+def write_all(files):
+    """Write each (path, text) as a new file, or none: if one fails, the files this call created
+    are removed again and UsageError says which failed. A file it did not create is left alone."""
+    made = []
+    for path, text in files:
+        try:
+            with open(str(path), "x", encoding="utf-8", newline="\n") as f:
+                made.append(path)
+                f.write(text)
+        except OSError as e:
+            left = []
+            for p in made:
+                try:
+                    p.unlink()
+                except OSError:
+                    left.append(str(p))
+            raise UsageError("cannot write %s: %s%s" % (
+                path, e.strerror or e,
+                "; could not remove %s" % ", ".join(left) if left else ""))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("cards", nargs="+")
@@ -328,10 +351,12 @@ def main(argv=None):
                 if text:
                     target = Path(args.out) / (PROPOSAL_FILE % (safe_name(c["repo"]),
                                                                 max(x["date"] for x in cards)))
-                    if target.exists() or target in targets.values():
+                    # lexists: a dangling link is there too, and "x" would fail on it.
+                    if os.path.lexists(str(target)) or target in targets.values():
                         raise UsageError("%s already exists; move it or pick another --out"
                                          % target)
                     targets[c["repo"]] = target
+            write_all([(targets[c["repo"]], text) for c, text in files if text])
     except UsageError as e:
         print("compare: %s" % e, file=sys.stderr)
         return 2
@@ -343,8 +368,6 @@ def main(argv=None):
         if not text:
             lines.append("- %s: none (no dimension below the strongest)" % c["repo"])
         elif args.out is not None:
-            with open(str(targets[c["repo"]]), "x", encoding="utf-8", newline="\n") as f:
-                f.write(text)
             lines.append("- %s: %s" % (c["repo"], targets[c["repo"]]))
         else:
             lines.append("- %s:" % c["repo"])

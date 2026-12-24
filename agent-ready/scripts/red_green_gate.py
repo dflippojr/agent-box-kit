@@ -25,10 +25,10 @@ Verdicts and exit codes
   0  RED->GREEN: PASS   red on the buggy tree, green after the fix
   1  RED->GREEN: FAIL   the test is green before the fix (a false reproduction), still red after
                         the fix, or red for a reason that does not match --red-pattern
-  2  harness error      preflight failed, git skipped part of the patch, the patch is not fully
-                        in the tree after applying it, command not found, timeout, or the tree
-                        could not be restored. Never treated as red: a broken harness proves
-                        nothing.
+  2  harness error      a bad option (an invalid --red-pattern too), preflight failed, git
+                        skipped part of the patch, the patch is not fully in the tree after
+                        applying it, command not found, timeout, or the tree could not be
+                        restored. Never treated as red: a broken harness proves nothing.
 
 The command is run without a shell (pass arguments after `--`). The model never decides the
 verdict; only the exit code of your command does.
@@ -173,6 +173,15 @@ def gate(root, patch, cmd, timeout, red_pattern, tail_lines):
     return 0
 
 
+def regex(text):
+    """An argparse type: a bad pattern is a usage error (exit 2) before the test runs, never
+    exit 1, which is a verdict."""
+    try:
+        return re.compile(text)
+    except (re.error, OverflowError, RecursionError) as exc:
+        raise argparse.ArgumentTypeError("not a valid regex: %s" % exc)
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in argv:
@@ -189,7 +198,7 @@ def main(argv=None):
                     "folder inside it; the patch is always applied from the top level "
                     "(default: current directory)")
     ap.add_argument("--timeout", type=int, default=600, help="seconds per test run")
-    ap.add_argument("--red-pattern", help="regex the failing output must match")
+    ap.add_argument("--red-pattern", type=regex, help="regex the failing output must match")
     ap.add_argument("--tail", type=int, default=20, help="output lines to show on failure")
     args = ap.parse_args(opts)
     try:

@@ -406,6 +406,73 @@ def test_pr_body_lint(tmp_path, edit, problem):
     assert run([sys.executable, lint, tmp_path / "missing.md"]).returncode == 2
 
 
+def lint_evidence(tmp_path, evidence, text=None):
+    """Lint the good body with this evidence cell; (exit code, output)."""
+    lint = TEMPLATES / "scripts" / "pr_body_lint.py"
+    body = (text or GOOD_BODY).replace("GATE_PASS, 1 passed", evidence)
+    assert evidence in body
+    result = run([sys.executable, lint, write(tmp_path, "body.md", body)])
+    return result.returncode, result.stdout
+
+
+MARKDOWN = ["<https://ci.example.com/runs/1>", "see<br>log", "see<br/>log", "see<br />log",
+            "`Optional<int>`", "``a ` <b c>``", "<mailto:ci@example.com>", "<kbd>Enter</kbd>",
+            "<details><summary>log</summary>ok</details>", "H<sub>2</sub>O",
+            '<img width="40" src="https://ci.example.com/a.png">', "<a href='x'>run</a>",
+            "CI run <https://ci.example.com/runs/1><br>`dict<str, int>`"]
+
+
+@pytest.mark.parametrize("evidence", MARKDOWN)
+@pytest.mark.parametrize("where", ["evidence", "Not verified", "Gate changes"])
+def test_pr_body_lint_accepts_ordinary_markdown(tmp_path, evidence, where):
+    text = {"evidence": None, "Not verified": GOOD_BODY.replace("Nothing on Windows.", evidence),
+            "Gate changes": GOOD_BODY.replace("\nnone\n", "\n%s\n" % evidence)}[where]
+    code, out = lint_evidence(tmp_path, evidence if text is None else "GATE_PASS, 1 passed", text)
+    assert code == 0, out
+
+
+def template_placeholders():
+    """Every placeholder the shipped template holds, read from the file."""
+    text = (TEMPLATES / "pull_request_template.md").read_text(encoding="utf-8")
+    return sorted(set(re.findall(r"<(?!!--)[^<>\n]+>", re.sub(r"<!--.*?-->", "", text,
+                                                              flags=re.S))))
+
+
+def test_the_template_holds_the_placeholders_these_tests_know():
+    assert template_placeholders() == [
+        "<command you ran, or what you observed>", "<criterion>", "<issue>",
+        "<output, link or file>"]
+
+
+@pytest.mark.parametrize("left", template_placeholders() + [
+    "<a link to the run>", "<link>", "<summary of the run>", "<code you ran>", "<sub task>",
+    "<see: the run>", "<TODO: say>", "<link:url>", "<result=?>", "<details open>"])
+def test_pr_body_lint_still_reports_a_placeholder(tmp_path, left):
+    """The class of bug: the lint cannot tell markup from a prompt. A prompt is reported alone,
+    beside markup, and beside a code span."""
+    for evidence in (left, "<br>%s `x<int>`" % left, "<https://ci.example.com/1> " + left):
+        code, out = lint_evidence(tmp_path, evidence)
+        assert code == 1 and "template placeholder left in: %s" % left in out, (evidence, out)
+
+
+def test_pr_body_lint_reports_the_closing_placeholder(tmp_path):
+    lint = TEMPLATES / "scripts" / "pr_body_lint.py"
+    body = write(tmp_path, "body.md", GOOD_BODY.replace("Closes #7", "Closes #<issue>"))
+    result = run([sys.executable, lint, body])
+    assert result.returncode == 1
+    assert "template placeholder left in: <issue>" in result.stdout
+
+
+def test_pr_body_lint_an_unclosed_backtick_hides_nothing(tmp_path):
+    """Backticks in two different cells or lines are not one code span."""
+    text = GOOD_BODY.replace("the thing works", "it `works").replace(
+        "`python scripts/check.py`", "<command you ran, or what you observed>").replace(
+        "GATE_PASS, 1 passed", "a ` b")
+    lint = TEMPLATES / "scripts" / "pr_body_lint.py"
+    result = run([sys.executable, lint, write(tmp_path, "body.md", text)])
+    assert result.returncode == 1 and "<command you ran" in result.stdout
+
+
 @pytest.mark.parametrize("gate_changes, passes", [("", False), ("none", True)],
                          ids=["empty-gate-changes", "none"])
 def test_pr_body_lint_on_the_filled_in_template(tmp_path, gate_changes, passes):
