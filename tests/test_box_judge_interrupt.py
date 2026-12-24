@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import DEFAULTS, running, wait_for, write
+from conftest import DEFAULTS, LEAVES, MID_WRITE, running, wait_for, write
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "box" / "skills" / "box-audit" / "scripts"
@@ -106,3 +106,60 @@ def test_a_signal_ends_an_audit_with_its_judge(repo, tmp_path, monkeypatch):
         code, err = audit.stop("SIGTERM", group=False)
         assert code == 1 and "interrupted by SIGTERM" in err, (code, err)
         assert len(audit.held()) == 2 and list((tmp_path / "cards").iterdir()) == []
+
+
+@pytest.fixture
+def owner(tmp_path, monkeypatch):
+    """An owner's home with a login, and what isolation.run needs, in this process."""
+    sys.path.insert(0, str(SCRIPTS))
+    import judge
+    import isolation
+    monkeypatch.setattr(isolation, "INSTRUCTION_ENTRIES", ("BOX_AUDIT_TEST_INSTRUCTIONS.md",))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    write(tmp_path, "bundle/prompt.md", "Score this.\n")
+    (tmp_path / "work-root").mkdir()
+    login = write(tmp_path, "home/.agent/login.json", '{"session": "one"}')
+
+    def run(code, *args, timeout=30):
+        cli = write(tmp_path, "cli.py", code)
+        return judge.run(tmp_path / "bundle", [sys.executable, str(cli)] + [str(a) for a in args],
+                         copy=[".agent/login.json"], timeout=timeout,
+                         work_root=tmp_path / "work-root")
+    return login, run
+
+
+@pytest.mark.parametrize("how,after", [("finishes", "two"), ("dies", "one")])
+def test_a_judge_stopped_while_it_writes_its_login_leaves_a_whole_one(owner, how, after):
+    login, run = owner
+    assert run(MID_WRITE, how, timeout=4) == 1
+    assert login.read_text() == '{"session": "%s"}' % after
+
+
+def test_what_a_judge_left_running_ends_with_it(owner, tmp_path):
+    login, run = owner
+    assert run(LEAVES + "print('a card')\n", tmp_path / "left") == 0
+    assert wait_for(lambda: not running(tmp_path / "left"), 3), "it runs on"
+
+
+@pytest.mark.parametrize("old,new,cut,kept", [
+    ('{"s": 1}', '{"s": 2}', False, False), ('{"s": 1}', '{"s": 2}', True, False),
+    ('{"s": 1}', '', False, True), ('{"s": 1}', ' \n', False, True),
+    ('{"s": 1}', '{"s": 2', False, True), ('s = 1', 's = 2', False, False),
+    ('s = 1', '', False, True), ('s = 1', 's = ', True, True)])
+def test_an_empty_or_broken_login_never_replaces_a_good_one(tmp_path, capsys, old, new, cut, kept):
+    """`cut`: the session was stopped, so a login in a format that cannot be checked may be half
+    written."""
+    sys.path.insert(0, str(SCRIPTS))
+    import judge  # noqa: F401  puts box/lib on the path
+    import isolation
+    from paths import Anchor
+    original = write(tmp_path, "owner/login", old)
+    copy = write(tmp_path, "home/login", new)
+    home, owner = Anchor(tmp_path / "home"), Anchor(tmp_path / "owner")
+    try:
+        before = isolation.digest(original, owner)
+        isolation.write_back(original, copy, before, home, owner, cut)
+    finally:
+        isolation.close(home, owner)
+    assert original.read_text() == (old if kept else new)
+    assert ("could not write back login" in capsys.readouterr().err) == kept

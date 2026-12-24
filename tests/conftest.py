@@ -103,6 +103,32 @@ print(os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status))
 """
 
 
+# An agent CLI that is stopped while it writes a refreshed login: with "finishes", SIGTERM lets it
+# write the rest; with "dies", half a login stays behind.
+MID_WRITE = """import os, signal, sys, time
+login = open(os.path.join(os.environ["HOME"], ".agent", "login.json"), "w")
+def finish(*args):
+    login.write('o"}')
+    login.close()
+    sys.exit(0)
+if sys.argv[1] == "finishes":
+    signal.signal(signal.SIGTERM, finish)
+login.write('{"session": "tw')
+login.flush()
+time.sleep(30)
+"""
+# Starts a process that holds a lock on the file named first, and returns without it.
+LEAVES = """import subprocess, sys, time, os
+code = ("import fcntl, os, sys, time; f = open(sys.argv[1] + '.tmp', 'w'); "
+        "fcntl.flock(f, fcntl.LOCK_EX); os.rename(sys.argv[1] + '.tmp', sys.argv[1]); "
+        "time.sleep(30)")
+null = subprocess.DEVNULL
+subprocess.Popen([sys.executable, "-c", code, sys.argv[1]], stdin=null, stdout=null, stderr=null)
+while not os.path.exists(sys.argv[1]):
+    time.sleep(0.02)
+"""
+
+
 def write(repo, name, text):
     path = Path(repo) / name
     path.parent.mkdir(parents=True, exist_ok=True)

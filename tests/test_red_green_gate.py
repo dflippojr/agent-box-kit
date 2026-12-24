@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from conftest import DEFAULTS, SCRIPTS, TERMINAL, git, py, run, running, wait_for, write
+from conftest import DEFAULTS, LEAVES, SCRIPTS, TERMINAL, git, py, run, running, wait_for, write
 
 BUGGY = "def avg(total, n):\n    return total // n\n"
 FIXED = "def avg(total, n):\n    if n == 0:\n        return 0\n    return total // n\n"
@@ -260,6 +260,21 @@ def test_a_signal_the_gate_was_started_to_ignore_stays_ignored(bug, name):
         os.killpg(gate.proc.pid, getattr(signal, name))
         out, err = gate.proc.communicate(timeout=20)
         assert gate.proc.returncode == 0 and "RED->GREEN: PASS" in out, out + err
+
+
+@posix
+def test_what_a_command_left_running_ends_with_it(bug):
+    """The command returned, so no timeout and no signal ends what it started, which could still
+    write to the tree while the patch goes in or comes out."""
+    repo, patch = bug
+    write(repo, "check.py", "import sys\nfixed = 'n == 0' in open('calc.py').read()\n"
+          "sys.argv[1:] = ['../left-%s' % fixed]\n" + LEAVES + REPRO_TEST)
+    r = gate(repo, patch, "check.py")
+    assert r.returncode == 0, r.stdout + r.stderr
+    left = [repo.parent / "left-False", repo.parent / "left-True"]
+    assert all(p.exists() for p in left)
+    assert wait_for(lambda: not any(map(running, left)), 3), "it runs on"
+    assert tree_is_clean(repo)
 
 
 @posix

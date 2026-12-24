@@ -6,12 +6,13 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
 
-from conftest import TERMINAL, running, wait_for
-from test_skill_eval import (FAKE, SCRIPTS, env, fake_profile, needs_handles,  # noqa: F401
+from conftest import LEAVES, MID_WRITE, TERMINAL, running, wait_for, write
+from test_skill_eval import (FAKE, SCRIPTS, env, fake_profile, needs_handles, runner,  # noqa: F401
                              task_set)
 
 SLEEPING = FAKE.with_name("sleeping_agent.py")
@@ -158,6 +159,33 @@ def test_a_closed_terminal_ends_the_run(harness):
     assert "SIGHUP" in json.loads((h.out / "meta.json").read_text())["stopped"]
 
 
+def one_session(env, code, *args, timeout=30, checks=()):  # noqa: F811
+    cli = write(env["tmp"], "cli.py", code)
+    profile, problems = runner.load_profile(fake_profile(
+        env["tmp"], command=[sys.executable, str(cli)] + [str(a) for a in args]))
+    assert not problems, problems
+    return runner.session(profile, "Make a widget.", env["root"], checks=checks, timeout=timeout,
+                          copy=[".agent/login.json"])
+
+
+@needs_handles
+@pytest.mark.parametrize("how,after", [("finishes", "two"), ("dies", "one")])
+def test_an_agent_stopped_while_it_writes_its_login_leaves_a_whole_one(env, how, after):  # noqa: F811
+    record = one_session(env, MID_WRITE, how, timeout=4)
+    assert record["timed_out"], record
+    assert (env["home"] / ".agent/login.json").read_text() == '{"session": "%s"}' % after
+
+
+@needs_handles
+def test_what_an_agent_or_a_check_left_running_ends_with_it(env):  # noqa: F811
+    left = [env["tmp"] / "left-by-agent", env["tmp"] / "left-by-check"]
+    record = one_session(env, LEAVES, left[0], checks=[
+        {"type": "exit_zero", "command": ["{python}", "-c", LEAVES, str(left[1])]}])
+    assert [c["pass"] for c in record["checks"]] == [True], record
+    assert all(p.exists() for p in left)
+    assert wait_for(lambda: not any(map(running, left)), 3), "it runs on"
+
+
 # --- box/lib/live.py ---
 
 @pytest.fixture
@@ -248,3 +276,21 @@ def test_without_a_thread_to_wait_in_the_output_is_still_read(live, monkeypatch)
     monkeypatch.setattr(live.threading.Thread, "start", start)
     done = live.Live().run([sys.executable, "-c", "print(1)"], stdout=subprocess.PIPE, timeout=20)
     assert done.stdout.split() == [b"1"]
+
+
+STUBBORN = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(40)"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="no process groups or signals like these")
+@pytest.mark.parametrize("ended", [False, True], ids=["timeout", "end"])
+def test_a_process_that_ignores_the_polite_signal_is_killed_soon(live, ended):
+    now = live.Live()
+    if ended:
+        threading.Timer(2, now.end, ["told to"]).start()
+    start = time.monotonic()
+    try:
+        done = now.run([sys.executable, "-c", STUBBORN], timeout=30 if ended else 2)
+        assert ended and done.returncode == -signal.SIGKILL
+    except subprocess.TimeoutExpired:
+        assert not ended
+    assert time.monotonic() - start < 12
