@@ -127,3 +127,132 @@ def test_the_issues_probe_inputs(text, triggers):
     assert f["triggers"] == triggers
     assert f["jobs"] == ["test"]
     assert [job for _, job, cmd in f["runs"] if cmd == "pytest"] == ["test"]
+
+
+# ----- which commands run --------------------------------------------------------------------
+
+GATE = "python scripts/check.py"
+STEPS = "on: push\njobs:\n  a:\n    steps:\n"
+
+
+def block(header, *lines):
+    """A workflow with one step whose script is `lines`."""
+    return STEPS + "      - run: %s\n" % header + "".join(
+        "          %s\n" % line if line else "\n" for line in lines)
+
+
+def commands(text):
+    return [cmd for _, _, cmd in collect.parse_workflow(text)["runs"]]
+
+
+@pytest.mark.parametrize("text", [
+    block("|", "# " + GATE),
+    block("|", "true # " + GATE),
+    block("|", "echo it's; echo '", "true # " + GATE),
+    block(">", "# a note", GATE),
+    block(">", "true # a note", GATE),
+    block("|", "cat <<'EOF' > notes", GATE, "EOF"),
+    block("|", "cat <<EOF", "don't", "EOF", "true # " + GATE),
+    block("|", ": <<'EOF'", GATE, "EOF"),
+    block("|", ": '", GATE, "'"),
+    block("|", ": " + GATE),
+    block("|", "<#", GATE, "#>"),
+    block("|", "rem " + GATE),
+    block("|", ":: " + GATE),
+    block("|", "bash <<EOF", "true # " + GATE, "EOF"),
+    STEPS + "      - run: true # %s\n" % GATE,
+    STEPS + "      - run: \"true # %s\"\n" % GATE,
+    STEPS + "      - run: # %s\n" % GATE,
+], ids=["whole-line", "trailing", "after-an-odd-quote", "folded", "folded-trailing", "text-file",
+        "after-text", "colon-text", "colon-string", "colon", "block-comment", "rem",
+        "double-colon", "shell-text-trailing", "one-line", "one-line-quoted", "no-value"])
+def test_a_comment_is_no_command(text):
+    assert not [c for c in commands(text) if GATE in c]
+
+
+@pytest.mark.parametrize("text", [
+    block("|", "echo '# a' && " + GATE),
+    block("|", 'echo "', "# a", '"', GATE),
+    block("|", 'echo "a', 'b # c" && ' + GATE),
+    block("|", "echo a#b && " + GATE),
+    block("|", "echo \\# && " + GATE),
+    block("|", "echo $# ${x#y} && " + GATE),
+    block("|", "echo $'don\\'t # a' && " + GATE),
+    block("|", "x=$((a<<b))", GATE),
+    block("|", "# note", GATE),
+    block(">", "true # a note", "", GATE),
+    block("|", "bash <<EOF", GATE, "EOF"),
+    block("|", "cat <<EOF", "don't", "EOF", GATE),
+    block("|", ': "${X:=1}" && ' + GATE),
+    STEPS + "      - run: %s # a note\n" % GATE,
+    STEPS + "      - run: \"echo '# a' && %s\"\n" % GATE,
+], ids=["quoted", "quoted-over-lines", "quoted-over-lines-same-line", "in-a-word", "escaped",
+        "parameters", "ansi-quote", "shift", "line-before", "folded-new-line", "shell-text",
+        "after-text", "colon-then", "one-line", "one-line-quoted"])
+def test_a_hash_that_starts_no_comment_hides_nothing(text):
+    assert [c for c in commands(text) if GATE in c]
+
+
+def with_if(job="", step="", before=False):
+    cond = "        if: %s\n" % step if step else ""
+    first = "      - if: %s\n        run: %s\n" % (step, GATE) if before else \
+        "      - run: %s\n%s" % (GATE, cond)
+    return ("on: push\njobs:\n  a:\n%s    steps:\n%s      - run: echo next\n"
+            "  b:\n    steps:\n      - run: echo last\n" % (
+                "    if: %s\n" % job if job else "", first))
+
+
+NEVER = ["false", "False", "'false'", "${{ false }}", '"${{ false }}"', "false # for now",
+         "${{ !true }}", "${{ 0 }}", "false && github.ref == 'x'", "always() && false",
+         "${{ (false) }}", ">-\n          false"]
+MAYBE = ["true", "github.ref == 'false'", "${{ inputs.a || false }}", "false || inputs.a",
+         "${{ false }} && true", "${{ github.event.pull_request.draft == false }}",
+         "!(inputs.a && false)", "contains(inputs.a, 'false')"]
+
+
+@pytest.mark.parametrize("cond", NEVER)
+def test_what_never_runs_is_listed_as_disabled(cond):
+    for before in (False, True):
+        f = collect.parse_workflow(with_if(step=cond, before=before))
+        assert [c for _, _, c in f["runs"]] == ["echo next", "echo last"]
+        assert [what for _, what, _ in f["disabled"]] == ["a step of job a"]
+    f = collect.parse_workflow(with_if(job=cond))
+    assert [c for _, _, c in f["runs"]] == ["echo last"]
+    assert [what for _, what, _ in f["disabled"]] == ["job a"]
+    assert f["jobs"] == ["a", "b"]
+
+
+@pytest.mark.parametrize("cond", MAYBE)
+def test_what_may_run_is_counted(cond):
+    for text in (with_if(step=cond), with_if(step=cond, before=True), with_if(job=cond)):
+        f = collect.parse_workflow(text)
+        assert commands(text) == [GATE, "echo next", "echo last"] and f["disabled"] == []
+
+
+@pytest.mark.parametrize("width", [2, 4, 8])
+def test_an_if_belongs_to_the_step_or_job_it_stands_in(width):
+    text = ("on: push\njobs:\n  a:\n    steps:\n    - uses: x/y@v1\n      with:\n"
+            "        if: false\n      run: one\n    - run: two\n      if: false\n"
+            "    - run: three\n    env:\n      if: false\n  b:\n    steps:\n    - run: four\n")
+    assert commands(reindent(text, width)) == ["one", "three", "four"]
+
+
+def test_the_audit_says_what_is_disabled(tmp_path):
+    folder = tmp_path / ".github" / "workflows"
+    folder.mkdir(parents=True)
+    (folder / "ci.yml").write_bytes(with_if(job="false").encode("utf-8"))
+    ctx = {"repo": tmp_path, "files": [".github/workflows/ci.yml"]}
+    said = [i["claim"] for i in collect.ci_config(ctx)["items"]]
+    assert "job a is disabled (`if: false`): its commands never run and are not counted" in said
+
+
+@pytest.mark.parametrize("text, reads", [
+    (STEPS + "      - run: python scripts/pr_body_lint.py -\n", True),
+    (STEPS + "      # - run: python scripts/pr_body_lint.py -\n      - run: true\n", False),
+    (with_if(job="false").replace(GATE, "python scripts/pr_body_lint.py -"), False),
+], ids=["runs", "comment", "disabled"])
+def test_a_pr_body_lint_that_never_runs_is_not_listed(tmp_path, text, reads):
+    ctx = {"repo": tmp_path, "files": [], "links": [],
+           "workflows": {"w.yml": collect.parse_workflow(text)}}
+    (tmp_path / "w.yml").write_bytes(text.encode("utf-8"))
+    assert collect.proof_rules(ctx)["data"]["pr_body_lint"] == (["w.yml"] if reads else [])
