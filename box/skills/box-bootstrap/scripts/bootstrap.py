@@ -15,8 +15,9 @@ Usage:
                 an error.
   --stack       The stack. Only `python` is supported. Default: detected from tracked files;
                 any other stack, or none found, stops it (exit 2).
-  --base        The default branch (default: guessed locally, as box-audit does). It is never
-                written to.
+  --base        The default branch, a local one (default: main, master, trunk or the branch
+                origin/HEAD names, else the only branch besides --branch; with several to
+                choose from it stops, exit 2). It is never written to.
   --branch      The branch the work goes on (default: box-bootstrap). It is created from
                 --base if missing, else checked out and added to.
   --rounds N    Build-audit rounds, 1 to 3 (default 3).
@@ -29,13 +30,20 @@ steps. A mechanism the profile sets to `github` gets the GitHub variant (workflo
 or `none` gets the host-neutral variant (steps in scripts/ready.py), and `elsewhere` adds the
 host-side setting as an owner step.
 
-Before a round writes anything it checks every file it will write: a target behind a link, or
-one that resolves outside REPO, refuses the round (exit 3) with nothing written. If writing,
+Before a round writes anything it checks every file it will write: a target behind a link, in a
+submodule or another repository, under a file where a folder is needed, or one that resolves
+outside REPO, refuses the round (exit 3) with nothing written. If writing,
 `git add` or `git commit` fails, the round's files are removed again and unstaged; one that
 could not be put back is named, with the git command that does it. An AGENTS.md that git does not
-track (untracked or ignored) is left alone and its item reported missing. One that is not UTF-8
+track (untracked or ignored), that is a link, read-only or has other hard links is left alone and
+its item reported missing. So is an item whose file exists under a name that differs only in case.
+An AGENTS.md that is not UTF-8
 stops the round (exit 3) with nothing written. The section added to it uses the file's own line
 endings.
+
+It prints the git commands that undo its work. It refuses (exit 3) a checkout whose tracked files
+are not all on disk (a sparse checkout). A script or workflow that was there under the name of one
+of its own is kept and named, since box-audit goes by the name.
 
 Exit codes: 0 every item bootstrap can create is present; 1 items still missing after the
 last round (a verdict; each is printed with the reason); 2 usage error, including no profile or
@@ -54,11 +62,13 @@ import argparse  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
+import shlex  # noqa: E402
+import stat  # noqa: E402
 import subprocess  # noqa: E402
 
 import profiles  # noqa: E402
 from git_env import IDENTITY, git_env  # noqa: E402
-from paths import linked  # noqa: E402
+from paths import is_link, linked  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent
@@ -109,7 +119,8 @@ def git(repo, *args, check=True):
         raise Failure(3, "cannot run git: %s" % exc)
     if check and p.returncode != 0:
         raise Failure(3, "git %s failed: %s" % (" ".join(args), p.stderr.strip()))
-    return p.stdout.strip() if p.returncode == 0 else None
+    # Only the line ending: a path or the first of several lines may begin or end in a space.
+    return p.stdout.rstrip("\n") if p.returncode == 0 else None
 
 
 def tracked_changes(repo):
@@ -125,6 +136,12 @@ def checkout_root(repo):
 
 def tracked_files(repo):
     return sorted(f for f in (git(repo, "ls-files", "-z", check=False) or "").split("\0") if f)
+
+
+def branches(repo):
+    """The names of the local branches."""
+    return [ref[len("refs/heads/"):] for ref in
+            git(repo, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines()]
 
 
 def read(repo, rel):
@@ -179,9 +196,10 @@ def resolve_stack(arg, files):
         raise Failure(2, "cannot tell the stack from the tracked files; pass --stack (supported "
                          "stacks: %s)" % ", ".join(SUPPORTED))
     if found != {"python"}:
-        raise Failure(2, "detected stack(s) %s; supported stacks: %s. A mixed repo whose gate "
-                         "is Python can pass --stack python" % (", ".join(sorted(found)),
-                                                                 ", ".join(SUPPORTED)))
+        raise Failure(2, "detected stack(s) %s; supported stacks: %s%s" % (
+            ", ".join(sorted(found)), ", ".join(SUPPORTED),
+            ". A mixed repo whose gate is Python can pass --stack python" if "python" in found
+            else ""))
     return "python"
 
 
@@ -200,6 +218,31 @@ def resolve_profile(repo, arg):
         raise Failure(2, "no profile: REPO has no .box-profile and no --profile was given "
                          "(known: %s). Bootstrap never guesses" % ", ".join(profiles.names()))
     return profiles.load_profile(chosen), False
+
+
+def resolve_base(repo, arg, branch):
+    """The default branch's name: --base, or the auditor's guess unless that only follows HEAD,
+    which says nothing when there are several branches. Always a local branch: its name goes into
+    the gate's triggers, where a commit, a tag or `origin/main` would match no push."""
+    local = branches(repo)
+    if arg:
+        base = arg
+    else:
+        found = evidence(repo)
+        base = found["default_branch"]
+        if "local HEAD" in found["default_branch_source"]:
+            others = [b for b in local if b != branch]
+            if len(others) > 1:
+                raise Failure(2, "cannot tell which branch is the default (%s); pass --base"
+                              % ", ".join(others[:8]))
+            base = others[0] if others else base
+    if base not in local:
+        remote = git(repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/%s" % base,
+                     check=False)
+        raise Failure(2, "default branch %r is not a local branch; %s" % (
+            base, "create it with `git branch %s origin/%s`" % (base, base) if remote else
+            "pass --base with one of: %s" % ", ".join(local[:8])))
+    return base
 
 
 # ----- what to build ------------------------------------------------------------------------
@@ -247,8 +290,26 @@ def plan(profile):
     return items, pr_template
 
 
+PLAIN = re.compile(r"[A-Za-z_][\w./-]*$")
+YAML_WORDS = {"true", "false", "yes", "no", "on", "off", "null", "y", "n"}
+
+
+def quoted(text):
+    """text as a double-quoted string, read the same by YAML and by Python."""
+    return json.dumps(text, ensure_ascii=False)
+
+
 def render(template, values):
+    """The template with its values. Where one is data in YAML or Python, and not only prose, it
+    is quoted if it needs that: a branch `1.10` is a number to YAML and ` #` starts a comment."""
     text = (TEMPLATES / template).read_text(encoding="utf-8").replace("\r\n", "\n")
+    base, project = values.get("DEFAULT_BRANCH", ""), values.get("PROJECT", "")
+    if not PLAIN.match(base) or base.lower() in YAML_WORDS:
+        text = text.replace("[@@DEFAULT_BRANCH@@]", "[%s]" % quoted(base))
+        text = text.replace('"@@DEFAULT_BRANCH@@"', quoted(base))
+    if text.startswith("---\n") and re.search(r"[:#\"\\]", project):
+        text = re.sub(r"^description: (.*)$", lambda m: "description: " + quoted(
+            m.group(1).replace("@@PROJECT@@", project)), text, count=1, flags=re.M)
     for key, value in values.items():
         text = text.replace("@@%s@@" % key, value)
     left = re.search(r"@@[A-Z_]+@@", text)
@@ -336,10 +397,27 @@ def in_line_endings_of(text, section):
     return out.replace("\n", "\r\n") if crlf * 2 > text.count("\n") else out
 
 
+def not_added_to(repo):
+    """Why bootstrap does not add its section to the AGENTS.md that is there, or None."""
+    path = repo / "AGENTS.md"
+    if is_link(path):
+        return "AGENTS.md is a link, which box-audit does not read; make it a file of its own"
+    if git(repo, "ls-files", "--error-unmatch", "--", "AGENTS.md", check=False) is None:
+        return "AGENTS.md is untracked or ignored; bootstrap does not commit it"
+    st = path.stat()
+    if st.st_nlink > 1:
+        return ("AGENTS.md has other hard links, and adding to it would change those files too; "
+                "add the section by hand")
+    if not st.st_mode & stat.S_IWUSR:
+        return "AGENTS.md is read-only; make it writable or add the section by hand"
+    return None
+
+
 def build(repo, items, found, vals):
     """Plan the files of each missing item that do not exist yet, writing nothing. Returns
     ({repo path: text to write}, {item key: why it could not be built})."""
     writes, stuck = {}, {}
+    by_case = {f.lower(): f for f in tracked_files(repo)}
     for key, _, _, files in items:
         if found[key][0]:
             continue
@@ -349,10 +427,9 @@ def build(repo, items, found, vals):
             if rel in writes:
                 wrote = True
                 continue
-            if rel == "AGENTS.md" and path.is_file() and not linked(repo, rel):
-                if git(repo, "ls-files", "--error-unmatch", "--", rel, check=False) is None:
-                    stuck[key] = ("AGENTS.md is untracked or ignored; bootstrap does not commit "
-                                  "it")
+            if rel == "AGENTS.md" and path.is_file():
+                if not_added_to(repo):
+                    stuck[key] = not_added_to(repo)
                     continue
                 try:
                     text = path.read_bytes().decode("utf-8")  # read_text would turn CRLF into LF
@@ -366,6 +443,10 @@ def build(repo, items, found, vals):
                 continue
             if os.path.lexists(str(path)):
                 continue
+            if rel.lower() in by_case:
+                stuck[key] = ("%s exists, and %s would be a second one; box-audit does not accept "
+                              "it: %s; fix by hand" % (by_case[rel.lower()], rel, found[key][1]))
+                continue
             if git(repo, "check-ignore", "-q", "--", rel, check=False) is not None:
                 stuck[key] = "%s is ignored by git; bootstrap does not force-add it" % rel
                 continue
@@ -377,14 +458,32 @@ def build(repo, items, found, vals):
     return writes, stuck
 
 
+def bad_folder(repo, rel, inner):
+    """Why the folders on the way to rel cannot take a file of this repo, or None. `inner` holds
+    the submodules, which need not be checked out and so may look like an empty folder."""
+    for folder in reversed(list(Path(rel).parents)[:-1]):
+        name, path = folder.as_posix(), repo / folder
+        if name in inner or os.path.lexists(str(path / ".git")):
+            return "%s is another repository" % name
+        if os.path.lexists(str(path)) and not path.is_dir():
+            return "%s is a file, and a folder is needed there" % name
+    return None
+
+
 def check_targets(repo, rels):
-    """Refuse the round, before anything is written, if a target sits behind a link or resolves
-    outside REPO: writing there would land outside the repo or where git cannot add it."""
+    """Refuse the round, before anything is written, if a target sits behind a link, in another
+    repository or under a file, or resolves outside REPO: writing there would land outside the
+    repo or where git cannot add it."""
     refused = []
+    inner = {e.split("\t", 1)[1] for e in git(repo, "ls-files", "-s", "-z").split("\0")
+             if e.startswith("160000 ")}
     for rel in sorted(rels):
         path = repo / rel
         if linked(repo, rel):
             refused.append("%s (a folder on the way to it is a link)" % rel)
+            continue
+        if bad_folder(repo, rel, inner):
+            refused.append("%s (%s)" % (rel, bad_folder(repo, rel, inner)))
             continue
         try:
             path.resolve().relative_to(repo)
@@ -392,7 +491,7 @@ def check_targets(repo, rels):
             refused.append("%s (it resolves outside the repo)" % rel)
     if refused:
         raise Failure(3, "refusing to write outside the repo or through a link: %s. Nothing was "
-                         "written; remove the link or create the files by hand"
+                         "written; clear the way or create the files by hand"
                       % "; ".join(refused))
 
 
@@ -450,14 +549,35 @@ def commit_round(repo, writes, message):
 
 
 def switch_branch(repo, base, branch):
-    current = git(repo, "symbolic-ref", "-q", "--short", "HEAD", check=False)
-    if current == branch:
-        return "on %s" % branch
-    if git(repo, "rev-parse", "--verify", "-q", "refs/heads/%s" % branch, check=False):
+    """Put the checkout on `branch`. Returns (what was done, the git commands that undo the
+    run), which hold wherever the run stops."""
+    # Not --short, which says heads/main when a tag is called main too.
+    start = (git(repo, "symbolic-ref", "-q", "HEAD", check=False) or "")[len("refs/heads/"):]
+    back = ("git switch %s" % shlex.quote(start) if start else
+            "git switch --detach %s" % git(repo, "rev-parse", "HEAD"))
+    was = "it was on %s" % start if start else "HEAD was detached"
+    old = git(repo, "rev-parse", "--verify", "-q", "refs/heads/%s" % branch, check=False)
+    name = shlex.quote(branch)
+    if start == branch:
+        return "on %s" % branch, ["git reset --keep %s" % old]
+    if old:
         git(repo, "checkout", "-q", branch)
-        return "checked out existing %s" % branch
-    git(repo, "checkout", "-q", "-b", branch, base)
-    return "created %s from %s" % (branch, base)
+        return "checked out existing %s (%s)" % (branch, was), [
+            back, "git branch -f %s %s" % (name, old)]
+    # The full name: a tag may be called like the default branch.
+    git(repo, "checkout", "-q", "-b", branch, "refs/heads/%s" % base)
+    return "created %s from %s (%s)" % (branch, base, was), [back, "git branch -D %s" % name]
+
+
+def kept(repo, items, vals):
+    """The scripts and workflows under bootstrap's names that do not hold what it writes."""
+    out = []
+    for rel, template in sorted({f for i in items for f in i[3].items()}):
+        if rel.endswith((".py", ".yml")):
+            text = read(repo, rel)
+            if text is not None and text != render(template, vals):
+                out.append(rel)
+    return out
 
 
 def owner_steps(profile, base):
@@ -515,26 +635,36 @@ def run(args):
     if not 1 <= args.rounds <= MAX_ROUNDS:
         raise Failure(2, "--rounds must be 1 to %d" % MAX_ROUNDS)
     profile = resolve_profile(repo, args.profile)[0]
-    resolve_stack(args.stack, tracked_files(repo))
+    # Before the stack: with nothing committed, no tracked file can tell it.
     if not git(repo, "rev-parse", "--verify", "-q", "HEAD", check=False):
         raise Failure(3, "%s has no commits; commit the project first" % repo)
-    base = args.base or evidence(repo)["default_branch"]
-    base_commit = git(repo, "rev-parse", "--verify", "-q", "%s^{commit}" % base, check=False)
-    if not base_commit:
-        raise Failure(2, "default branch %r not found; pass --base" % base)
+    resolve_stack(args.stack, tracked_files(repo))
+    base = resolve_base(repo, args.base, args.branch)
+    base_ref = "refs/heads/%s" % base
+    base_commit = git(repo, "rev-parse", base_ref)
     if args.branch == base:
         raise Failure(2, "--branch must differ from the default branch %s" % base)
     if tracked_changes(repo):
         raise Failure(3, "uncommitted changes to tracked files; commit or stash them first:\n%s"
                       % "\n".join(tracked_changes(repo)))
+    absent = [f for f in tracked_files(repo) if not os.path.lexists(str(repo / f))]
+    if absent:  # and git calls none of them changed: a sparse checkout
+        raise Failure(3, "%d tracked files are not on disk (a sparse checkout?), such as %s; run "
+                         "`git sparse-checkout disable` first" % (len(absent), absent[0]))
 
     print("box-bootstrap: %s, profile %s (%s), stack python" % (
         repo.name, profile["name"], ", ".join("%s %s" % kv
                                               for kv in profile["mechanisms"].items())))
-    print("Branch: %s; %s stays at %s" % (switch_branch(repo, base, args.branch), base,
-                                          base_commit[:12]))
+    switched, undo = switch_branch(repo, base, args.branch)
+    print("Branch: %s; %s stays at %s" % (switched, base, base_commit[:12]))
+    print("To undo: %s" % ", then ".join("`%s`" % command for command in undo))
     resolve_profile(repo, profile["name"])  # an existing branch may record another profile
     write_choice = profiles.chosen(repo) is None
+    if write_choice and git(repo, "check-ignore", "-q", "--", profiles.CHOICE,
+                            check=False) is not None:
+        write_choice = False
+        print("%s is ignored by git, so the profile is not recorded: pass --profile each time"
+              % profiles.CHOICE)
     items, pr_template = plan(profile)
     vals = values(profile, base, repo.name, pr_template)
     stuck = {}
@@ -559,7 +689,7 @@ def run(args):
             n, ", ".join(i[0] for i in missing) or "nothing", ", ".join(written),
             git(repo, "rev-parse", "--short=12", "HEAD")))
     found = present(repo, profile, evidence(repo))
-    if git(repo, "rev-parse", "%s^{commit}" % base) != base_commit:
+    if git(repo, "rev-parse", base_ref) != base_commit:
         raise Failure(3, "the default branch %s moved during the run" % base)
 
     print("\nItems, as box-audit's collectors find them:")
@@ -567,6 +697,8 @@ def run(args):
         ok, why = found[key]
         print("  [%s] %s  %s%s" % ("x" if ok else " ", dim, text,
                                    "" if ok else "  -- MISSING: %s" % stuck.get(key, why)))
+    for rel in kept(repo, items, vals):
+        print("Kept, not bootstrap's: %s (box-audit goes by its name; read what it does)" % rel)
     print("\nFill in before relying on them: AGENTS.md, docs/, .agents/skills/verify/SKILL.md "
           "and docs/disposable-instance.md hold `<...>` placeholders where bootstrap created "
           "them.")
@@ -595,6 +727,7 @@ def main(argv=None):
     ap.add_argument("--branch", default="box-bootstrap")
     ap.add_argument("--rounds", type=int, default=MAX_ROUNDS)
     args = ap.parse_args(argv)
+    sys.stdout.reconfigure(encoding="utf-8")  # a repo's name may not fit the terminal's encoding
     try:
         return run(args)
     except Failure as exc:

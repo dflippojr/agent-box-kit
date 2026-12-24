@@ -19,12 +19,14 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import shapes  # noqa: E402
-
 KIT = Path(__file__).resolve().parents[2]
 BOOTSTRAP = KIT / "box" / "skills" / "box-bootstrap" / "scripts" / "bootstrap.py"
-COLLECT = KIT / "box" / "skills" / "box-audit" / "scripts" / "collect.py"
-AUDIT = COLLECT.parent / "audit.py"
+AUDIT = KIT / "box" / "skills" / "box-audit" / "scripts" / "audit.py"
+sys.path.insert(0, str(AUDIT.parent))
+
+import collect  # noqa: E402
+import shapes  # noqa: E402
+
 DOCS = {"docs/%s.md" % n for n in ("README", "architecture", "data-model", "runtime", "testing")}
 BRANCH = "refs/heads/box-bootstrap"
 
@@ -58,9 +60,7 @@ def bootstrap(repo, *args, **env):
 
 def audit(repo):
     """What the collectors say: (collector name -> data, all claims as one text)."""
-    p = script(COLLECT, repo, "--no-remote")
-    assert p.returncode == 0, p.stderr
-    found = json.loads(p.stdout)
+    found = json.loads(json.dumps(collect.collect(repo, no_remote=True), default=list))
     text = "\n".join(i["claim"] for c in found["collectors"] for i in c["items"])
     return dict({c["name"]: c["data"] for c in found["collectors"]}, **{
         "default": found["default_branch"]}), text

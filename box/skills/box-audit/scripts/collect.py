@@ -1400,7 +1400,8 @@ def default_branch(repo, meta):
         name = next((n for n in ("main", "master", "trunk") if n in heads), None)
         source = "local branch name"
         if not name:
-            head = (git(repo, "symbolic-ref", "-q", "--short", "HEAD") or "").strip()
+            # Not --short, which says heads/NAME when a tag has the branch's name.
+            head = (git(repo, "symbolic-ref", "-q", "HEAD") or "").strip()[len("refs/heads/"):]
             name = head or (heads[0] if len(heads) == 1 else "HEAD")
             source = ("local HEAD" if head else "the only local branch" if name != "HEAD" else
                       "a detached local HEAD; which branch is the default is unknown")
