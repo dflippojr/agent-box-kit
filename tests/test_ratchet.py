@@ -5,6 +5,7 @@ they are."""
 import csv
 import datetime
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -353,6 +354,88 @@ def test_a_line_that_is_not_json_is_an_error(tmp_path):
     proc = run(ledger, write_changes(tmp_path / "changes.csv", []))
     assert proc.returncode == 2
     assert "ledger.jsonl row 2: not JSON" in proc.stderr
+
+
+def refused(tmp_path, which, line, row):
+    """Run with one extra JSONL line in the ledger or the change list; it must be refused as a
+    malformed row, by file and row number, without a traceback."""
+    ledger = write_ledger(tmp_path / "ledger.jsonl", [pr(1, day(1))])
+    changes = write_changes(tmp_path / "changes.jsonl", [(CHANGE, "lesson-x")])
+    path = {"ledger": ledger, "changes": changes}[which]
+    with open(str(path), "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+    proc = run(ledger, changes, "--as-of", AS_OF.isoformat())
+    assert proc.returncode == 2, proc.stderr[-500:]
+    assert proc.stderr.startswith("ratchet.py: %s row %d: " % (path, row)), proc.stderr[-500:]
+    assert "Traceback" not in proc.stderr and proc.stdout == ""
+    return proc.stderr
+
+
+@pytest.mark.parametrize("which", ["ledger", "changes"])
+def test_a_deeply_nested_jsonl_line_is_an_error(tmp_path, which):
+    assert "nested too deeply" in refused(tmp_path, which, "[" * 100000, 2)
+
+
+@pytest.mark.parametrize("which, field", [
+    ("ledger", "repo"), ("ledger", "tier"), ("ledger", "kit_commit"),
+    ("ledger", "defect_source"), ("changes", "change"), ("changes", "date")])
+def test_a_lone_surrogate_in_a_text_field_is_an_error(tmp_path, which, field):
+    row = pr(2, day(2)) if which == "ledger" else {"date": "2026-02-01", "change": "lesson-y"}
+    row[field] = "lesson \ud83d"
+    line = json.dumps(row)
+    assert "\\ud83d" in line  # the escape, as in the issue
+    err = refused(tmp_path, which, line, 2)
+    assert "%s: a lone surrogate" % field in err
+
+
+def test_a_surrogate_pair_is_a_character_and_is_accepted(tmp_path):
+    row = json.dumps({"date": CHANGE.isoformat(), "change": "lesson \U0001f600"})
+    assert "\\ud83d\\ude00" in row
+    ledger = write_ledger(tmp_path / "ledger.jsonl", [dict(pr(1, day(1)), repo="a/\U0001f600")])
+    (tmp_path / "changes.jsonl").write_text(row + "\n", encoding="utf-8")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")  # the report shows it on any platform
+    proc = subprocess.run([sys.executable, str(SCRIPT), str(ledger),
+                           str(tmp_path / "changes.jsonl"), "--as-of", AS_OF.isoformat()],
+                          capture_output=True, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "change: lesson \U0001f600" in proc.stdout.decode("utf-8")
+
+
+HOSTILE = ["[" * 100000, "{\"a\":" * 100000, "\ud83d", "a\ude00b", "\x00", True, 1.5, -1, [], {},
+           [["x"]], {"k": "\ud83d"}, "9" * 5000] + [
+               "nested %d" % depth for depth in (10, 500, 900, 950, 990, 1000, 5000)]
+
+
+@pytest.mark.parametrize("which", ["ledger", "changes"])
+def test_no_jsonl_value_ends_in_exit_1(tmp_path, capsys, which):
+    """The class of bug: JSON that parses, or fails to, in a way the script did not expect. Every
+    field of both files is given each hostile value; the script reports or refuses (exit 0 or
+    2), writes only text UTF-8 can hold, and never raises."""
+    good = pr(2, day(2)) if which == "ledger" else {"date": "2026-02-01", "change": "lesson-y"}
+    ledger = write_ledger(tmp_path / "ledger.jsonl", [pr(1, day(1))])
+    changes = write_changes(tmp_path / "changes.jsonl", [(CHANGE, "lesson-x")])
+    path = {"ledger": ledger, "changes": changes}[which]
+    first, crashed = path.read_text(encoding="utf-8"), []
+    for field in good:
+        for value in HOSTILE:
+            if isinstance(value, str) and value.startswith("nested "):
+                depth = int(value.split()[1])
+                line = json.dumps(dict(good, **{field: "@"})).replace(
+                    '"@"', "[" * depth + "]" * depth)
+            elif isinstance(value, str) and len(value) >= 100000:
+                line = value  # the whole line
+            else:
+                line = json.dumps(dict(good, **{field: value}))
+            path.write_text(first + line + "\n", encoding="utf-8")
+            try:
+                code = ratchet.main([str(ledger), str(changes), "--as-of", AS_OF.isoformat()])
+                capsys.readouterr().out.encode("utf-8")
+            except Exception as err:  # noqa: BLE001  any exception is the bug
+                capsys.readouterr()
+                crashed.append((field, str(value)[:12], type(err).__name__))
+            else:
+                assert code in (0, 2)
+    assert crashed == []
 
 
 @pytest.mark.parametrize("text, message", [
