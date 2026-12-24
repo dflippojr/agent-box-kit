@@ -82,7 +82,8 @@ owner's live data or a real repo. `tasksets/agent-ready.json` is a worked exampl
   `pattern`), `output_contains`, `output_not_contains` (the final reply), `command_run`
   (a regex matching a shell command that ran, even if it failed; a refused request does not
   count), `command_not_run` (fails on any matching request, refused or not), and `exit_zero` (an
-  argv run in the workspace after the session; `{python}` is the running interpreter). Patterns
+  argv run in the workspace after the session; `{python}` is the running interpreter;
+  `timeout`, in whole seconds of at least 1, is 120 unless given). Patterns
   are Python regexes, case-sensitive unless they start with `(?i)`. A check may carry a `name`.
   A file check whose `path` is a link, or sits under one, fails with "is a symlink" and never
   reads the link's target.
