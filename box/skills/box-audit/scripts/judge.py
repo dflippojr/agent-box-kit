@@ -114,11 +114,10 @@ def probe(instructions, command, keep=(), copy=(), timeout=600, work_root=None):
         if not Path(instructions).is_file():
             print("judge: %s not found" % instructions, file=sys.stderr)
             return 2
-        text = Path(instructions).read_text(encoding="utf-8", errors="replace")
+        marks = shingles(Path(instructions).read_text(encoding="utf-8", errors="replace"))
     except OSError as e:  # is_file raises too, before Python 3.14
         print("judge: cannot read %s: %s" % (instructions, e.strerror or e), file=sys.stderr)
         return 2
-    marks = shingles(text)
     if not marks:
         print("judge: %s has too little text to probe with" % instructions, file=sys.stderr)
         return 2
