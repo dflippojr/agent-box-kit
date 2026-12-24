@@ -622,6 +622,30 @@ def test_an_allow_marker_counts_for_its_whole_line(repo):
     assert_both_report(repo, "a.txt:2")
 
 
+MARKER = "# secret-guard: allow test vector"
+
+
+@pytest.mark.parametrize("mode", ["--staged", "--tree"])
+@pytest.mark.parametrize("encoding,strings", [
+    ("ascii", AWS + "\0\0" + MARKER),
+    ("utf-16-le", AWS + "\0" + MARKER),
+], ids=["ascii", "utf-16-le"])
+def test_an_allow_marker_counts_for_every_string_on_its_line(repo, mode, encoding, strings):
+    (repo / "a.bin").write_bytes((strings + "\n").encode(encoding))
+    git(repo, "add", "a.bin")
+    r = scan(repo, mode)
+    assert (r.returncode, r.stdout) == (0, "secret_guard: clean\n"), r
+
+
+@pytest.mark.parametrize("encoding", ["ascii"] + WIDE)
+@pytest.mark.parametrize("end", ["\n", "\r"])
+def test_an_allow_marker_ends_with_its_line(repo, encoding, end):
+    (repo / "a.bin").write_bytes(
+        ("name\0\0" + MARKER + end + "k = " + AWS + "\0\0").encode(encoding))
+    git(repo, "add", "a.bin")
+    assert_both_report(repo, "a.bin:%d" % (2 if end == "\n" else 1))
+
+
 def findings_in(guard, raw, piece, overlap, monkeypatch, patterns=()):
     monkeypatch.setattr(guard, "PIECE", piece, raising=False)
     monkeypatch.setattr(guard, "OVERLAP", overlap, raising=False)
