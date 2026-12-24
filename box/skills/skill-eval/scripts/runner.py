@@ -1064,6 +1064,12 @@ def scrub(text, root):
     return text
 
 
+def agent_command(profile, env):
+    """The path of the profile's command on the PATH in `env`, or None. The isolated environment
+    keeps the harness's PATH, so skill_eval.py asks with os.environ before any session."""
+    return shutil.which(profile["command"][0], path=env.get("PATH"))
+
+
 def folders_failed(record, checks, why, infra):
     """The record of a session whose workspace is not read: every check fails (or, when the
     workspace could not be checked, is undecided), nothing in it is shown, and the error says
@@ -1081,9 +1087,10 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
     run's harness_limits(), read before its first session (default: read now). A limit found
     lower than it before the agent starts was lowered while no session ran: a lowered soft limit
     is put back and the session runs; a lowered hard limit, or a lowered limit with the setup
-    failing, gives not_started(), never infra."""
+    failing, gives not_started(), never infra. "cost_usd" is 0 until the agent has started; from
+    then on it is what the session reports, None when that cannot be read (charged at the cap)."""
     files = files or {}
-    record = {"exit": None, "timed_out": False, "seconds": 0.0, "cost_usd": None, "result": None,
+    record = {"exit": None, "timed_out": False, "seconds": 0.0, "cost_usd": 0.0, "result": None,
               "commands": [], "skill_used": None, "files": {}, "deleted": [], "diffs": {},
               "checks": [], "error": None, "infra": False}
     limits = harness_limits() if baseline is None else baseline
@@ -1131,7 +1138,7 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
             else:
                 env, copied = iso.copy_home(anchored, copy, keep, real_home)
             argv = argv_for(profile, model, budget, allow)
-            exe = shutil.which(argv[0], path=env.get("PATH"))
+            exe = agent_command(profile, env)
             if not exe:
                 record["error"], record["infra"] = "command not found: %s" % argv[0], True
                 return record
@@ -1163,8 +1170,9 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
                 proc = subprocess.Popen([exe] + argv[1:], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         cwd=str(work), env=env, start_new_session=True)
-            except OSError as e:  # only the start itself is the harness's
+            except (OSError, ValueError) as e:  # only the start itself is the harness's
                 return could_not_start(e)
+            record["cost_usd"] = None  # it started: what it spent is unknown until it is read
             try:
                 try:
                     stdout, stderr = proc.communicate(prompt.encode("utf-8"), timeout=timeout)

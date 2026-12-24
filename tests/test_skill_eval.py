@@ -532,6 +532,10 @@ def test_a_session_with_no_readable_cost_is_charged_its_cap(env, monkeypatch):
     code, out = run_eval(env, env["a"], "--keep-env", "FAKE_NO_COST", "--no-judge",
                          "--no-trigger", "--repeats", "1", "--run-budget-usd", "0.10",
                          "--max-cost-usd", "0.35")
+    if not runner.handles_ok():  # Windows: no session starts, so none is charged
+        assert code == 1
+        assert len((out / "runs.jsonl").read_text().splitlines()) == 10
+        return
     assert code == 3
     assert len((out / "runs.jsonl").read_text().splitlines()) == 3
     assert "3 sessions reported no cost; each is counted at its cap." in (
@@ -861,6 +865,13 @@ def test_concurrent_reservations_never_pass_the_cap(env, monkeypatch):
     code, out = run_eval(env, env["a"], "--keep-env", "FAKE_COST", "--jobs", "4", "--no-judge",
                          "--no-trigger", "--repeats", "1", "--run-budget-usd", "0.05",
                          "--max-cost-usd", "0.10")
+    if not runner.handles_ok():
+        # Windows: no session starts, so none is charged. Each still holds its cap while it is
+        # set up, so four at once may or may not reach the run's cap.
+        assert code in (1, 3)
+        rows = [json.loads(line) for line in (out / "runs.jsonl").read_text().splitlines()]
+        assert rows and {r["cost_usd"] for r in rows} == {0}
+        return
     assert code == 3
     assert len((out / "runs.jsonl").read_text().splitlines()) == 2
     assert "2 sessions reported no cost; each is counted at its cap." in (
