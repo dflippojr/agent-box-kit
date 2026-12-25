@@ -76,6 +76,8 @@ def test_the_kits_own_templates_prove_their_gates(tmp_path, base):
     [("branches: [main]", "branches:\n      - main")], [("branches: [main]", "")],
     [("cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
       "cancel-in-progress: false  # never")],
+    [("cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+      "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}")],
     [("  pull_request:\n", "  pull_request:\n  workflow_dispatch:\n")],
     [("jobs:", "jobs:\n  other:\n    needs: gate\n    continue-on-error: true\n"
       "    runs-on: [self-hosted, big]\n    steps:\n      - run: echo other\n"
@@ -149,6 +151,8 @@ SETTINGS = [
      "`concurrency` on its job"),
     (CANCEL, "cancel-in-progress: true # save time", "`concurrency` on the workflow"),
     (CANCEL, "cancel-in-progress: ${{ true }}", "`concurrency` on the workflow"),
+    (CANCEL, "cancel-in-progress: ${{ github.ref != 'refs/heads/dev' }}",
+     "`concurrency` on the workflow"),
     ("concurrency:\n%s\n  %s" % (GROUP, CANCEL),
      "concurrency: {group: x, cancel-in-progress: true}",
      "`concurrency: {group: x, cancel-in-progress: true}` on the workflow"),
