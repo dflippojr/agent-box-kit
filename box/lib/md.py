@@ -116,10 +116,12 @@ def is_comment(line):
 
 def odd_start(line, fenced, comment):
     """Whether a block that lines() does not know may start here: at a fence in a list item, a
-    quote or a comment, or indented; or at HTML other than a comment, outside a fence."""
-    start = line.lstrip(MARKERS)
+    quote or a comment, indented, or with whitespace other than spaces and tabs; or at HTML other
+    than a comment, outside a fence."""
+    start = re.sub(r"[^\S \t]", " ", line).lstrip(MARKERS)  # so it differs from such a line
     if start.startswith(("```", "~~~")):
         return comment or start != line
+    start = line.lstrip(MARKERS)
     return not (fenced or comment or start.startswith("<!--")) and bool(HTML.match(start))
 
 

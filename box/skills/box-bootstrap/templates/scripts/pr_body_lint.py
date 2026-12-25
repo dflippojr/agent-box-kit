@@ -5,20 +5,23 @@ Usage:
   python scripts/pr_body_lint.py FILE     Read the description from FILE, or stdin for `-`.
 
 The description passes when it has, outside HTML comments, with no `<placeholder>` left in
-these parts (a link in <>, a common HTML tag such as <br>, and code in backticks are not one):
+these parts (a link in <>, a common HTML tag such as <br>, and code in backticks or in a fenced
+block are not one):
   - a `## Proof` section holding a table with at least one row: criterion, how verified,
-    evidence, each filled in;
+    evidence, each filled in (a table in a fenced block is code, not proof);
   - a `### Not verified` section that is not empty (say what you did not check and why);
   - a `### Gate changes` section that is not empty (`none` when there are none);
     a closing-reference line inside either section does not count as its content;
   - a closing reference: a line starting `Closes`, `Fixes` or `Resolves` and naming the issue
-    (`#12`, `owner/repo#12`, `PROJ-12` or the issue's URL).
+    (`#12`, `owner/repo#12`, `PROJ-12` or the issue's URL). An HTML tag is no reference; what
+    follows the reference on its line is not looked at.
 
 A `<!--` that is not closed on its own line hides the rest, also where a host may show it, but for
 two cases that are certain. It starts at column 0 and a later line closes it: a comment over
 several lines. Or it is code: in a fence at column 0, or in a code span on one line, with no tag
 or leftover backtick before it. Neither is certain after a line that starts with a tag, or after a
-fence elsewhere (indented, or in a list item, a quote or a comment).
+fence elsewhere (indented, or in a list item, a quote or a comment) or with whitespace on its line
+other than spaces and tabs.
 
 Exit codes: 0 the description passes; 1 it does not (a verdict; each problem is printed);
 2 usage error, or FILE unreadable.
@@ -44,19 +47,26 @@ MARKERS = " \t>-*+.)0123456789"
 HTML = re.compile(r"<(?!!--)(?:[!?]|/?[A-Za-z][A-Za-z0-9-]*(?:[ \t/>]|$))")
 
 
+def fenced(text):
+    """(line, whether it opens, closes or is in a fenced code block) for each line."""
+    fence = ""  # the run that opened the block this line is in
+    for line in text.split("\n"):
+        before = fence
+        m = FENCE.match(line)
+        if m and fence:
+            if not m.group(1) and m.group(2).startswith(fence) and not m.group(3).strip(" \t"):
+                fence = ""
+        elif m and not (m.group(2)[0] == "`" and "`" in m.group(3)):
+            fence = m.group(2)
+        yield line, bool(before or fence)
+
+
 def section(text, heading):
     """The text under a heading, up to the next heading of the same or a higher level. A line in
     a fenced code block is no heading."""
     higher = re.compile(r"#{1,%d} " % (len(heading) - len(heading.lstrip("#"))))
-    found, fence = None, ""  # fence: the run that opened the block this line is in
-    for line in text.split("\n"):
-        in_code = bool(fence)
-        m = FENCE.match(line)
-        if m and fence:
-            if not m.group(1) and m.group(2).startswith(fence) and not m.group(3).strip():
-                fence = ""
-        elif m and not (m.group(2)[0] == "`" and "`" in m.group(3)):
-            fence = m.group(2)
+    found = None
+    for line, in_code in fenced(text):
         if found is None:
             if not in_code and line.rstrip().lower() == heading.lower():
                 found = []
@@ -68,10 +78,11 @@ def section(text, heading):
 
 
 def table_rows(text):
-    """Data rows of the first markdown table in text, each as a list of cell strings."""
+    """Data rows of the first markdown table in text, each as a list of cell strings. A line in a
+    fenced code block is no row, and ends a table."""
     rows = []
-    for line in text.splitlines():
-        if line.strip().startswith("|"):
+    for line, in_code in fenced(text):
+        if not in_code and line.strip().startswith("|"):
             rows.append(line.strip())
         elif rows:
             break
@@ -120,12 +131,14 @@ def is_comment(line):
 
 def fence_after(line, fence, comment):
     """The code fence that is open after this line ("" for none), or None when that is not certain:
-    at a fence in a list item, a quote or a comment, or indented; or at HTML other than a comment,
-    outside a fence. `fence` is the one open before the line."""
-    start = line.lstrip(MARKERS)
+    at a fence in a list item, a quote or a comment, indented, or with whitespace other than spaces
+    and tabs; or at HTML other than a comment, outside a fence. `fence` is the one open before the
+    line."""
+    start = re.sub(r"[^\S \t]", " ", line).lstrip(MARKERS)  # so it differs from such a line
     run = re.match(r"(?:`{3,}|~{3,})?", start).group()
     if not run:
-        return None if not (fence or comment) and HTML.match(start) else fence
+        html = not (fence or comment) and HTML.match(line.lstrip(MARKERS))
+        return None if html else fence
     rest = start[len(run):]
     if comment or start != line or not fence and run[0] == "`" and "`" in rest:
         return None
@@ -206,9 +219,9 @@ def problems(body):
         elif not "".join(l for l in part.splitlines() if not CLOSING.match(l)).strip():
             found.append("`%s` is empty" % heading)
         else:
-            checked.append(part)
-    closing = [m.group(0) for m in CLOSING.finditer(text)]
-    if not closing:
+            checked += [line for line, in_code in fenced(part) if not in_code]
+    closing = [m.group(2) for m in CLOSING.finditer(text)]
+    if not any("<" not in ref or re.match("<https?:", ref, re.I) for ref in closing):
         found.append("no closing reference (`Closes ISSUE`)")
     filled = "\n".join(map(without_code, "\n".join(checked + closing).split("\n")))
     for left in sorted(p for p in set(PLACEHOLDER.findall(filled)) if not MARKUP.fullmatch(p)):

@@ -114,7 +114,7 @@ def sweep(work_root, max_age, protect=None, prefix="box-audit-judge-"):
 
 def unsafe_root(root):
     """Why `root` cannot hold the judge's working directory, or None."""
-    root = Path(root).resolve()
+    root = paths.resolve(root)
     if not root.is_dir():
         return "%s is not a directory" % root
     home = Path.home().resolve()
@@ -318,19 +318,21 @@ def cut_off(code, left, live):
 
 
 def broken(data, was, cut):
-    """Why `data` cannot take the place of the login `was`, or None. Half a JSON file is not JSON;
-    of any other format nothing can be said when the session was cut_off() (`cut`)."""
+    """Why `data` cannot take the place of the login `was`, or None. Half of a JSON object, array or
+    string is not JSON; of anything else, a number say, nothing can be said when the session was
+    cut_off() (`cut`)."""
     if not data.strip():
         return "the session left it empty"
     try:
-        json.loads(was)
+        old = json.loads(was)
     except (ValueError, RecursionError):
         return HALF if cut else None
     try:
-        json.loads(data)
+        new = json.loads(data)
     except (ValueError, RecursionError):
         return "it is no longer valid JSON"
-    return None
+    closed = all(isinstance(value, (dict, list, str)) for value in (old, new))
+    return HALF if cut and not closed else None
 
 
 def write_back(original, copy, before, home, real_home, cut=False):

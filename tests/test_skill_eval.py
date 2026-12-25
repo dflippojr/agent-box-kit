@@ -903,3 +903,23 @@ def test_seeded_rng_is_python_version_stable():
     # The blind order is reproducible from the recorded seed only if random.Random(seed).random()
     # is the same on every supported Python; it has been since 3.2.
     assert round(random.Random(7).random(), 6) == 0.323833
+
+
+def test_a_profile_nested_too_deeply_is_a_problem(tmp_path):
+    (tmp_path / "deep.json").write_text("[" * 200000)
+    profile, problems = runner.load_profile(tmp_path / "deep.json")
+    assert profile is None and len(problems) == 1 and "deep.json: " in problems[0]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("option", ["--out", "--work-root"])
+def test_a_loop_of_links_is_a_usage_error(env, capsys, option):
+    """Exit 1 would be a verdict. Before Python 3.13 resolving a loop raises RuntimeError."""
+    loop, pool = env["tmp"] / "loop", env["tmp"] / "pool"
+    loop.symlink_to(pool)
+    pool.symlink_to(loop)
+    given = {"--out": str(env["tmp"] / "out"), option: str(loop)}
+    code = skill_eval.main(["run", "--tasks", str(env["tasks"]), "--a", str(env["a"]), "--b",
+                            str(env["a"]), "--profile", str(env["profile"])]
+                           + [part for pair in given.items() for part in pair])
+    assert code == 2 and str(loop) in capsys.readouterr().err

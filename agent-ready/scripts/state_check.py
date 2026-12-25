@@ -60,7 +60,7 @@ def load(path):
         return json.loads(Path(path).read_text(encoding="utf-8")), None
     except OSError as exc:
         return None, "cannot read file: %s" % exc
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return None, "not valid JSON: %s" % exc
 
 
