@@ -375,6 +375,192 @@ def test_the_neutral_variant_on_the_shapes_it_differs_on(tmp_path):
     assert state(repo) == before
 
 
+@pytest.mark.parametrize("edit", [
+    lambda t: t.replace("run: python scripts/check.py", "run: true # python scripts/check.py"),
+    lambda t: t.replace("    runs-on:", "    if: false\n    runs-on:"),
+], ids=["comment", "disabled"])
+def test_a_gate_workflow_that_never_runs_the_gate_is_missing(tmp_path, edit):
+    repo = make("python", tmp_path)
+    assert bootstrap(repo).returncode == 0
+    gate = repo / ".github/workflows/gate.yml"
+    text = gate.read_text(encoding="utf-8")
+    shapes.put(repo, {".github/workflows/gate.yml": edit(text)})
+    assert gate.read_text(encoding="utf-8") != text
+    shapes.commit(repo, "Edit the gate")
+    result = bootstrap(repo)
+    assert result.returncode == 1 and "BOOTSTRAP_INCOMPLETE: gate\n" in result.stdout
+    assert "may not run" not in result.stdout
+
+
+@pytest.mark.parametrize("edit", [
+    lambda t: t.replace("run: python scripts/check.py", "run: false && python scripts/check.py"),
+    lambda t: t.replace("    runs-on:", "    if: github.actor == 'x'\n    runs-on:"),
+    lambda t: t.replace("run: python scripts/check.py", "run: |\n          cat <<'EOF' > notes\n"
+                        "            EOF\n          python scripts/check.py\n          EOF"),
+], ids=["and", "condition", "text"])
+def test_a_gate_that_may_not_run_is_no_proof_and_bootstrap_says_where_it_is(tmp_path, edit):
+    repo = make("python", tmp_path)
+    assert bootstrap(repo).returncode == 0
+    text = edit((repo / ".github/workflows/gate.yml").read_text(encoding="utf-8"))
+    shapes.put(repo, {".github/workflows/gate.yml": text})
+    shapes.commit(repo, "Edit the gate")
+    result = bootstrap(repo)
+    assert result.returncode == 1 and "BOOTSTRAP_INCOMPLETE: gate\n" in result.stdout
+    line = [n for n, held in enumerate(text.splitlines(), 1) if "scripts/check.py" in held and
+            not held.lstrip().startswith("#")][-1]
+    assert "found, but it may not run: .github/workflows/gate.yml:%d" % line in result.stdout
+
+
+@pytest.mark.parametrize("runner", ["windows-latest", "self-hosted", "${{ matrix.os }}"])
+def test_bootstrap_names_the_fix_for_a_gate_whose_shell_is_not_known(tmp_path, runner):
+    repo = make("python", tmp_path)
+    assert bootstrap(repo).returncode == 0
+    path = ".github/workflows/gate.yml"
+    text = (repo / path).read_text(encoding="utf-8").replace("ubuntu-latest", runner)
+    shapes.put(repo, {path: text})
+    shapes.commit(repo, "Another runner")
+    result = bootstrap(repo)
+    assert result.returncode == 1 and "BOOTSTRAP_INCOMPLETE: gate\n" in result.stdout
+    assert "(shell not known to be bash or sh; a bash script needs `shell: bash`)" in result.stdout
+    gate = "run: python scripts/check.py"
+    shapes.put(repo, {path: text.replace(gate, gate + "\n        shell: bash")})
+    shapes.commit(repo, "Name the shell")
+    fixed = bootstrap(repo)
+    assert fixed.returncode == 0, fixed.stdout
+
+
+@pytest.mark.parametrize("text", [
+    "# python scripts/check.py\nprint('ready')\n",
+    "print('ready')  # python scripts/check.py\n",
+    "print('# a')  # python scripts/check.py\n",
+    "\"Runs scripts/check.py.\"\n",
+], ids=["line", "trailing", "after-a-string", "docstring"])
+def test_a_ready_script_that_only_mentions_the_gate_in_a_comment_does_not_run_it(tmp_path, text):
+    repo = make("python", tmp_path)
+    shapes.put(repo, {"scripts/ready.py": text})
+    shapes.commit(repo, "Own ready script")
+    result = script(BOOTSTRAP, repo, "--profile", "corporate")
+    assert result.returncode == 1 and "no ready script runs scripts/check.py" in result.stdout
+
+
+@pytest.mark.parametrize("name, text, holds", [
+    ("ready.py", "run('# a', 'scripts/check.py')  # b\n", True),
+    ("ready.py", "run(HERE / 'check.py')\n", True),
+    ("ready.py", "run(HERE / 'precheck.py')\n", False),
+    ("ready", "#!/usr/bin/env python3\nrun('# a', 'scripts/check.py')\n", True),
+    ("ready.py", "run('scripts/check.py'\n", None),
+    ("ready.py", "def f():\n    'scripts/check.py'\n", False),
+    ("ready.sh", "echo a#b; python scripts/check.py # b\n", True),
+    ("ready", "#!/bin/sh\npython scripts/check.py\n", True),
+    ("ready.sh", "# python scripts/check.py\necho ready\n", False),
+    ("ready.sh", "echo ready # python scripts/check.py\n", False),
+    ("ready.sh", "echo ready;# python scripts/check.py\n", False),
+    ("ready", "python scripts/check.py\n", None),
+    ("ready", "#!/usr/bin/env node\nrun('scripts/check.py')\n", None),
+    ("ready.mjs", "// run scripts/check.py\n", None),
+    ("ready.cmd", "REM scripts/check.py\n", None),
+    ("ready.ps1", "<#\nscripts/check.py\n#>\n", None),
+])
+def test_what_a_ready_script_holds_besides_comments(name, text, holds):
+    code = bootstrap_script.ready_code("scripts/" + name, text)
+    assert code is None if holds is None else \
+        bootstrap_script.names(code, "scripts/check.py") == holds
+
+
+@pytest.mark.parametrize("error", [MemoryError, RecursionError, SyntaxError, ValueError])
+def test_a_ready_script_that_python_cannot_parse_is_not_read(monkeypatch, error):
+    def parse(_):
+        raise error("too deep")
+    monkeypatch.setattr(bootstrap_script.ast, "parse", parse)
+    assert bootstrap_script.ready_code("scripts/ready.py", "run('scripts/check.py')\n") is None
+
+
+def test_an_audit_that_does_not_end_is_no_evidence(tmp_path, monkeypatch, capsys):
+    repo = make("python", tmp_path)
+    before = state(repo)
+    slow = tmp_path / "slow.py"
+    slow.write_text("import time\ntime.sleep(600)\n", encoding="utf-8")
+    monkeypatch.setattr(bootstrap_script, "COLLECT", slow)
+    monkeypatch.setattr(bootstrap_script, "COLLECT_SECONDS", 1)
+    assert bootstrap_script.main([str(repo), "--profile", "home"]) == 3
+    said = capsys.readouterr()
+    assert "did not end within 1 seconds" in said.err and "count as not read" in said.err
+    assert "[x]" not in said.out and state(repo) == before
+
+
+def test_a_ready_script_of_another_type_is_no_proof_and_bootstrap_says_so(tmp_path):
+    repo = make("python", tmp_path)
+    shapes.put(repo, {"scripts/ready.py": "print('ready')\n",
+                      "scripts/ready.mjs": "// run scripts/check.py\n"})
+    shapes.commit(repo, "Own ready scripts")
+    result = script(BOOTSTRAP, repo, "--profile", "corporate")
+    assert result.returncode == 1
+    assert "no ready script runs scripts/check.py; not read: scripts/ready.mjs" in result.stdout
+
+
+ODD = "dev$(id);`id`'x"
+
+
+def printed(text):
+    """The git commands in backticks, as a shell would split them. The odd name holds backticks
+    itself, so a command ends at a backtick before a comma, a full stop, a line's end or `;`."""
+    return [shlex.split(c) for c in re.findall(r"`(git .+?)`(?=, then|$|;? )", text, re.M)]
+
+
+def test_printed_commands_quote_the_names_in_them(tmp_path):
+    origin = shapes.init(tmp_path / "origin", shapes.PY, ODD)
+    shapes.git(tmp_path, "clone", "-q", str(origin), "copy")
+    repo = tmp_path / "copy"
+    shapes.git(repo, "switch", "-q", "-c", "side")
+    shapes.git(repo, "branch", "-q", "-D", ODD)
+    refused = bootstrap(repo)
+    assert refused.returncode == 2, refused.stdout
+    assert printed(refused.stderr) == [["git", "branch", ODD, "origin/" + ODD]]
+    shapes.git(repo, *printed(refused.stderr)[0][1:])
+
+    shapes.git(repo, "switch", "-q", ODD)
+    before = state(repo)
+    first = bootstrap(repo)
+    assert first.returncode == 0, first.stdout + first.stderr
+    commands = printed(first.stdout)
+    assert commands == [["git", "switch", ODD], ["git", "branch", "-D", "box-bootstrap"]]
+    for command in commands:
+        shapes.git(repo, *command[1:])
+    assert state(repo) == before
+
+
+def test_branch_names_to_choose_from_are_quoted(tmp_path):
+    repo = shapes.init(tmp_path / "r", shapes.PY, ODD)
+    shapes.git(repo, "branch", "next")
+    for args in ((), ("--base", "nope")):
+        result = bootstrap(repo, *args)
+        assert result.returncode == 2 and "--base" in result.stderr
+        assert shlex.quote(ODD) in result.stderr, result.stderr
+
+
+def test_gits_own_reason_is_shown_when_it_refuses_the_folder(tmp_path, monkeypatch, capsys):
+    """git refuses a checkout another user owns; its own test switch stands in for that user."""
+    repo = make("python", tmp_path)
+    with open(str(tmp_path / "home" / ".gitconfig"), "a") as f:
+        f.write("[safe]\n\tdirectory =\n")  # empty: forget what the host's own config allows
+    for module in (bootstrap_script, collect):
+        def owned_by_another(*args, real=module.git_env, **kw):
+            return dict(real(*args, **kw), GIT_TEST_ASSUME_DIFFERENT_OWNER="1")
+        monkeypatch.setattr(module, "git_env", owned_by_another)
+    for main, args in ((bootstrap_script.main, ["--profile", "home"]),
+                       (collect.main, ["--no-remote"]),
+                       (audit_script.main, ["--no-remote", "--bundle-only", str(tmp_path / "b")])):
+        assert main([str(repo)] + args) == 2
+        assert "dubious ownership" in capsys.readouterr().err
+
+
+def test_a_folder_below_the_top_is_told_where_the_top_is(tmp_path):
+    repo = make("python", tmp_path)
+    result = bootstrap(repo / "tests")
+    assert result.returncode == 2
+    assert "not the top of a git checkout; the top is %s" % repo.resolve() in result.stderr
+
+
 def test_there_are_twenty_shapes_and_the_script_makes_them(tmp_path):
     assert len(shapes.SHAPES) >= 20
     p = script(Path(shapes.__file__), tmp_path / "all")

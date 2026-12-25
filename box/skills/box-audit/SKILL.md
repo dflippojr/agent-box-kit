@@ -155,8 +155,18 @@ evidence as partial at best.
   collector counts them. The same goes for submodules and for tracked files that are not on disk.
 - Tests, oracles and AGENTS.md files under `vendor/`, `third_party/` or `node_modules/` belong to
   another project and are not counted.
-- Workflows are read line by line, not by a YAML parser: anchors, aliases and multi-line flow
-  collections are not followed.
+- Workflows are read line by line, not by a YAML parser. Read are block mappings and sequences whose
+  values are plain, block scalars, or quoted and closed on their line. Any other form (`{...}` or
+  `[...]` where a job, a step or a shell belongs, a value over several lines, an anchor, an alias)
+  is listed as "may not run", and nothing around it counts as disabled or as surely running.
+- A workflow command is left out only if it is a plain comment without `${{ }}`, or its job or step
+  has an `if` that is just `false`; those jobs and steps are listed as disabled. Whatever is not
+  certain (another `if`, here-document text, a quote left open, a line after a branch or an `exit`,
+  a line with `${{ }}` and what follows it in its step) is listed as "may not run". Only a command
+  that surely runs is proof for box-bootstrap that a gate runs.
+- Only bash and sh are understood: set by name, or the own shell of GitHub's `ubuntu-*` and
+  `macos-*` runners. For any other shell or runner (PowerShell, Windows, a label of your own, a
+  runner from a matrix) every line is listed whole as "may not run"; `shell: bash` settles it.
 - Git sees none of the caller's `GIT_*` variables, so a `safe.directory` set only in a file
   named by `GIT_CONFIG_GLOBAL` does not apply; git then reads the default global config.
 - Judge isolation covers startup context, not the filesystem: the judge could still read a path

@@ -58,6 +58,7 @@ from pathlib import Path  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lib"))
 
 import argparse  # noqa: E402
+import ast  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
@@ -76,6 +77,7 @@ BOX = SKILL.parent.parent
 # box-audit's collectors, run as a script (python -B, JSON on stdout) as the owner runs them: the
 # evidence is the auditor's own, and nothing of box-audit is imported.
 COLLECT = BOX / "skills" / "box-audit" / "scripts" / "collect.py"
+COLLECT_SECONDS = 600
 
 SUPPORTED = ["python"]
 STACK_MARKERS = {
@@ -110,12 +112,17 @@ class Failure(Exception):
 
 # ----- git ----------------------------------------------------------------------------------
 
-def git(repo, *args, check=True):
+def run_git(repo, *args):
     try:
-        p = subprocess.run(["git", "-C", str(repo)] + list(args), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", env=git_env(keep=IDENTITY))
+        return subprocess.run(["git", "-C", str(repo)] + list(args), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              env=git_env(keep=IDENTITY))
     except OSError as exc:
         raise Failure(3, "cannot run git: %s" % exc)
+
+
+def git(repo, *args, check=True):
+    p = run_git(repo, *args)
     if check and p.returncode != 0:
         # Not every argument: a round's file list would bury git's reason.
         raise Failure(3, "git %s failed: %s" % (args[0], p.stderr.strip()))
@@ -128,10 +135,17 @@ def tracked_changes(repo):
             .splitlines() if l.strip()]
 
 
-def checkout_root(repo):
-    """The top of the checkout holding repo, resolved, or None outside one."""
-    top = git(repo, "rev-parse", "--show-toplevel", check=False)
-    return Path(top).resolve() if top else None
+def check_top(repo, given):
+    """Refuse a folder that is not the top of a checkout, with git's own reason if git finds none:
+    it also refuses a checkout that another user owns."""
+    p = run_git(repo, "rev-parse", "--show-toplevel")
+    top = p.stdout.rstrip("\n")
+    if p.returncode or not top:
+        raise Failure(2, "cannot use %s as a git checkout; git says: %s" % (
+            given, p.stderr.strip()))
+    if Path(top).resolve() != repo:
+        raise Failure(2, "%s is not the top of a git checkout; the top is %s" % (
+            given, Path(top).resolve()))
 
 
 def tracked_files(repo):
@@ -158,9 +172,13 @@ def evidence(repo):
     """box-audit's collector evidence for REPO, with no host."""
     try:
         p = subprocess.run([sys.executable, "-B", str(COLLECT), str(repo), "--no-remote"],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=COLLECT_SECONDS)
     except OSError as exc:
         raise Failure(3, "cannot run box-audit's collect.py: %s" % exc)
+    except subprocess.TimeoutExpired:
+        raise Failure(3, "box-audit's collect.py did not end within %d seconds: the files of %s "
+                         "count as not read, and nothing is proven" % (COLLECT_SECONDS, repo))
     try:
         found = json.loads(p.stdout) if p.returncode == 0 else None
     except ValueError:
@@ -220,6 +238,11 @@ def resolve_profile(repo, arg):
     return profiles.load_profile(chosen), False
 
 
+def pasted(names):
+    """Names as a shell reads them back: a branch may be called `a;b` or hold `$(...)`."""
+    return [shlex.quote(name) for name in names]
+
+
 def resolve_base(repo, arg, branch):
     """The default branch's name: --base, or the auditor's guess unless that only follows HEAD,
     which says nothing when there are several branches. Always a local branch: its name goes into
@@ -234,14 +257,14 @@ def resolve_base(repo, arg, branch):
             others = [b for b in local if b != branch]
             if len(others) > 1:
                 raise Failure(2, "cannot tell which branch is the default (%s); pass --base"
-                              % ", ".join(others[:8]))
+                              % ", ".join(pasted(others[:8])))
             base = others[0] if others else base
     if base not in local:
         remote = git(repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/%s" % base,
                      check=False)
         raise Failure(2, "default branch %r is not a local branch; %s" % (
-            base, "create it with `git branch %s origin/%s`" % (base, base) if remote else
-            "pass --base with one of: %s" % ", ".join(local[:8])))
+            base, "create it with `git branch %s %s`" % tuple(pasted([base, "origin/" + base]))
+            if remote else "pass --base with one of: %s" % ", ".join(pasted(local[:8]))))
     return base
 
 
@@ -329,22 +352,59 @@ def values(profile, base, project, pr_template):
 
 # ----- what the collectors find -------------------------------------------------------------
 
+def ready_code(rel, text):
+    """What a ready script holds besides comments: the texts in a Python file that are more than
+    a docstring, or the lines of a shell script. None, not read, for a file of another type, by its
+    suffix or, without one, its first line, and for one that Python cannot parse."""
+    kind = re.match(r"#!.*\b(python|(?:ba|da|z|k)?sh\b)", text) if "." not in rel.rsplit(
+        "/", 1)[-1] else None
+    if rel.endswith(".py") or kind and kind.group(1) == "python":
+        try:
+            nodes = list(ast.walk(ast.parse(text)))
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return None
+        alone = {id(node.value) for node in nodes if isinstance(node, ast.Expr)}
+        return [node.value for node in nodes if isinstance(node, ast.Constant) and
+                isinstance(node.value, str) and id(node) not in alone]
+    if rel.endswith(".sh") or kind:
+        return re.sub(r"(^|[ \t;&|()<>])#.*", "", text, flags=re.M).split("\n")
+    return None
+
+
+def names(code, script):
+    """Whether a text is or holds the script's path, or is its file name, as in `HERE / name`."""
+    return any(script in held or held == script.rsplit("/", 1)[-1] for held in code)
+
+
 def present(repo, profile, evidence):
-    """Map item key to (present?, reason), from box-audit's collector evidence."""
+    """Map item key to (present?, reason), from box-audit's collector evidence. A command that
+    may not run is no proof; the reason says where it is."""
     by_name = dict((c["name"], c) for c in evidence["collectors"])
     ci, proof = by_name["ci_config"]["data"], by_name["proof_rules"]["data"]
     workflows = ci["workflows"]
-    ready_text = "\n".join(read(repo, f) or ""
-                           for f in by_name["protection"]["data"]["ready_scripts"])
+    ready = {f: ready_code(f, read(repo, f) or "")
+             for f in by_name["protection"]["data"]["ready_scripts"]}
+    ready_text = [held for code in ready.values() for held in code or []]
+    unread = ", ".join(sorted(f for f, code in ready.items() if code is None))
+    unread = "; not read: %s" % unread if unread else ""
+
+    def lines(script, unclear):
+        return [(wf, n) for wf, facts in sorted(workflows.items()) for n, _, cmd in facts["runs"]
+                if script in cmd and (n in facts["unclear"]) == unclear]
 
     def running(script):
-        return [wf for wf, facts in sorted(workflows.items())
-                if any(script in cmd for _, _, cmd in facts["runs"])]
+        return sorted({wf for wf, _ in lines(script, False)})
+
+    def but(script):
+        found = ["%s:%d%s" % (wf, n, " (shell not known to be bash or sh; a bash script needs "
+                              "`shell: bash`)" if n in workflows[wf]["no_shell"] else "")
+                 for wf, n in lines(script, True)]
+        return "; found, but it may not run: %s" % ", ".join(found) if found else ""
 
     def gate_workflow(wf):
         facts = workflows[wf]
         return ("pull_request" in facts["triggers"] and "push" in facts["triggers"] and
-                not any(v.strip().lower() == "true" for _, v in facts["cancel_in_progress"]))
+                not any(v.strip(" \t").lower() == "true" for _, v in facts["cancel_in_progress"]))
 
     gh_gate = variant(profile, "required_checks") == "github"
     gh_checks = variant(profile, "tamper_guard_lint") == "github"
@@ -354,15 +414,16 @@ def present(repo, profile, evidence):
     if gh_gate:
         ok = [wf for wf in running(GATE) if gate_workflow(wf)]
         out["gate"] = (bool(ok), "no workflow runs %s on pull_request and push without "
-                                 "cancelling default-branch runs" % GATE)
+                                 "cancelling default-branch runs%s" % (GATE, but(GATE)))
     else:
-        out["gate"] = (GATE in ready_text, "no ready script runs %s" % GATE)
+        out["gate"] = (names(ready_text, GATE), "no ready script runs %s%s" % (GATE, unread))
     for key, script in (("tamper_guard", "scripts/tamper_guard.py"),
                         ("pr_body_lint", "scripts/pr_body_lint.py")):
         if gh_checks:
-            out[key] = (bool(running(script)), "no workflow runs %s" % script)
+            out[key] = (bool(running(script)), "no workflow runs %s%s" % (script, but(script)))
         else:
-            out[key] = (script in ready_text, "no ready script runs %s" % script)
+            out[key] = (names(ready_text, script),
+                        "no ready script runs %s%s" % (script, unread))
     out["local_gate"] = (any(target == GATE for _, target in ci["local_gate"]),
                          "box-audit finds no local gate at %s" % GATE)
     out["agents_proof"] = (bool(proof.get("proof_excerpt")) and GATE in agents,
@@ -538,7 +599,7 @@ def commit_round(repo, writes, message):
         for path, old in reversed(before):
             if not put_back(path, old):
                 left.append((REMOVE if old is None else RESTORE).format(
-                    path.relative_to(repo).as_posix()))
+                    shlex.quote(path.relative_to(repo).as_posix())))
         for folder in sorted(made, key=lambda f: len(f.parts), reverse=True):
             try:
                 folder.rmdir()
@@ -632,8 +693,7 @@ def run(args):
     repo = Path(args.repo).resolve()
     if not repo.is_dir():
         raise Failure(2, "%s is not a directory" % args.repo)
-    if checkout_root(repo) != repo:
-        raise Failure(2, "%s is not the top of a git checkout" % args.repo)
+    check_top(repo, args.repo)
     if not 1 <= args.rounds <= MAX_ROUNDS:
         raise Failure(2, "--rounds must be 1 to %d" % MAX_ROUNDS)
     profile = resolve_profile(repo, args.profile)[0]
