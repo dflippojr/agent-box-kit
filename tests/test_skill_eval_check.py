@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from test_skill_eval import (SKILL, env, fake_profile, run_eval, runner,  # noqa: F401
-                             skill_eval, task_set)
+from test_skill_eval import (SKILL, env, fake_profile, needs_handles, run_eval,  # noqa: F401
+                             runner, skill_eval, task_set)
 from test_skill_eval_surrogates import LONE, spots
 
 DEEP = ["[" * 200000, "[" * 200000 + "]" * 200000, '{"a":' * 200000]
@@ -177,3 +177,40 @@ def test_an_event_that_parses_but_is_nested_too_deeply_is_skipped(depth, field):
     result, cost, commands, _ = runner.read_session("\n".join(lines), profile, "s")
     assert (result, cost) == ("done", 0.1)
     assert commands == [{"command": "ls", "status": "no result", "output": ""}]
+
+
+# --- a judge's reply nested too deeply (issue #121) ---------------------------------------------
+
+@pytest.mark.parametrize("reply", ['{"a":' * 1500, '{"a":' * 1500 + "1" + "}" * 1500,
+                                   '{"winner": "X", "reason": %s}' % ("[" * 5000)],
+                         ids=["open", "closed", "in a verdict"])
+def test_a_judge_reply_nested_too_deeply_is_unreadable(reply):
+    assert skill_eval.blind.parse(reply, ["execution"]) is None
+
+
+def test_a_verdict_beside_json_nested_too_deeply_is_read():
+    verdict, deep = '{"winner": "Y", "reason": "r"}', '{"a":' * 1500
+    for reply in (deep + "\n" + verdict, verdict + "\n" + deep):
+        assert skill_eval.blind.parse(reply, ["execution"])["winner"] == "Y"
+
+
+@pytest.mark.parametrize("key", ["winner", "reason"])
+def test_a_verdict_that_parses_but_is_nested_almost_too_deeply_raises_nothing(key):
+    for depth in range(400, 1010, 3):
+        verdict = json.dumps(dict({"winner": "X", "reason": "r"}, **{key: "HERE"}))
+        skill_eval.blind.parse(verdict.replace('"HERE"', "[" * depth + "]" * depth), ["execution"])
+
+
+@needs_handles
+def test_a_run_whose_judge_replies_are_nested_too_deeply_writes_its_report(  # noqa: F811
+        env, capsys, monkeypatch):
+    monkeypatch.setenv("FAKE_JUDGE_DEEP", "1")
+    code, out = run_eval(env, env["a"], "--repeats", "1", "--no-trigger", "--keep-env",
+                         "FAKE_JUDGE_DEEP")
+    assert code == 1 and "Traceback" not in capsys.readouterr().err
+    rows = [json.loads(r) for r in (out / "judgments.jsonl").read_text("utf-8").splitlines()]
+    assert [(r["verdict"], r["error"]) for r in rows] == [
+        (None, "judge exit 0; reply not readable")] * 5
+    got = json.loads((out / "results.json").read_text(encoding="utf-8"))
+    assert got["unread_judgments"] == 5 and got["verdict"] == "inconclusive"
+    assert "**Verdict: inconclusive.**" in (out / "report.md").read_text(encoding="utf-8")
