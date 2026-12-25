@@ -35,6 +35,7 @@ import time
 SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
 LOOK = 1  # seconds between two looks at whether the wait for a process is over
 GRACE = 3  # seconds between SIGTERM and SIGKILL
+PROC = "/proc"
 # glibc opens this library when the first thread ends through pthread_exit, as on Python 3.8, and
 # aborts when it cannot. A session can lower the script's file limit just then, so it is loaded now.
 # Only on Linux, the one platform with glibc.
@@ -58,15 +59,34 @@ def _signal(proc, name):
             proc.kill()
 
 
+def _only_zombies(group):
+    """Whether every process of the group has ended and only waits for a parent that does not reap
+    it. Linux tells in /proc; where nothing can be learned there, the answer is no."""
+    ended = False
+    with contextlib.suppress(OSError):
+        for pid in filter(str.isdigit, os.listdir(PROC)):
+            with contextlib.suppress(OSError):  # it has gone meanwhile
+                with open(os.path.join(PROC, pid, "stat"), "rb") as f:
+                    # What follows the name: state, parent, group and, as the 18th, the number of
+                    # threads. A process whose first thread has ended shows Z while others run.
+                    stat = f.read().rpartition(b")")[2].split()
+                if len(stat) > 17 and int(stat[2]) == group:
+                    if stat[0] not in (b"Z", b"X") or int(stat[17]) > 1:
+                        return False
+                    ended = True
+    return ended
+
+
 def _runs(proc):
     """Whether anything in proc's group is left. A leader that ended is waited for here, so that
-    it does not count."""
+    it does not count, and neither does a zombie."""
     with contextlib.suppress(OSError):
         if proc.poll() is None:
             return True
         if hasattr(os, "killpg"):
             os.killpg(proc.pid, 0)
-            return True
+            # Twice: a process may have started another during the first look, and ended.
+            return not (_only_zombies(proc.pid) and _only_zombies(proc.pid))
     return False
 
 

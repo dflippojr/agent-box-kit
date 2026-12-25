@@ -18,7 +18,8 @@ A `<!--` that is not closed on its own line hides the rest, also where a host ma
 two cases that are certain. It starts at column 0 and a later line closes it: a comment over
 several lines. Or it is code: in a fence at column 0, or in a code span on one line, with no tag
 or leftover backtick before it. Neither is certain after a line that starts with a tag, or after a
-fence elsewhere (indented, or in a list item, a quote or a comment).
+fence elsewhere (indented, or in a list item, a quote or a comment) or with whitespace on its line
+other than spaces and tabs.
 
 Exit codes: 0 the description passes; 1 it does not (a verdict; each problem is printed);
 2 usage error, or FILE unreadable.
@@ -53,7 +54,7 @@ def section(text, heading):
         in_code = bool(fence)
         m = FENCE.match(line)
         if m and fence:
-            if not m.group(1) and m.group(2).startswith(fence) and not m.group(3).strip():
+            if not m.group(1) and m.group(2).startswith(fence) and not m.group(3).strip(" \t"):
                 fence = ""
         elif m and not (m.group(2)[0] == "`" and "`" in m.group(3)):
             fence = m.group(2)
@@ -120,12 +121,14 @@ def is_comment(line):
 
 def fence_after(line, fence, comment):
     """The code fence that is open after this line ("" for none), or None when that is not certain:
-    at a fence in a list item, a quote or a comment, or indented; or at HTML other than a comment,
-    outside a fence. `fence` is the one open before the line."""
-    start = line.lstrip(MARKERS)
+    at a fence in a list item, a quote or a comment, indented, or with whitespace other than spaces
+    and tabs; or at HTML other than a comment, outside a fence. `fence` is the one open before the
+    line."""
+    start = re.sub(r"[^\S \t]", " ", line).lstrip(MARKERS)  # so it differs from such a line
     run = re.match(r"(?:`{3,}|~{3,})?", start).group()
     if not run:
-        return None if not (fence or comment) and HTML.match(start) else fence
+        html = not (fence or comment) and HTML.match(line.lstrip(MARKERS))
+        return None if html else fence
     rest = start[len(run):]
     if comment or start != line or not fence and run[0] == "`" and "`" in rest:
         return None

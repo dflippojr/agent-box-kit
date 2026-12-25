@@ -26,7 +26,7 @@ Usage:
               with the original's file mode, to the path the original resolved to when it was
               copied; if a folder on that path has since become a link, it is not written back, nor
               is an empty copy or a JSON file that is no longer valid JSON. A file in any other
-              format may be half written when the judge was stopped, died of a signal or left a
+              format, or that holds only a JSON number, may be half written when the judge was stopped, died of a signal or left a
               process running: then your file stays, and the new one is kept (mode 600) in
               ~/.local/state/agent-box-kit/kept-logins, one place for each login, which the next
               one replaces. Its path is printed on stderr. When the terminal was closed nobody sees
