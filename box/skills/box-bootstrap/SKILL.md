@@ -106,17 +106,19 @@ collectors, but they prove nothing until a worker fills them in from the code.
 - A gate or a pull request check counts only in a form that is known to protect each change. The
   whole rule is the text of `not_proven()` in `scripts/bootstrap.py`: the events and their
   filters, the settings and variables around the command, and the command itself. All else is "not
-  proven", with the line and the reason. The usual fixes: give `python scripts/check.py` a step of
-  its own, without `needs` or `continue-on-error`; set no `env` around it that is not on the list
-  there; put `${{ github.ref }}` in the name of a `concurrency` group that cancels runs; on a
+  proven" or "may not run", with the line and the reason. The usual fixes: give `python
+  scripts/check.py` a step of its own, without `needs` or `continue-on-error`; set no `env` around
+  it that is not on the list there; put `${{ github.sha }}` in the name of a `concurrency` group,
+  as the kit's `gate.yml` does, so that no newer run replaces one on the default branch; on a
   runner from a matrix, a Windows runner or a self-hosted one, set `shell: bash`; keep `env` and
   `run` of the two checks as the kit's `pr-checks.yml` has them.
-- Of the ready scripts, the kit's own unchanged `ready.py` counts, and a shell script (`.sh`, or
-  no suffix and a shell first line) that has `set -e` and then the script on a line of its own.
-  Add steps to `scripts/check.py`, not to `ready.py`. Files of other types are reported as not
-  read.
-- What a script does, and what the steps before it do (a checkout of another commit, say), is not
-  judged.
+- Of the ready scripts, the kit's own unchanged `scripts/ready.py` counts, and a shell script
+  (`.sh`, or no suffix and a shell first line) that has `set -e` and then the script on a line of
+  its own. Add steps to `scripts/check.py`, not to `ready.py`. Files of other types are reported
+  as not read.
+- Not judged: what a script does, what the steps before it do (a checkout of another commit, say),
+  whether GitHub accepts the workflow in every detail, and other workflow files, whose
+  `concurrency` groups hold for the whole repository.
 - Python only. The gate runs pytest; add lint, type-check or coverage steps to
   `scripts/check.py`, never to the CI config alone.
 - The tamper guard matches file paths and added lines. It flags deleted or skipped tests, added

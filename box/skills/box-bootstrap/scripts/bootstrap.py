@@ -394,9 +394,12 @@ def scalar(text, n, entry=False):
         return re.sub(r"\\(.)", r"\1", held[1:-1]) if held[0] == '"' else held[1:-1]
     flow = LIST.match(text)
     if flow:
-        inside = re.findall("(?:" + IN_QUOTES + r"|[^,\"'])+|(?<=,)(?=,)|^(?=,)", flow.group(1))
-        return [scalar(part.strip(" "), n, True) for part in inside] if flow.group(1).strip(
-            " ") else []
+        held = flow.group(1).strip(" ")
+        if not held:
+            return []
+        inside = re.findall("(?:" + IN_QUOTES + r"|[^,\"'])+|(?<=,)(?=,)|^(?=,)|(?<=,)$",
+                            held[:-1] if held[-1] == "," else held)  # one may stand at the end
+        return [scalar(part.strip(" "), n, True) for part in inside or [""]]
     if MAPPING.match(text):
         return NotKnown(text)
     text = re.sub(COMMENT, "", text)
@@ -533,23 +536,35 @@ def only(held, *keys):
     return isinstance(held, dict) and set(held) <= set(keys)
 
 
-# What differs between a pull request and the default branch in the name of a group.
-OWN_GROUPS = ("github.ref", "github.sha", "github.event.pull_request.number || github.ref",
-              "github.event.pull_request.number || github.sha")
+# What gives each run on the default branch a group of its own, in the name of the group.
+OWN_GROUPS = {"%s%s" % (first, last) for last in ("github.sha", "github.run_id") for first in (
+    "", "github.event.pull_request.number || ",
+    "github.event_name == 'pull_request' && github.ref || ",
+    "github.event_name == 'pull_request' && github.event.pull_request.number || ")}
+
+
+def expressions(text):
+    """What stands in each ${{ }} of a text, without the spaces around it."""
+    return [held.strip(" ") for held in re.findall(r"\$\{\{([^{}]*)\}\}", text)]
 
 
 def spares(value, base):
-    """Whether this `concurrency` never cancels a run in progress on the default branch: it cancels
-    none, or only those of pull requests, in a group that such a run is not in."""
-    if isinstance(value, str) and value:  # only the group's name
-        return True
-    if not only(value, "group", "cancel-in-progress"):
+    """Whether this `concurrency` never cancels a run on the default branch, in progress or, since
+    a run that waits in a group is replaced by the next one, pending."""
+    held = {"group": value} if isinstance(value, str) else value
+    if not only(held, "group", "cancel-in-progress") or not isinstance(held.get("group"), str):
         return False
-    cancel, group = value.get("cancel-in-progress", "false"), value.get("group")
-    return cancel == "false" or cancel in (
-        "${{ github.event_name == 'pull_request' }}",
-        "${{ github.ref != 'refs/heads/%s' }}" % base) and isinstance(group, str) and any(
-            "${{ %s }}" % own in group for own in OWN_GROUPS)
+    cancel = held.get("cancel-in-progress", "false")
+    return bool(OWN_GROUPS & set(expressions(held["group"]))) and isinstance(cancel, str) and (
+        cancel == "false" or expressions(cancel) in (
+            [["github.event_name == 'pull_request'"], ["github.ref != 'refs/heads/%s'" % base]])
+        and cancel.startswith("${{") and cancel.endswith("}}"))
+
+
+def fixed_group(value):
+    """Whether this `concurrency` has a name without ${{ }}, which no group of a gate has."""
+    group = value.get("group") if isinstance(value, dict) else value
+    return isinstance(group, str) and "${{" not in group
 
 
 # The settings that may stand around a gate, on each level, and what the value of some must be,
@@ -570,11 +585,12 @@ VALUES = {
             held and isinstance(held, list) for held in v["matrix"].values()),
     "continue-on-error": lambda v, base: v == "false",
 }
-# The variables that may be set around a gate: they change what is printed, or hold what the kit's
-# own steps and a token need. Any other might change what the gate runs or finds.
-VARIABLES = {"APPROVED", "BASE_SHA", "PR_BODY", "GITHUB_TOKEN", "GH_TOKEN", "FORCE_COLOR",
-             "NO_COLOR", "PIP_DISABLE_PIP_VERSION_CHECK", "PYTHONDONTWRITEBYTECODE",
-             "PYTHONUNBUFFERED"}
+# The variables that may be set around a gate: none of them changes which command runs. Any other
+# might.
+VARIABLES = {"APPROVED", "BASE_SHA", "CI", "DATABASE_URL", "FORCE_COLOR", "GH_TOKEN",
+             "GITHUB_TOKEN", "NO_COLOR", "PIP_CACHE_DIR", "PIP_DISABLE_PIP_VERSION_CHECK",
+             "PR_BODY", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED", "PYTHON_VERSION",
+             "UV_CACHE_DIR"}
 
 
 def steps(tree):
@@ -597,6 +613,24 @@ def left_out(tree, facts, script):
             for n, held in enumerate(run.split("\n"), run.line)
             if script in held and not held.lstrip(" \t").startswith("#") and (
                 n not in listed or len(listed[n]) >= AUDIT_COMMAND and script not in listed[n])]
+
+
+def step_at(tree, line):
+    """(job, step) whose script has this line, or (None, None)."""
+    return next(((job, step) for job, step in steps(tree) if isinstance(step.get("run"), Script)
+                 and 0 <= line - step["run"].line <= step["run"].count("\n")), (None, None))
+
+
+def cause(tree, line, command, script, base):
+    """Why the audit is not sure that the command on this line runs, as far as the file tells."""
+    doubt = not_proven(tree, line, command, script, base)
+    if doubt:
+        return doubt
+    job, step = step_at(tree, line)
+    for held, where in ((step, "its step"), (job, "its job")):
+        if "if" in held:
+            return "%s on %s" % (shown("if", held["if"]), where)
+    return "a line before it or a setting around it is not certain"
 
 
 @functools.lru_cache(maxsize=None)
@@ -634,8 +668,9 @@ def not_proven(tree, line, command, script, base):
          on `pull_request` or `pull_request_target`, with no filter but those that the kit's own
          templates write.
       3. The workflow, the job and the step have no settings but the SETTINGS, with these VALUES,
-         and set no variables but the VARIABLES: so the workflow starts, a failure fails the job,
-         and no run on the default branch is cancelled while it is in progress.
+         and set no variables but the VARIABLES: so a failure fails the job, and no newer run in
+         this file cancels one on the default branch. Whether GitHub accepts the file is not
+         checked in full, nor whether another file uses the same group.
       4. The step runs the script: the gate as a command of its own, without arguments, after no
          other lines than options that keep a failure a failure; the other scripts with the very
          `run` and `env` of the kit's pr-checks.yml.
@@ -645,11 +680,9 @@ def not_proven(tree, line, command, script, base):
         return tree
     if len(command) >= AUDIT_COMMAND:
         return TOO_LONG
-    found = [(job, step) for job, step in steps(tree) if isinstance(step.get("run"), Script) and
-             0 <= line - step["run"].line <= step["run"].count("\n")]
-    if not found:
+    job, step = step_at(tree, line)
+    if not step:
         return "its step is in a form that is not read"
-    job, step = found[0]
     at = line - step["run"].line
     doubt = command_doubt(command, step["run"].split("\n")[:at], script, {GATE: ""}
                           if script == GATE else {script: ".*"})
@@ -665,11 +698,17 @@ def not_proven(tree, line, command, script, base):
             if key not in SETTINGS[where] or key in VALUES and not VALUES[key](value, base):
                 odd = sorted(set(value) - VARIABLES) if key == "env" and isinstance(
                     value, dict) else []
-                return "%s on %s is not known to keep it a gate" % (
-                    "`%s` in `env`" % odd[0] if odd else shown(key, value), where)
+                return "%s on %s is not known to keep it a gate%s" % (
+                    "`%s` in `env`" % odd[0] if odd else shown(key, value), where,
+                    "; its group needs `${{ github.sha }}` in its name, and only pull requests may "
+                    "cancel" if key == "concurrency" else "")
     if not all(isinstance(j, dict) and (j.get("runs-on") or j.get("uses"))
                for j in tree["jobs"].values()):
         return "a job without `runs-on` keeps the workflow from starting"
+    if "concurrency" in tree or "concurrency" in job:
+        if not all(j is job or "concurrency" not in j or fixed_group(j["concurrency"])
+                   for j in tree["jobs"].values()):
+            return "the `concurrency` of another job may have the group that the gate runs in"
     if script == GATE:
         return event_doubt(tree, base, "pull_request") or event_doubt(tree, base, "push")
     return event_doubt(tree, base, "pull_request", "pull_request_target")
@@ -681,9 +720,11 @@ def ready_doubts(rel, text, script, base):
     a shell script that runs the script on a line of its own after `set -e`."""
     if rel.endswith(".py"):
         text = text.replace("\r\n", "\n")
-        own = text == render("neutral/ready.py", {"DEFAULT_BRANCH": base})
+        own = rel == "scripts/ready.py" and text == render(
+            "neutral/ready.py", {"DEFAULT_BRANCH": base})
         name = script.rsplit("/", 1)[-1]
-        return [(n, None if own else "not the kit's own ready.py; add steps to %s instead" % GATE)
+        return [(n, None if own else "not the kit's own scripts/ready.py; add steps to %s instead" %
+                 GATE)
                 for n, held in enumerate(text.split("\n"), 1) if name in held][:1]
     lines = text.split("\n")
     shell = re.match(r"#!(?:/usr)?/bin/(?:env )?(?:ba|da)?sh(?: -[eux]+)? *$", lines[0])
@@ -725,9 +766,10 @@ def present(repo, profile, evidence, base):
             named = [(n, cmd) for n, _, cmd in facts["runs"] if script in cmd]
             for n, cmd in named[:MENTIONS]:
                 if n in facts["unclear"]:
-                    maybe.append("%s:%d%s" % (
-                        wf, n, " (shell not known to be bash or sh; a bash script needs "
-                               "`shell: bash`)" if n in facts["no_shell"] else ""))
+                    maybe.append("%s:%d (%s)" % (
+                        wf, n, "shell not known to be bash or sh; a bash script needs "
+                               "`shell: bash`" if n in facts["no_shell"] else
+                        cause(trees[wf], n, cmd, script, base)))
                     continue
                 doubt = not_proven(trees[wf], n, cmd, script, base)
                 if not doubt:
