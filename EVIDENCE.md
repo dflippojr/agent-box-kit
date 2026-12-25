@@ -190,8 +190,9 @@ What was done to test them:
    parts: the time grows with the length, and 1 MB takes 0.2 seconds or less. In UTF-16 and UTF-32 text a value is
    found next to any character: before, a neighbor with a byte that is an ASCII letter, digit or underscore (U+3000 to
    U+30FF among them) could hide it. Tests compare random text in four encodings with the same patterns run on the text
-   itself. Later measured on one Linux machine: 1 MB with NUL bytes takes 1.3 to 3.2 times as long as before (UTF-16
-   source text 0.8 seconds, an executable 2, NUL and LF in turn 7), and files without NUL bytes take the same time.
+   itself. Later measured on one Linux machine: 1 MB with NUL bytes takes about 1 to 3.5 times as long as before
+   (UTF-16 source text 0.8 seconds, an executable 2). The slowest case seen is NUL and CR in turn: 17 to 19 seconds
+   for 1 MB, 7 to 8 before. Files without NUL bytes take the same time.
 
 ## Cross-platform decisions (2026-10-01)
 
