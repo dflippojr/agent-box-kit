@@ -91,7 +91,8 @@ The agent runs as the harness's user, so it can lower the harness's own resource
 (prlimit), and the harness, or a later session, would then fail as if it had run out. The limits
 read are every RLIMIT_* the platform has (LIMITS; none on Windows). skill_eval.py reads them once,
 before the first session: the run's baseline (`baseline`; without one, session() reads its own
-when it begins). session() compares the limits with it before the setup and again just before the
+when it begins). Each is set to what it is before it is read, since macOS shows a hard limit above
+what a user may have and cuts it at the first set (harness_limits()). session() compares the limits with it before the setup and again just before the
 agent starts. A lower one there was lowered while no session ran: a lowered soft limit is put back
 and the session runs; a lowered hard limit, or a lowered limit with the setup failing, gives
 not_started(), a record holding "between", never infra. The limits are compared again right after
@@ -308,14 +309,17 @@ def harness_error(e):
 def harness_limits():
     """{name: (soft, hard)}: the harness's own limits, every one in LIMITS (none on Windows).
     skill_eval.py reads them once, before the first session: the run's baseline, which
-    limits_lowered() compares with and child_start() gives each exit_zero command."""
+    limits_lowered() compares with and child_start() gives each exit_zero command. Each limit is
+    set to what it is and then read again: macOS shows a hard limit above what a user may have,
+    and cuts it whenever the limit is set, so putting a soft limit back would lower the hard one.
+    A limit that cannot be set stays as read."""
     out = {}
     for name in LIMITS:
         which = getattr(resource, name)
-        try:
+        with contextlib.suppress(OSError, ValueError):
             out[name] = resource.getrlimit(which)
-        except (OSError, ValueError):
-            pass
+            resource.setrlimit(which, out[name])
+            out[name] = resource.getrlimit(which)
     return out
 
 

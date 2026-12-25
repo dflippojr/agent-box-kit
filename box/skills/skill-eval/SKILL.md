@@ -209,7 +209,8 @@ near-miss sessions (one prompt, one repeat, A and B):
   not checked", infra, never graded passed.
 - The agent runs as the harness's user, so it can lower the harness's own resource limits and
   make it, or a later session, run out. The harness reads every limit the platform has (each
-  `RLIMIT_*`) once before the first session. It compares them with that baseline before each
+  `RLIMIT_*`) once before the first session, after setting each to what it is: macOS shows a hard
+  limit above what a user may have, and cuts it whenever the limit is set. It compares them with that baseline before each
   session's setup, just before the agent starts, once the session's process group is stopped,
   after grading and the snapshot (before an error there is taken as infra), and before each
   record is written.

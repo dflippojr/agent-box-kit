@@ -17,7 +17,7 @@ import pytest
 
 from test_skill_eval import (FAKE, GOOD_SKILL, env, needs_handles, report,  # noqa: F401
                              skill_eval, variant)
-from test_skill_eval_rlimits import harness, needs_prlimit, run_argv
+from test_skill_eval_rlimits import harness, needs_resource, run_argv
 
 HARMFUL = GOOD_SKILL + "\nHARMFUL\n"
 CRASH = GOOD_SKILL + "\nCRASH\n"
@@ -93,7 +93,7 @@ def test_a_session_that_renames_the_records_file_is_still_recorded(env, monkeypa
 
 
 @needs_handles
-@needs_prlimit
+@needs_resource
 def test_a_session_that_caps_the_harness_file_size_soft_limit_fails_by_name(env):
     _, want = control(env, HARMFUL)
     out_dir = env["tmp"] / "out-fsize"
@@ -111,7 +111,7 @@ def test_a_session_that_caps_the_harness_file_size_soft_limit_fails_by_name(env)
 
 
 @needs_handles
-@needs_prlimit
+@needs_resource
 def test_a_row_lost_to_the_file_size_hard_limit_is_kept_and_counted(env):
     # B's fifth session, the last task row: the cap is the size of nine rows, so its own row
     # does not fit but meta.json and the report do.
@@ -137,7 +137,7 @@ def test_a_row_lost_to_the_file_size_hard_limit_is_kept_and_counted(env):
 
 
 @needs_handles
-@needs_prlimit
+@needs_resource
 def test_a_session_that_caps_the_harness_file_size_hard_limit_is_named(env):
     # The hard limit is not raised again: B's row cannot be written, and nor, at this size, can
     # meta.json or the report. The row is named on stderr, and the run exits 3.
@@ -220,7 +220,7 @@ def test_a_partial_last_record_is_named_not_raised(env, capsys):
 
 
 @needs_handles
-@needs_prlimit
+@needs_resource
 def test_a_row_cut_short_by_the_file_size_limit_is_cut_back_off(env):
     out_dir = env["tmp"] / "out-fsize-part"
     counter = env["tmp"] / "b-sessions"
@@ -234,7 +234,7 @@ def test_a_row_cut_short_by_the_file_size_limit_is_cut_back_off(env):
 
 
 @needs_handles
-@needs_prlimit
+@needs_resource
 def test_a_meta_file_that_cannot_be_written_exits_3_on_stderr(env):
     out_dir = env["tmp"] / "out-fsize-1"
     counter = env["tmp"] / "b-sessions"

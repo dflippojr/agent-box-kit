@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from conftest import LEAVES, MID_WRITE, TERMINAL, running, wait_for, write
+from conftest import LEAVES, MID_WRITE, TERMINAL, running, signal_group, wait_for, write
 from test_skill_eval import (FAKE, SCRIPTS, env, fake_profile, needs_handles, run_eval,  # noqa: F401
                              runner, skill_eval, task_set)
 
@@ -121,7 +121,7 @@ def test_a_signal_ends_every_session_and_deletes_its_folder(harness, name, times
     start = time.monotonic()
     for _ in range(times):  # the group, as a terminal does
         if h.proc.poll() is None:
-            os.killpg(h.proc.pid, getattr(signal, name))
+            signal_group(h.proc, getattr(signal, name))
             time.sleep(0.1)
     h.assert_ended(start)
     assert h.proc.returncode == 3, h.said()
@@ -142,7 +142,7 @@ def test_a_signal_ends_every_session_and_deletes_its_folder(harness, name, times
 def test_a_process_outside_the_group_that_holds_the_output_does_not_delay_the_end(harness):
     h = harness("task", hold=True)
     start = time.monotonic()
-    os.killpg(h.proc.pid, signal.SIGINT)
+    signal_group(h.proc, signal.SIGINT)
     h.assert_ended(start)
     assert h.proc.returncode == 3, h.said()
 

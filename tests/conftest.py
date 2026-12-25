@@ -1,4 +1,5 @@
 """Shared helpers. Tests use real git in temporary repositories; nothing is mocked."""
+import os
 import subprocess
 import sys
 import time
@@ -79,6 +80,18 @@ def wait_for(what, seconds):
             return True
         time.sleep(0.05)
     return bool(what())
+
+
+def signal_group(proc, number):
+    """Send the process group that proc leads a signal. macOS refuses with EPERM once everything
+    in the group has ended and waits to be reaped, where Linux says nothing. That is accepted only
+    when proc is seen to have ended, within a second: one that ends is refused a moment before
+    poll() tells. The refusal of a live process is raised."""
+    try:
+        os.killpg(proc.pid, number)
+    except PermissionError:
+        if not wait_for(lambda: proc.poll() is not None, 1):
+            raise
 
 
 # Run with `python -c`, before the script and its arguments. A process that a shell started in the

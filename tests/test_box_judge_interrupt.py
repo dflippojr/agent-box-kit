@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import DEFAULTS, LEAVES, MID_WRITE, running, wait_for, write
+from conftest import DEFAULTS, LEAVES, MID_WRITE, running, signal_group, wait_for, write
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "box" / "skills" / "box-audit" / "scripts"
@@ -70,7 +70,10 @@ class Stopped:
         """The exit code and what it said, after the signal."""
         for _ in range(times):
             if self.proc.poll() is None:
-                (os.killpg if group else os.kill)(self.proc.pid, getattr(signal, name))
+                if group:
+                    signal_group(self.proc, getattr(signal, name))
+                else:
+                    os.kill(self.proc.pid, getattr(signal, name))
                 time.sleep(0.1)
         out, err = self.proc.communicate(timeout=15)
         assert wait_for(lambda: not any(map(running, self.held())), 3), "the judge runs on"
