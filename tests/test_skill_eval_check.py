@@ -161,3 +161,19 @@ def test_events_skips_a_line_nested_too_deeply(text):
     assert runner.events(text) == []
     assert runner.events('{"type": "a"}\n%s\n{"type": "b"}\n' % text) == [{"type": "a"},
                                                                          {"type": "b"}]
+
+
+@pytest.mark.parametrize("depth", [101, 400, 900, 960, 980, 20000])
+@pytest.mark.parametrize("field", ["content", "tool_use_id"])
+def test_an_event_that_parses_but_is_nested_too_deeply_is_skipped(depth, field):
+    """Old Pythons read about 1000 levels; what looks at the event next gives up far earlier."""
+    profile, problems = runner.load_profile(SKILL / "profiles" / "claude-code.json")
+    assert problems == []
+    event = {"type": "tool_result", "tool_use_id": "1", "content": "out"}
+    event[field] = "HERE"
+    lines = ['{"type": "tool_use", "name": "Bash", "id": "1", "input": {"command": "ls"}}',
+             json.dumps(event).replace('"HERE"', "[" * depth + "]" * depth),
+             '{"type": "result", "result": "done", "total_cost_usd": 0.1}']
+    result, cost, commands, _ = runner.read_session("\n".join(lines), profile, "s")
+    assert (result, cost) == ("done", 0.1)
+    assert commands == [{"command": "ls", "status": "no result", "output": ""}]
