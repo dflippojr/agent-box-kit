@@ -469,6 +469,19 @@ def test_which_ready_script_is_proof_that_the_gate_runs(name, text, holds):
     assert found is None if holds is None else any(not why for _, why in found) == holds
 
 
+def test_bootstrap_says_why_a_workflow_that_is_there_was_no_proof(tmp_path):
+    repo = make("python", tmp_path)
+    shapes.put(repo, {".github/workflows/ci.yml": "on: [push, pull_request]\njobs:\n  a:\n"
+                      "    runs-on: ubuntu-latest\n    steps:\n"
+                      "      - run: chmod +x scripts/check.py\n"})
+    shapes.commit(repo, "Own workflow")
+    result = bootstrap(repo)
+    assert result.returncode == 0 and ".github/workflows/gate.yml" in named(result.stdout)
+    said = result.stdout.split("Round 1: ")[1].split("Round 2: ")[0]
+    assert "  gate: no workflow runs scripts/check.py" in said
+    assert "not proven: .github/workflows/ci.yml:6 (named, but not run)" in said
+
+
 def test_an_audit_that_does_not_end_is_no_evidence(tmp_path, monkeypatch, capsys):
     repo = make("python", tmp_path)
     before = state(repo)

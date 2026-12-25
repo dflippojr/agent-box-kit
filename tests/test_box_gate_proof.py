@@ -4,6 +4,7 @@ the text of `not_proven()` in bootstrap.py; every case here is that rule met, or
 not met and the reason that is given."""
 import random
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -34,8 +35,9 @@ def judged(folder, workflow=None, ready=None, base="main"):
     for rel, text in files.items():
         (folder / rel).parent.mkdir(parents=True, exist_ok=True)
         (folder / rel).write_bytes(text.encode("utf-8"))
-    data = {"ci_config": {"workflows": {rel: collect.parse_workflow(text) for rel, text in
-                                        files.items() if rel.endswith(".yml")}, "local_gate": []},
+    data = {"ci_config": {"workflows": {rel: collect.parse_workflow(collect.read(folder, rel))
+                                        for rel in files if rel.endswith(".yml")},
+                          "local_gate": []},
             "proof_rules": {}, "protection": {"ready_scripts": sorted(files) if ready else []}}
     kind = "elsewhere" if ready else "github"
     return bootstrap.present(
@@ -69,10 +71,12 @@ def test_the_kits_own_templates_prove_their_gates(tmp_path, base):
     [("run: " + GATE, "run: |\n          # the gate\n          set -euo pipefail\n\n          "
       + GATE + "\n          echo done")],
     [("run: " + GATE, "continue-on-error: false\n        run: " + GATE)],
-    [("run: " + GATE, "shell: bash\n        env:\n          LEVEL: full\n        run: " + GATE),
+    [("run: " + GATE, "shell: bash\n        env:\n          FORCE_COLOR: 1\n        run: " + GATE),
      ("ubuntu-latest", "${{ matrix.os }}\n    strategy:\n      fail-fast: false\n      matrix:\n"
       "        os: [ubuntu-latest, windows-latest]")],
     [("jobs:", "defaults:\n  run:\n    shell: bash\n\njobs:")],
+    [("jobs:", "env:\n  PYTHONUNBUFFERED: '1'\n  GH_TOKEN: ${{ github.token }}\n\njobs:")],
+    [("on:\n", "'on':\n")], [("# The merge gate", "\ufeff# The merge gate")],
     [("branches: [main]", "branches:\n      - main")], [("branches: [main]", "")],
     [("cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
       "cancel-in-progress: false  # never")],
@@ -128,7 +132,82 @@ def test_a_command_that_is_not_the_gate_alone_is_no_proof(tmp_path, run, why):
 
 STEP_KEY, JOB_KEY = "      - name: Gate\n", "    runs-on: ubuntu-latest\n"
 CANCEL = "cancel-in-progress: ${{ github.event_name == 'pull_request' }}"
+NOT_MAIN = "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}"
 GROUP = template("github/gate.yml").split("concurrency:\n")[1].split("\n")[0]
+OWN = "%s\n  %s" % (GROUP, CANCEL)
+
+
+@pytest.mark.parametrize("concurrency", [
+    "\n  group: ci-${{ github.ref }}\n  " + CANCEL, "\n  group: ${{ github.sha }}\n  " + NOT_MAIN,
+    "\n  group: ci-${{ github.event.pull_request.number || github.ref }}\n  " + NOT_MAIN,
+    "\n  group: ci\n  cancel-in-progress: false", "\n  group: ci", " ci"])
+def test_a_run_on_the_default_branch_is_not_cancelled(tmp_path, concurrency):
+    ok, why = judged(tmp_path, changed("github/gate.yml", ("concurrency:\n" + OWN,
+                                                           "concurrency:" + concurrency)))["gate"]
+    assert ok, why
+
+
+@pytest.mark.parametrize("group", [
+    "ci", "${{ github.workflow }}", "ci-${{ github.ref_type }}", "github.ref", "",
+    "${{ github.workflow || github.ref }}", "${{ github.ref == 'x' }}"])
+@pytest.mark.parametrize("cancel", [CANCEL, NOT_MAIN])
+def test_a_group_that_a_pull_request_may_share_with_the_default_branch_is_no_proof(
+        tmp_path, group, cancel):
+    ok, why = judged(tmp_path, changed("github/gate.yml", (OWN, "  group: %s\n  %s" % (
+        group, cancel))))["gate"]
+    assert not ok and "`concurrency` on the workflow" in why
+
+
+@pytest.mark.parametrize("name", [
+    "PYTEST_ADDOPTS", "PYTHONPATH", "PYTHONOPTIMIZE", "LD_PRELOAD", "PATH", "Path", "BASH_ENV",
+    "path", "LEVEL"])
+@pytest.mark.parametrize("where, old, new", [
+    ("its step", STEP_KEY, STEP_KEY + "        env:\n          CI: x\n"),
+    ("its job", JOB_KEY, JOB_KEY + "    env:\n      CI: x\n"),
+    ("the workflow", "jobs:", "env:\n  CI: x\n\njobs:")])
+def test_a_variable_that_is_not_on_the_list_is_no_proof_and_is_named(tmp_path, name, where, old,
+                                                                     new):
+    ok, why = judged(tmp_path, changed("github/gate.yml", (old, new.replace("CI:", name + ":"))))[
+        "gate"]
+    assert not ok and "`%s` in `env` on %s" % (name, where) in why
+
+
+def test_a_long_line_is_judged_whole_or_not_at_all(tmp_path):
+    for pad in range(190, 212):
+        flags = " -B" * ((pad - 29) // 3)
+        run = "python" + flags + " " * (pad - 22 - len(flags)) + "scripts/check.py"
+        for behind in (" | tee log", "; true", " --help"):
+            assert not judged(tmp_path, changed("github/gate.yml", (GATE, run + behind)))["gate"][0]
+    assert "longer than" in judged(tmp_path, changed("github/gate.yml", (GATE, run)))["gate"][1]
+
+
+@pytest.mark.parametrize("late", ["    if: false\n", "    shell: pwsh\n"])
+def test_a_workflow_that_the_audit_reads_in_part_is_no_proof(tmp_path, late):
+    text = template("github/gate.yml") + "    # more\n" * (collect.MAX_READ // 11) + late
+    ok, why = judged(tmp_path, text)["gate"]
+    assert not ok and "longer than %d bytes" % collect.MAX_READ in why
+
+
+@pytest.mark.parametrize("edits, why", [
+    ([(JOB_KEY, "    defaults:\n      run:\n        shell: bash\n")], "a job without `runs-on`"),
+    ([("jobs:", "jobs:\n  other:\n    steps:\n      - run: echo x")], "a job without `runs-on`"),
+    ([(JOB_KEY, JOB_KEY + "    strategy:\n      matrix:\n        os: []\n")],
+     "`strategy` on its job"),
+])
+def test_a_workflow_that_cannot_start_is_no_proof(tmp_path, edits, why):
+    ok, said = judged(tmp_path, changed("github/gate.yml", *edits))["gate"]
+    assert not ok and why in said
+
+
+@pytest.mark.parametrize("old, new", [(JOB_KEY, "    if: false\n" + JOB_KEY),
+                                      (STEP_KEY, STEP_KEY + "        if: ${{ false }}\n")])
+def test_a_gate_that_is_switched_off_is_named(tmp_path, old, new):
+    text = changed("github/gate.yml", (old, new))
+    line = text.split("\n").index("        run: " + GATE) + 1
+    ok, why = judged(tmp_path, text)["gate"]
+    assert not ok and "ci.yml:%d (its `if: false` never lets it run)" % line in why
+
+
 SETTINGS = [
     (STEP_KEY, STEP_KEY + "        continue-on-error: true\n",
      "`continue-on-error: true` on its step"),
@@ -137,9 +216,13 @@ SETTINGS = [
     (STEP_KEY, STEP_KEY + "        working-directory: docs\n",
      "`working-directory: docs` on its step"),
     (STEP_KEY, STEP_KEY + "        env:\n          BASH_ENV: x.sh\n", "`env` on its step"),
+    (STEP_KEY, STEP_KEY + "        env: x\n", "`env: x` on its step"),
     (JOB_KEY, JOB_KEY + "    continue-on-error: true # for now\n",
      "`continue-on-error: true` on its job"),
     (JOB_KEY, JOB_KEY + "    needs: lint\n", "`needs: lint` on its job"),
+    (JOB_KEY, JOB_KEY + "    shell: bash\n", "`shell: bash` on its job"),
+    (STEP_KEY, STEP_KEY + "        outputs: x\n", "`outputs: x` on its step"),
+    ("jobs:", "timeout-minutes: 5\n\njobs:", "`timeout-minutes: 5` on the workflow"),
     (JOB_KEY, JOB_KEY + "    container: python\n", "`container: python` on its job"),
     (JOB_KEY, JOB_KEY + "    defaults:\n      run:\n        working-directory: docs\n",
      "`defaults` on its job"),
@@ -153,7 +236,7 @@ SETTINGS = [
     (CANCEL, "cancel-in-progress: ${{ true }}", "`concurrency` on the workflow"),
     (CANCEL, "cancel-in-progress: ${{ github.ref != 'refs/heads/dev' }}",
      "`concurrency` on the workflow"),
-    ("concurrency:\n%s\n  %s" % (GROUP, CANCEL),
+    ("concurrency:\n" + OWN,
      "concurrency: {group: x, cancel-in-progress: true}",
      "`concurrency: {group: x, cancel-in-progress: true}` on the workflow"),
     ("jobs:", "env:\n  PATH: here\n\njobs:", "`env` on the workflow"),
@@ -258,6 +341,9 @@ def test_a_shell_script_may_run_all_three(tmp_path):
 
 @pytest.mark.parametrize("name, text, why", [
     ("ready.sh", GATE + "\n", "ready.sh:1 (no `set -e` before it)"),
+    ("ready.sh", "#!/bin/sh -e\n%s\n" % GATE, "ready.sh:2 (no `set -e` before it)"),
+    ("ready.sh", "set -e\r\n%s\r\n" % GATE, "ready.sh:2 (the file has carriage returns"),
+    ("ready.sh", "# x\rset -e\n%s\n" % GATE, "ready.sh:2 (the file has carriage returns"),
     ("ready.sh", "set -e\nexit 0\n%s\n" % GATE, "ready.sh:3 (`exit 0` before it"),
     ("ready.sh", "set -e\nset +e\n%s\n" % GATE, "ready.sh:3 (`set +e` before it"),
     ("ready.sh", "set -e\necho '%s'\n" % GATE, "ready.sh:2 (%s)" % NAMED),
@@ -331,6 +417,25 @@ def test_what_is_read_agrees_with_a_yaml_parser():
         read += 1
         assert same(tree, yaml.load(text, Loader=yaml.BaseLoader)), text
     assert read > 1000
+
+
+def test_no_line_takes_long():
+    """Each of these has a run that a pattern could try at every place in it."""
+    n = 100000
+    start = time.time()
+    for held in ("x" + " " * n + "x", "[" + " " * n + "x", "['a'" + " " * n + "x]", "|" + " " * n +
+                 "x", "'a'" + " " * n + "x", "{'a'" + " " * n + "#", "x" + " #" * n, "[" + " ," * n,
+                 "[" + "'a' " * n, '"' + '\\"' * n, "{" + "''" * n, "x:" * n):
+        for text in ("a: %s\n" % held, "a:\n  - %s\n" % held):
+            try:
+                bootstrap.read_yaml(text)
+            except bootstrap.NotRead:
+                pass
+    for held in (GATE + " " * n + "x", GATE + " \t" * n + "x", "; " * n + GATE,
+                 "python" + " -B" * n, ";" + " " * n + "x " + GATE,
+                 "set -" + "eux" * n + "!\n" + GATE):
+        bootstrap.ready_doubts("scripts/ready.sh", "set -e\n%s\n" % held, bootstrap.GATE, "main")
+    assert time.time() - start < 5
 
 
 def test_a_file_that_nests_too_deeply_is_not_read():
