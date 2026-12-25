@@ -227,7 +227,8 @@ def run(bundle, command, keep=(), copy=(), timeout=1800, out=None, work_root=Non
     --copy-home file that would be written back into it is refused. `live` is the caller's Live
     (box/lib/live.py), which ends the judge when the caller is told to stop. Without one, SIGINT,
     SIGTERM and SIGHUP end it here; either way its folder is deleted and the code is 1, also when
-    the signal came after the judge had returned."""
+    the signal came after the judge had returned. Raises NotRun, an OSError, when the command
+    cannot be started."""
     if live is None:
         live = Live()
         with live.ended_by_signals():
@@ -239,6 +240,11 @@ def run(bundle, command, keep=(), copy=(), timeout=1800, out=None, work_root=Non
         print("judge: %s" % live.ended, file=sys.stderr)
         return 1
     return code
+
+
+class NotRun(OSError):
+    """The judge's command could not be started or talked to: a relative path that is not there
+    from the judge's own folder, no interpreter, no file handle left. It keeps the errno."""
 
 
 def _run(bundle, command, keep, copy, timeout, out, work_root, protect, live):
@@ -287,6 +293,8 @@ def _run(bundle, command, keep, copy, timeout, out, work_root, protect, live):
         except subprocess.TimeoutExpired:
             print("judge: timed out after %ss" % timeout, file=sys.stderr)
             return 1
+        except OSError as e:  # after Ended, which is one too
+            raise NotRun(*((e.errno, e.strerror, e.filename) if e.errno else e.args)) from e
         finally:
             for original, dst, before in copied:
                 write_back(original, dst, before, home, real_home, cut)

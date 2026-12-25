@@ -30,12 +30,13 @@ A profile (JSON, see ../profiles/) says how to drive one agent CLI:
   skill_used   list of event specs that show the skill was picked; "contains" (default "{skill}")
                must appear in the field
 
-load_profile reports a profile that is not a JSON object, lacks a required field, or gives
-`command` or `budget_args` as anything but a list of strings; skill_eval.py then exits 2 before
-any session starts.
+load_profile reports a profile that is not a JSON object, lacks a required field, gives
+`command` or `budget_args` as anything but a list of strings, or holds a lone surrogate, which
+UTF-8 cannot encode, in any text or key; skill_eval.py then exits 2 before any session starts.
 
 Events are the JSON objects in the CLI's stdout (one document, or one per line), searched at any
-depth. When several match, the last one wins for result and cost.
+depth; a document nested more than JSON_DEPTH (100) levels deep is not read. When several match,
+the last one wins for result and cost.
 
 Each command in a record has a status: "ran", "failed" (ran, and its result was an error), "denied"
 (refused, never ran) or "no result". command_run counts only commands that ran (or ran and
@@ -200,6 +201,9 @@ DIR_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | paths.DIRECTORY | paths
 OUTPUT_LIMIT = 1500  # characters of each command's output kept, from the end
 EXECUTED = ("ran", "failed")
 CENT = Decimal("0.01")
+JSON_DEPTH = 100  # levels of an event that is read; a recursive look at one takes far more
+CHECK_TIMEOUT_MAX = 3600  # seconds a check may give its command, at most
+SURROGATE = re.compile("[\ud800-\udfff]")
 CHECKS = {
     "file_exists": ("path",), "file_absent": ("path",), "file_unchanged": ("path",),
     "file_contains": ("path", "pattern"), "file_not_contains": ("path", "pattern"),
@@ -213,15 +217,27 @@ def strings(value):
     return isinstance(value, list) and all(isinstance(a, str) for a in value)
 
 
+def lone_surrogates(where, value):
+    """A problem for each field of the JSON object `value` (each entry of its `files`) that holds
+    a lone surrogate in any text or key: UTF-8 cannot encode it, so no session can be sent it."""
+    out = []
+    for key, v in value.items():
+        entries = ([("`files` entry %s" % name, [name, text]) for name, text in v.items()]
+                   if key == "files" and isinstance(v, dict) else [("`%s`" % key, [key, v])])
+        out += ["%s%s holds a lone surrogate" % (where, name) for name, held in entries
+                if SURROGATE.search(json.dumps(held, ensure_ascii=False))]
+    return out
+
+
 def load_profile(path):
     """Return (profile, problems)."""
     try:
         profile = json.loads(Path(path).read_text(encoding="utf-8"))
+        problems = lone_surrogates("profile ", profile) if isinstance(profile, dict) else []
     except (OSError, ValueError, RecursionError) as e:
         return None, ["profile %s: %s" % (path, e)]
     if not isinstance(profile, dict):
         return None, ["profile %s: must be a JSON object" % path]
-    problems = []
     for key in ("command", "budget_args", "skills_dir", "result", "cost"):
         if not profile.get(key):
             problems.append("profile lacks `%s`" % key)
@@ -249,9 +265,10 @@ def load_profile(path):
         elif results.get("denied"):
             try:
                 re.compile(results["denied"])
-            except (re.error, TypeError) as e:
+            except Exception as e:  # noqa: BLE001  OverflowError and RecursionError among others
                 problems.append("profile `command_results.denied` is not a regex: %s" % e)
-    return profile, problems
+    # A problem may quote a lone surrogate from the profile: escaped, so any stream can print it.
+    return profile, [p.encode("utf-8", "backslashreplace").decode("utf-8") for p in problems]
 
 
 def usd(value):
@@ -405,20 +422,32 @@ def argv_for(profile, model=None, budget=None, allow=None, judge=False):
     return argv
 
 
+def shallow(doc):
+    """Whether a JSON document is nested at most JSON_DEPTH levels deep."""
+    level = [doc]
+    for _ in range(JSON_DEPTH + 1):
+        level = [v for x in level if isinstance(x, (dict, list))
+                 for v in (x.values() if isinstance(x, dict) else x)]
+        if not level:
+            return True
+    return False
+
+
 def events(stdout):
-    """Every JSON object in stdout, at any depth, in document order."""
+    """Every JSON object in stdout, at any depth, in document order. A document that is not
+    shallow() is not read, like one that is no JSON."""
     docs = []
     try:
         docs = [json.loads(stdout)]
-    except ValueError:
+    except (ValueError, RecursionError):
         for line in stdout.splitlines():
             line = line.strip()
             if line[:1] in ("{", "["):
                 try:
                     docs.append(json.loads(line))
-                except ValueError:
+                except (ValueError, RecursionError):
                     pass
-    found, stack = [], list(reversed(docs))
+    found, stack = [], [doc for doc in reversed(docs) if shallow(doc)]
     while stack:
         x = stack.pop()
         if isinstance(x, dict):

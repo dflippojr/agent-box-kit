@@ -76,7 +76,7 @@ ignored. Not covered: kill -9 and Ctrl+\\ leave the agents running, Ctrl+Z stops
 and on Windows Ctrl+C may be seen only when a session ends.
 
 Text from a session or a judge that holds a lone surrogate, which UTF-8 cannot encode, is written
-with it escaped (\\ud83d); a task set that holds one is refused (exit 2).
+with it escaped (\\ud83d); a task set or profile that holds one is refused (exit 2).
 
 Exit codes: 0 report written and every session and judge call worked (check: the task set is
 valid); 1 report written but some sessions or judge calls failed (the report lists them: a
@@ -134,23 +134,17 @@ DEFAULT_DIMENSIONS = {
     "intent": "it does what the user asked, no more and no less, and says what it did not do",
 }
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
-SURROGATE = re.compile("[\ud800-\udfff]")
-
-
-def lone_surrogates(where, value):
-    """A problem for each field of the JSON object `value` (each entry of its `files`) that holds
-    a lone surrogate in any text or key: UTF-8 cannot encode it, so no session can be sent it."""
-    out = []
-    for key, v in value.items():
-        entries = ([("`files` entry %s" % name, [name, text]) for name, text in v.items()]
-                   if key == "files" and isinstance(v, dict) else [("`%s`" % key, [key, v])])
-        out += ["%s%s holds a lone surrogate" % (where, name) for name, held in entries
-                if SURROGATE.search(json.dumps(held, ensure_ascii=False))]
-    return out
 
 
 def load_tasks(path, profile=None):
     """Return (task set, problems)."""
+    try:
+        return _load_tasks(path, profile)
+    except RecursionError as e:  # from the reader, or from what looks at the value it returned
+        return None, ["%s: %s" % (path, e)]
+
+
+def _load_tasks(path, profile):
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
@@ -160,7 +154,7 @@ def load_tasks(path, profile=None):
         return None, ["%s: must be a JSON object" % path]
     if not isinstance(data.get("skill"), str) or not data["skill"]:
         problems.append("`skill` must name the skill")
-    problems += lone_surrogates("", {k: v for k, v in data.items() if k != "tasks"})
+    problems += runner.lone_surrogates("", {k: v for k, v in data.items() if k != "tasks"})
     dims = data.setdefault("dimensions", dict(DEFAULT_DIMENSIONS))
     if not isinstance(dims, dict) or not dims or not all(
             isinstance(k, str) and isinstance(v, str) and v for k, v in dims.items()):
@@ -176,7 +170,7 @@ def load_tasks(path, profile=None):
         if not isinstance(t, dict):
             problems.append("%s: must be an object" % where)
             continue
-        problems += lone_surrogates("%s: " % where, t)
+        problems += runner.lone_surrogates("%s: " % where, t)
         if not isinstance(task_id, str) or not ID.match(task_id) or task_id in seen:
             problems.append("%s: `id` must be a unique lowercase slug" % where)
         else:
@@ -225,7 +219,7 @@ def check_problems(c, profile, files=None):
     if "pattern" in c:
         try:
             re.compile(c["pattern"])
-        except (re.error, TypeError) as e:
+        except Exception as e:  # noqa: BLE001  OverflowError and RecursionError among others
             out.append("check %s: bad pattern: %s" % (c["type"], e))
     if c["type"] == "exit_zero" and not (isinstance(c.get("command"), list) and c["command"]
                                          and all(isinstance(a, str) for a in c["command"])):
@@ -233,6 +227,9 @@ def check_problems(c, profile, files=None):
     seconds = c.get("timeout", 1)
     if not isinstance(seconds, int) or isinstance(seconds, bool) or seconds < 1:
         out.append("check %s: `timeout` must be a whole number of seconds, at least 1" % c["type"])
+    elif seconds > runner.CHECK_TIMEOUT_MAX:
+        out.append("check %s: `timeout` must be at most %d seconds" % (
+            c["type"], runner.CHECK_TIMEOUT_MAX))
     if (profile is not None and c["type"].startswith("command_")
             and not profile.get("commands")):
         out.append("check %s needs a profile that lists `commands`" % c["type"])
@@ -399,7 +396,7 @@ def parse_rows(data, name, notes=None):
             continue
         try:
             row = json.loads(line.decode("utf-8"))
-        except ValueError:
+        except (ValueError, RecursionError):
             row = None
         if isinstance(row, dict):
             rows.append(row)
@@ -522,7 +519,7 @@ def load_meta(out):
     path = Path(out) / "meta.json"
     try:
         meta = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:
         why = "%s: %s" % (type(e).__name__, e)
     else:
         missing = [k for k in META_KEYS if k not in meta] if isinstance(meta, dict) else None

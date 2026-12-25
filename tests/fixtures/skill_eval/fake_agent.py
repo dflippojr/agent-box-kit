@@ -56,7 +56,8 @@ Judge mode (--judge): prefers the output that shows GOOD; when both or neither d
 the position bias a real judge can have, so only the blind order keeps it fair. With
 FAKE_JUDGE_FAIL set (passed with --keep-env), it gives no reply and exits 1. With
 FAKE_JUDGE_SURROGATE set (passed with --keep-env), its reason holds a lone surrogate: as an escape
-in the verdict's JSON ("escaped"), or as the character itself in the reply's text ("raw").
+in the verdict's JSON ("escaped"), or as the character itself in the reply's text ("raw"). With
+FAKE_JUDGE_DEEP set (passed with --keep-env), its reply is JSON nested too deeply to be read.
 """
 import json
 import os
@@ -118,6 +119,9 @@ def result(text, usd):
 if "--judge" in args and os.environ.get("FAKE_JUDGE_FAIL"):
     print("judge failed", file=sys.stderr)
     sys.exit(1)
+if "--judge" in args and os.environ.get("FAKE_JUDGE_DEEP"):
+    result('{"a":' * 1500, None if cost is None else 0.01)
+    sys.exit(0)
 if "--judge" in args:
     x = prompt.split("## Output X", 1)[1].split("## Output Y", 1)[0]
     y = prompt.split("## Output Y", 1)[1]

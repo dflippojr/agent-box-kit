@@ -13,8 +13,8 @@ block are not one):
   - a `### Gate changes` section that is not empty (`none` when there are none);
     a closing-reference line inside either section does not count as its content;
   - a closing reference: a line starting `Closes`, `Fixes` or `Resolves` and naming the issue
-    (`#12`, `owner/repo#12`, `PROJ-12` or the issue's URL). An HTML tag is no reference; what
-    follows the reference on its line is not looked at.
+    (`#12`, `owner/repo#12`, `PROJ-12` or the issue's URL). An HTML tag is no reference, nor is a
+    line in a code block; what follows the reference on its line is not looked at.
 
 A `<!--` that is not closed on its own line hides the rest, also where a host may show it, but for
 two cases that are certain. It starts at column 0 and a later line closes it: a comment over
@@ -42,6 +42,12 @@ CLOSING = re.compile(r"^[ \t]*(closes|fixes|resolves):?[ \t]+([\w./-]*#\d+|[A-Z]
                      r"https?://\S+|#?<[^<>\n]+>)", re.I | re.M)
 # A code fence's run and the rest of its line. It may open in a list item or a quote.
 FENCE = re.compile(r"[ \t>]*((?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}|~{3,})(.*)")
+# What starts a block that is no paragraph text: a list marker (1) and the spaces after it (2), a
+# code fence (3), a heading, or a thematic break.
+BLOCK = re.compile(r"(?!(?:(?:- *){3,}|(?:\* *){3,})$)([-*+]|\d{1,9}[.)])( +|$)|"
+                   r"(`{3,}(?=[^`]*$)|~{3,})|#{1,6}(?: |$)|"
+                   r"(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$")
+QUOTE = re.compile(r" {0,3}> ?")
 # What a line in a list item or a quote may start with, and what may start an HTML block.
 MARKERS = " \t>-*+.)0123456789"
 HTML = re.compile(r"<(?!!--)(?:[!?]|/?[A-Za-z][A-Za-z0-9-]*(?:[ \t/>]|$))")
@@ -59,6 +65,66 @@ def fenced(text):
         elif m and not (m.group(2)[0] == "`" and "`" in m.group(3)):
             fence = m.group(2)
         yield line, bool(before or fence)
+
+
+def unquoted(line, most=99):
+    """(how many quote markers the line starts with, `most` at most, the rest of the line)."""
+    depth = 0
+    while depth < most:
+        m = QUOTE.match(line)
+        if not m:
+            break
+        depth, line = depth + 1, line[m.end():]
+    return depth, line
+
+
+def outside_code(text):
+    """text with each line of a code block, fenced or indented, emptied, also in a list item or a
+    quote. Every other line stays. A line outside the list item or quote ends its fence, as on a
+    host; a bare fence line after it is still read as the end of that one, and opens none."""
+    out, fence, cut, items, para, depth = [], None, "", [], False, 0
+    for line in text.split("\n"):
+        wide = line.expandtabs(4)
+        if fence:
+            run, quotes, base = fence
+            found, body = unquoted(wide, quotes)
+            n = len(body) - len(body.lstrip(" "))
+            if found == quotes and (not body.strip() or n >= base):
+                end = body.strip()
+                if n - base < 4 and len(end) >= len(run) and not end.strip(run[0]):
+                    fence = None
+                out.append("")
+                continue
+            fence, cut = None, run  # its list item or quote ended
+        found, body = unquoted(wide)
+        if found != depth:
+            items, para, depth = [], para and found < depth, found
+        text_at = body.lstrip(" ")
+        if not text_at:
+            para = False
+            out.append(line)
+            continue
+        n = len(body) - len(text_at)
+        if not para or BLOCK.match(text_at):
+            while items and n < items[-1]:
+                items.pop()
+        if n - (items[-1] if items else 0) >= 4 and not para:
+            out.append("")
+            continue
+        m = None if para and n - (items[-1] if items else 0) >= 4 else BLOCK.match(text_at)
+        # List markers: what follows one is in its item. At most 99, so that a long line of them
+        # is read in linear time.
+        while m and m.group(1) and len(items) < 99:
+            n += len(m.group(1)) + (len(m.group(2)) if 0 < len(m.group(2)) < 5 else 1)
+            items.append(n)
+            text_at = body[n:]
+            m = BLOCK.match(text_at)
+        if m and m.group(3):
+            bare = cut and text_at.startswith(cut) and not text_at.strip(cut[0] + " ")
+            fence, cut = None if bare else (m.group(3), found, items[-1] if items else 0), ""
+        para = not m and bool(text_at.strip())
+        out.append("" if fence else line)
+    return "\n".join(out)
 
 
 def section(text, heading):
@@ -220,7 +286,7 @@ def problems(body):
             found.append("`%s` is empty" % heading)
         else:
             checked += [line for line, in_code in fenced(part) if not in_code]
-    closing = [m.group(2) for m in CLOSING.finditer(text)]
+    closing = [m.group(2) for m in CLOSING.finditer(outside_code(text))]
     if not any("<" not in ref or re.match("<https?:", ref, re.I) for ref in closing):
         found.append("no closing reference (`Closes ISSUE`)")
     filled = "\n".join(map(without_code, "\n".join(checked + closing).split("\n")))

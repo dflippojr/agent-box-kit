@@ -470,6 +470,28 @@ def test_pr_body_lint_takes_no_tag_for_a_closing_reference(tmp_path, closing, pa
     assert code == (0 if passes else 1) and ("no closing reference" in out) == (not passes), out
 
 
+# (text, whether the host reads "Closes #7" in it as a reference) for issue #119. test_orchestrate.py
+# reads the same list with handoff_check.py.
+CLOSING_IN_TEXT = [
+    ("```\nCloses #7\n```", False), ("~~~text\nCloses #7\n~~~", False),
+    ("````\n```\nCloses #7\n````", False), ("```\nCloses #7", False),
+    ("  ```\nCloses #7\n  ```", False), ("- a\n\n  ```\n  Closes #7\n  ```", False),
+    ("1. ```\n   Closes #7\n   ```", False), ("> ```\n> Closes #7\n> ```", False),
+    ("Like this:\n\n    Closes #7", False), ("Like this:\n\n\tCloses #7", False),
+    ("Like this:\n\n    a\n\n    Closes #7", False), ("### Heading\n    Closes #7", False),
+    ("Closes #7", True), ("  Closes #7", True), ("a\n    Closes #7", True),
+    ("```\nCloses #7\n```\n\nCloses #7", True), ("```\nCloses #8\n```\nCloses #7", True),
+    ("```a`b\nCloses #7", True), ("> ```\n> a\n\nCloses #7", True),
+    ("- ```\n  a\n\nCloses #7", True), ("- a\n\n    Closes #7", True),
+    ("1. a\n   - b\n\n     Closes #7", True), ("- a\n\nb\n\n    c\n\nCloses #7", True)]
+
+
+@pytest.mark.parametrize("text,counts", CLOSING_IN_TEXT)
+def test_pr_body_lint_takes_no_closing_reference_from_code(tmp_path, text, counts):
+    code, out = lint_text(tmp_path, GOOD_BODY.replace("Closes #7", text))
+    assert (code, "no closing reference" in out) == ((0, False) if counts else (1, True)), out
+
+
 def test_pr_body_lint_a_heading_in_a_fence_starts_no_section(tmp_path):
     lint = TEMPLATES / "scripts" / "pr_body_lint.py"
     body = GOOD_BODY.replace("### Gate changes\n\nnone\n",
