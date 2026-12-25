@@ -524,6 +524,32 @@ def test_the_limits_are_the_audits_own():
     assert bootstrap.AUDIT_FILE == collect.MAX_READ
 
 
+@pytest.mark.parametrize("line,key,value", [
+    ("a:", "a", None), ("a: ", "a", ""), ("a:   ", "a", ""), ("a:  x ", "a", "x "),
+    ("'on': [push]", "'on'", "[push]"), ("a-b.c: # x", "a-b.c", "# x")])
+def test_a_line_with_a_key_is_split_into_key_and_value(line, key, value):
+    assert bootstrap.ENTRY.match(line).groups() == (key, value)
+
+
+def test_a_line_break_behind_many_spaces_takes_no_long_time():
+    start = time.time()
+    assert not bootstrap.ENTRY.match("a:" + " " * 30000 + "\nx")
+    assert time.time() - start < 1
+
+
+@pytest.mark.parametrize("held,value", [
+    ("x # y", "x"), ("x   # y # z", "x"), ("x#y", "x#y"), ("x#y #z", "x#y"), ("x", "x")])
+def test_a_comment_begins_at_a_space_and_a_number_sign(held, value):
+    assert bootstrap.read_yaml("a: %s\n" % held) == {"a": value}
+
+
+@pytest.mark.parametrize("behind,proof", [
+    (" # x", True), ("\t# x", True), (" \t # x # y", True), (" #x", True), ("#x", False)])
+def test_a_comment_behind_a_command_of_a_ready_script(tmp_path, behind, proof):
+    text = "set -e\npython scripts/check.py%s\n" % behind
+    assert judged(tmp_path, ready={"ready.sh": text})["gate"][0] is proof
+
+
 def test_a_file_that_nests_too_deeply_is_not_read():
     text = "".join(" " * n + "a:\n" for n in range(3000))
     with pytest.raises(bootstrap.NotRead):
