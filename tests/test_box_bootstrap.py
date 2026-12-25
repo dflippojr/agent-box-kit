@@ -449,8 +449,9 @@ def test_pr_body_lint_still_reports_a_placeholder_after_a_fence(tmp_path, block)
     assert code == 1 and out.count("placeholder left in") == 1 and "in: <say what>" in out, out
 
 
-@pytest.mark.parametrize("before,after", [("- run:\n\n  ```\n", "\n  ```"), ("1. ```\n", "\n   ```"),
-                                          ("> ```\n", "\n> ```"), ("```\n", "\n```")])
+@pytest.mark.parametrize("before,after", [
+    ("- run:\n\n  ```\n", "\n  ```"), ("1. ```\n", "\n   ```"), ("> ```\n", "\n> ```"),
+    ("```\n", "\n```")])
 def test_pr_body_lint_takes_no_proof_from_a_fence(tmp_path, before, after):
     start, end = GOOD_BODY.index("|"), GOOD_BODY.rindex("|") + 1
     code, out = lint_text(tmp_path, GOOD_BODY[:start] + before + GOOD_BODY[start:end] + after

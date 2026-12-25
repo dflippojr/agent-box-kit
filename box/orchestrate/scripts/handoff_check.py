@@ -128,7 +128,8 @@ def shown_proof_problems(text):
     # HTML block there could show the owner code where this reads a proof.
     out = ["line %d: %s; handoff_check cannot tell what the host shows after it, so move it "
            "below the proof or remove it" % (n, why) for n, why in md.unread(text, end)]
-    lines = [l for l in proof.splitlines()]
+    # A line in fenced code is no row, and ends a table.
+    lines = ["" if fenced else l for _, _, l, fenced, _ in md.lines(proof)]
     start = next((i for i, l in enumerate(lines) if l.strip().startswith("|")), None)
     if start is None:
         out.append("no table under '## Proof'")
