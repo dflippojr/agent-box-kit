@@ -76,6 +76,8 @@ def test_the_kits_own_templates_prove_their_gates(tmp_path, base):
       "        os: [ubuntu-latest, windows-latest]")],
     [("jobs:", "defaults:\n  run:\n    shell: bash\n\njobs:")],
     [("jobs:", "env:\n  PYTHONUNBUFFERED: '1'\n  GH_TOKEN: ${{ github.token }}\n\njobs:")],
+    [("jobs:", "env:\n  CI: 1\n  PYTHON_VERSION: '3.12'\n  PIP_CACHE_DIR: a\n  UV_CACHE_DIR: b\n"
+      "  DATABASE_URL: sqlite://\n\njobs:")],
     [("on:\n", "'on':\n")], [("# The merge gate", "\ufeff# The merge gate")],
     [("branches: [main]", "branches:\n      - main")], [("branches: [main]", "")],
     [("cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
@@ -92,8 +94,9 @@ def test_a_gate_that_meets_every_part_is_proven(tmp_path, edits):
     assert ok, why
 
 
-def test_a_list_of_events_is_read(tmp_path):
-    text = "on: [push, pull_request]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n" \
+@pytest.mark.parametrize("events", ["[push, pull_request]", "[ push , pull_request, ]"])
+def test_a_list_of_events_is_read(tmp_path, events):
+    text = "on: " + events + "\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n" \
            "      - uses: actions/checkout@v4\n      - run: %s\n" % GATE
     assert judged(tmp_path, text)["gate"][0]
 
@@ -137,25 +140,78 @@ GROUP = template("github/gate.yml").split("concurrency:\n")[1].split("\n")[0]
 OWN = "%s\n  %s" % (GROUP, CANCEL)
 
 
-@pytest.mark.parametrize("concurrency", [
-    "\n  group: ci-${{ github.ref }}\n  " + CANCEL, "\n  group: ${{ github.sha }}\n  " + NOT_MAIN,
-    "\n  group: ci-${{ github.event.pull_request.number || github.ref }}\n  " + NOT_MAIN,
-    "\n  group: ci\n  cancel-in-progress: false", "\n  group: ci", " ci"])
-def test_a_run_on_the_default_branch_is_not_cancelled(tmp_path, concurrency):
-    ok, why = judged(tmp_path, changed("github/gate.yml", ("concurrency:\n" + OWN,
-                                                           "concurrency:" + concurrency)))["gate"]
+OWN_GROUPS = [
+    "ci-${{ github.sha }}", "${{github.run_id}}",
+    "ci-${{ github.event.pull_request.number || github.sha }}",
+    "ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}"]
+
+
+@pytest.mark.parametrize("group", OWN_GROUPS)
+@pytest.mark.parametrize("cancel", ["", "\n  cancel-in-progress: false", "\n  " + CANCEL,
+                                    "\n  " + NOT_MAIN.replace("{{ ", "{{").replace(" }}", "}}")])
+def test_every_run_on_the_default_branch_has_a_group_of_its_own(tmp_path, group, cancel):
+    ok, why = judged(tmp_path / "a", changed("github/gate.yml", (
+        OWN, "  group: %s%s" % (group, cancel))))["gate"]
+    assert ok, why
+    ok, why = judged(tmp_path / "b", changed("github/gate.yml", (
+        "concurrency:\n" + OWN, "concurrency: " + group)))["gate"]
     assert ok, why
 
 
 @pytest.mark.parametrize("group", [
-    "ci", "${{ github.workflow }}", "ci-${{ github.ref_type }}", "github.ref", "",
-    "${{ github.workflow || github.ref }}", "${{ github.ref == 'x' }}"])
-@pytest.mark.parametrize("cancel", [CANCEL, NOT_MAIN])
-def test_a_group_that_a_pull_request_may_share_with_the_default_branch_is_no_proof(
-        tmp_path, group, cancel):
-    ok, why = judged(tmp_path, changed("github/gate.yml", (OWN, "  group: %s\n  %s" % (
-        group, cancel))))["gate"]
-    assert not ok and "`concurrency` on the workflow" in why
+    "ci", "${{ github.workflow }}", "ci-${{ github.ref_type }}", "github.sha", "",
+    "${{ github.workflow || github.sha }}", "${{ github.sha == 'x' }}", "ci-${{ github.ref }}",
+    "${{ github.ref_name }}", "${{ github.event.pull_request.number || github.ref }}",
+    "${{ github.head_ref || github.run_id }}"])
+@pytest.mark.parametrize("cancel", ["", "\n  cancel-in-progress: false", "\n  " + CANCEL,
+                                    "\n  " + NOT_MAIN])
+def test_a_group_that_runs_on_the_default_branch_may_share_is_no_proof(tmp_path, group, cancel):
+    """A run that waits in a group is replaced by the next one, whatever cancel-in-progress says."""
+    texts = [changed("github/gate.yml", (OWN, "  group: %s%s" % (group, cancel)))]
+    texts += [changed("github/gate.yml", ("concurrency:\n" + OWN, "concurrency: " + group))]
+    for n, text in enumerate(texts):
+        ok, why = judged(tmp_path / str(n), text)["gate"]
+        assert not ok and "on the workflow" in why and "`${{ github.sha }}`" in why
+
+
+OTHER = "\n  other:\n    runs-on: ubuntu-latest\n    concurrency:%s\n    steps:\n" \
+        "      - run: echo x"
+
+
+@pytest.mark.parametrize("held, proven", [
+    (" ci", True), ("\n      group: ci\n      cancel-in-progress: true", True),
+    (" gate-${{ github.sha }}", False), (" {group: ci}", False),
+    ("\n      group: ${{ github.workflow }}\n      cancel-in-progress: true", False)])
+def test_the_groups_of_other_jobs_are_judged_too(tmp_path, held, proven):
+    """A group with a fixed name is not the gate's, whose name holds the commit."""
+    text = changed("github/gate.yml", ("jobs:", "jobs:" + OTHER % held))
+    ok, why = judged(tmp_path, text)["gate"]
+    assert ok == proven and (ok or "`concurrency` of another job" in why), why
+
+
+def test_a_gate_in_no_group_is_not_cancelled_by_another_job(tmp_path):
+    ok, why = judged(tmp_path, changed("github/gate.yml", ("concurrency:\n" + OWN, ""), (
+        "jobs:", "jobs:" + OTHER % " x-${{ github.ref }}")))["gate"]
+    assert ok, why
+
+
+@pytest.mark.parametrize("edits, why", [
+    ([(JOB_KEY, "    if: github.event_name == 'push'\n" + JOB_KEY)],
+     "`if: github.event_name == 'push'` on its job"),
+    ([(STEP_KEY, STEP_KEY + "        if: inputs.x\n")], "`if: inputs.x` on its step"),
+    ([(GATE, "cd . && " + GATE)], "`cd . &&` before it"),
+    ([(GATE, GATE + " || true")], "`|| true` behind it"),
+    ([("run: " + GATE, "run: |\n          exit 0\n          " + GATE)], "`exit 0` before it"),
+    ([("run: " + GATE, "run: |\n          # ${{ github.actor }}\n          " + GATE)],
+     "a line before it or a setting around it is not certain"),
+    ([("name: gate", "name: gate\nname: gate")], "line 5 is in a form that is not read"),
+])
+def test_a_command_that_may_not_run_is_given_with_its_cause(tmp_path, edits, why):
+    text = changed("github/gate.yml", *edits)
+    line = [n for n, held in enumerate(text.split("\n"), 1) if GATE in held and "#" not in held][0]
+    ok, said = judged(tmp_path, text)["gate"]
+    assert not ok and "found, but it may not run: .github/workflows/ci.yml:%d (" % line in said
+    assert why in said
 
 
 @pytest.mark.parametrize("name", [
@@ -350,9 +406,9 @@ def test_a_shell_script_may_run_all_three(tmp_path):
     ("ready.sh", "set -e\necho '%s'\n" % GATE, "ready.sh:2 (%s)" % NAMED),
     ("ready.sh", "set -e\n%s || true\n" % GATE, "ready.sh:2 (`|| true` behind it"),
     ("ready.sh", "set -e\ncat <<X\n%s\nX\n" % GATE, "ready.sh:3 (`cat <<X` before it"),
-    ("ready.py", "print('%s')\n" % GATE, "ready.py:1 (not the kit's own ready.py"),
-    ("ready.py", "X = 'scripts/check.py'\n", "ready.py:1 (not the kit's own ready.py"),
-    ("ready.py", "run('scripts/check.py'\n", "ready.py:1 (not the kit's own ready.py"),
+    ("ready.py", "print('%s')\n" % GATE, "ready.py:1 (not the kit's own scripts/ready.py"),
+    ("ready.py", "X = 'scripts/check.py'\n", "ready.py:1 (not the kit's own scripts/ready.py"),
+    ("ready.py", "run('scripts/check.py'\n", "ready.py:1 (not the kit's own scripts/ready.py"),
 ])
 def test_a_ready_script_is_proof_only_in_a_form_that_is_known(tmp_path, name, text, why):
     ok, said = judged(tmp_path, ready={name: text})["gate"]
@@ -366,6 +422,13 @@ def test_a_ready_script_is_proof_only_in_a_form_that_is_known(tmp_path, name, te
 def test_a_ready_script_of_another_type_is_not_read(tmp_path, name, text):
     ok, said = judged(tmp_path, ready={name: text})["gate"]
     assert not ok and "; not read: scripts/" + name in said
+
+
+def test_a_ready_py_counts_only_beside_the_kits_scripts():
+    text = template("neutral/ready.py")
+    for rel, proven in (("scripts/ready.py", True), ("tools/ready.py", False), ("ready.py", False)):
+        (_, why), = bootstrap.ready_doubts(rel, text, bootstrap.GATE, "main")
+        assert (why is None) == proven and (proven or "scripts/ready.py" in why)
 
 
 def test_a_ready_py_that_was_edited_is_no_proof(tmp_path):
@@ -446,7 +509,8 @@ def test_a_script_named_on_very_many_lines_is_judged_soon(tmp_path):
     assert not ok and "only the first 20 mentions are judged" in why and time.time() - start < 5
 
 
-@pytest.mark.parametrize("held", ["[,x]", "[x,,y]", "[x, ,y]", "[ , x]", "{>x}", "{a: *b}"])
+@pytest.mark.parametrize("held", ["[,x]", "[x,,y]", "[x, ,y]", "[ , x]", "[,]", "[x,,]",
+                                  "{>x}", "{a: *b}"])
 def test_what_yaml_does_not_allow_on_a_line_is_not_read(held):
     with pytest.raises(bootstrap.NotRead):
         bootstrap.read_yaml("a: %s\n" % held)
