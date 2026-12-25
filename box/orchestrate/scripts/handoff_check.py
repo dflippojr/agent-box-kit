@@ -160,7 +160,9 @@ def shown_proof_problems(text):
 
 
 def closing_refs(body):
-    return [m.group(0) for m in CLOSING.finditer(strip_comments(body)[0])]
+    """The closing references outside of comments and of code, where the host links no issue."""
+    return [m.group(0) for line, code in md.code_lines(strip_comments(body)[0]) if not code
+            for m in CLOSING.finditer(md.without_spans(line))]
 
 
 def closing_problems(body, where):

@@ -197,7 +197,7 @@ anything the owner must do. The report is a claim. Before the PR is called ready
 | `review` | No unresolved review findings, or the owner accepted them | Review threads; the accept label's history | `--findings`: `- [ ]` lines are open; the owner's acceptance tag |
 | `owner-only labels` | No owner-only label was applied by anyone but the owner | The PR's label events | Not checked: tags are verified by signature instead |
 | `proof` | The proof table below is present and complete | The PR body | `--body` |
-| `closing reference` | The body says `Closes #n`, `Fixes #n` or `Resolves #n` (any tense, or `owner/name#n`) | The PR body | `--body` |
+| `closing reference` | The body says `Closes #n`, `Fixes #n` or `Resolves #n` (any tense, or `owner/name#n`), outside of code | The PR body | `--body` |
 
 Each failed item is named with its problems; exit 1 means not ready, never an error.
 

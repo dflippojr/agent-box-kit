@@ -13,7 +13,10 @@ lines(body) yields (start, line number, line, fenced, problem) per line. heading
 headings with their sections. section(text, heading, level) is the text under the first `level`
 heading named `heading` (case-insensitive), or None. unread(text, end) lists the lines before
 `end` that may render otherwise than they are read here: odd fences and HTML blocks.
+code_lines(body) says of each line whether it is in a code block, also in a list item or a quote,
+and without_spans(line) empties the code spans of a line: a host links no issue from code.
 """
+import bisect
 import re
 
 # Only the marker: headings() strips the closing `#`s in Python. A lazy `(.*?)[ \t#]*$` here
@@ -173,6 +176,100 @@ def without_comments(body):
             read[n:], hidden = [line[:at]], n + 1
             break
     return COMMENT.sub("", "".join(read)).replace(MASK, "<!--"), hidden
+
+
+LIST_MARK = re.compile(r"(?:[-*+]|\d{1,9}[.)])(?= |$)")
+BREAK = re.compile(r"(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$")
+NESTED = 99  # list items in one another, or quotes, that are read, so that a long line is cheap
+
+
+def past_quotes(line, most=NESTED):
+    """(the line after its quote markers, `most` at most, how many there were)."""
+    for n in range(most):
+        text = line.lstrip(" ")
+        if not text.startswith(">") or len(line) - len(text) > 3:
+            return line, n
+        line = text[2:] if text.startswith("> ") else text[1:]
+    return line, most
+
+
+def past_markers(text, at, items):
+    """What follows the list markers that `text`, at column `at`, starts with. The column where the
+    text of each such item starts is added to `items`."""
+    while len(items) < NESTED:
+        mark = LIST_MARK.match(text)
+        if not mark or BREAK.match(text):
+            break
+        rest = text[mark.end():].lstrip(" ")
+        gap = len(text) - mark.end() - len(rest)
+        gap = gap if rest and gap < 5 else 1
+        at += mark.end() + gap
+        items.append(at)
+        text = text[mark.end() + gap:]
+        if text.startswith(" "):  # code in the item
+            break
+    return text
+
+
+def code_lines(body):
+    """(line, whether it is in a code block, fenced or indented) for each line, read by columns as
+    CommonMark does, in list items and quotes too. A line outside the list item or quote ends its
+    fence; a bare fence line after it is still read as the end of that one, and opens none."""
+    fence, cut, base = None, None, 0  # the open fence, one its container cut off, its column
+    items, quotes, para = [], 0, False  # the open list items' columns; whether in a paragraph
+    for raw in raw_lines(body):
+        line = raw.rstrip("\r\n")
+        text, depth = past_quotes(line.expandtabs(4), quotes if fence else NESTED)
+        at = len(text) - len(text.lstrip(" "))
+        text = text.strip(" ")
+        if fence and depth == quotes and (at >= base or not text):
+            end = fence_line(text)
+            if end and at - base < 4 and end[0].startswith(fence) and not end[1].strip():
+                fence = None
+            yield line, True
+            continue
+        if fence:
+            fence, cut = None, fence
+            text, depth = past_quotes(line.expandtabs(4))
+            at, text = len(text) - len(text.lstrip(" ")), text.strip(" ")
+        if depth != quotes:
+            items, para, quotes = [], para and depth < quotes, depth
+        starts = (LIST_MARK.match(text) or fence_line(text) or BREAK.match(text)
+                  or HEADING.match(text + " "))
+        if text and (starts or not para):
+            items = [column for column in items if column <= at]
+        base = items[-1] if items else 0
+        deep = bool(text) and at - base >= 4
+        if deep and not para:
+            yield line, True
+            continue
+        if not deep:
+            text = past_markers(text, at, items)
+            opens = fence_line(text)
+            if opens and not (cut and opens[0].startswith(cut) and not opens[1].strip()):
+                fence, base = opens[0], items[-1] if items else 0
+            cut = None if opens else cut
+            para = bool(text) and not (opens or BREAK.match(text) or HEADING.match(text + " "))
+        yield line, bool(fence)
+
+
+def without_spans(line):
+    """One line with each code span emptied. A backtick after a backslash opens none."""
+    runs = [m.span() for m in re.finditer("`+", line)]
+    out, at, by_length = [], 0, {}
+    for i, (start, end) in enumerate(runs):
+        by_length.setdefault(end - start, []).append(i)
+    for i, (start, end) in enumerate(runs):
+        if start < at:  # in the span before it
+            continue
+        before = line[max(at, runs[i - 1][1] if i else 0):start]
+        start += (len(before) - len(before.rstrip("\\"))) % 2
+        same = by_length.get(end - start, [])
+        later = bisect.bisect_right(same, i)
+        if later < len(same):
+            out.append(line[at:start] + "``")
+            at = runs[same[later]][1]
+    return "".join(out) + line[at:]
 
 
 def heading_text(rest):

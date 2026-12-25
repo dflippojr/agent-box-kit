@@ -83,7 +83,7 @@ owner's live data or a real repo. `tasksets/agent-ready.json` is a worked exampl
   (a regex matching a shell command that ran, even if it failed; a refused request does not
   count), `command_not_run` (fails on any matching request, refused or not), and `exit_zero` (an
   argv run in the workspace after the session; `{python}` is the running interpreter;
-  `timeout`, in whole seconds of at least 1, is 120 unless given). Patterns
+  `timeout`, in whole seconds from 1 to 3600, is 120 unless given). Patterns
   are Python regexes, case-sensitive unless they start with `(?i)`. A check may carry a `name`.
   A file check whose `path` is a link, or sits under one, fails with "is a symlink" and never
   reads the link's target.
@@ -93,7 +93,8 @@ owner's live data or a real repo. `tasksets/agent-ready.json` is a worked exampl
   supplied test file. A deleted suite can still exit 0 and match `command_run`.
 - Near-miss prompts share words or a domain with the skill but should not use it.
 - `python scripts/skill_eval.py check <task set>` validates it without running anything.
-  It refuses a lone UTF-16 surrogate (`\ud83d` without its other half) in any text.
+  It refuses a lone UTF-16 surrogate (`\ud83d` without its other half) in any text, in the
+  profile too.
 
 ## 2. Prove the isolation
 

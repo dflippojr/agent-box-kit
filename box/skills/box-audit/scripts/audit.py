@@ -130,15 +130,15 @@ def temp_dir(repo):
 
 def score(args, command, evidence, tmp, repo, work_root, live):
     """(exit code, card, its problems) of at most two judges. None starts once `live` has ended:
-    judge.run() looks at it before the start, and once more after its clean-up."""
+    isolation.run() looks at it before the start, and once more after its clean-up."""
     standard = scorecard.standard_hash()
     feedback, problems, text = None, None, ""
     for attempt in (1, 2):
         bundle = tmp / ("bundle%d" % attempt)
         judge.prepare(evidence, bundle, args.date, args.judge_line, feedback)
         raw = tmp / ("raw%d.md" % attempt)
-        code = judge.run(bundle, command, args.keep_env, args.copy_home, args.timeout,
-                         str(raw), work_root, protect=repo, live=live)
+        code = judge.run_or_say(bundle, command, args.keep_env, args.copy_home, args.timeout,
+                                str(raw), work_root, protect=repo, live=live)
         if code:
             return code, text, problems
         text = scorecard.stamp_standard(

@@ -88,7 +88,7 @@ def parse(text, dimensions):
     for m in reversed(list(re.finditer(r"\{", text))):
         try:
             data, _ = json.JSONDecoder().raw_decode(text[m.start():])
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(data, dict) or "winner" not in data:
             continue
