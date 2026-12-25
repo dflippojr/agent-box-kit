@@ -178,7 +178,8 @@ def test_a_long_line_is_judged_whole_or_not_at_all(tmp_path):
         run = "python" + flags + " " * (pad - 22 - len(flags)) + "scripts/check.py"
         for behind in (" | tee log", "; true", " --help"):
             assert not judged(tmp_path, changed("github/gate.yml", (GATE, run + behind)))["gate"][0]
-    assert "longer than" in judged(tmp_path, changed("github/gate.yml", (GATE, run)))["gate"][1]
+        assert pad < 200 or "ci.yml:36 (its line is longer than the audit reads)" in judged(
+            tmp_path, changed("github/gate.yml", (GATE, run + " | tee log")))["gate"][1]
 
 
 @pytest.mark.parametrize("late", ["    if: false\n", "    shell: pwsh\n"])
@@ -436,6 +437,26 @@ def test_no_line_takes_long():
                  "set -" + "eux" * n + "!\n" + GATE):
         bootstrap.ready_doubts("scripts/ready.sh", "set -e\n%s\n" % held, bootstrap.GATE, "main")
     assert time.time() - start < 5
+
+
+def test_a_script_named_on_very_many_lines_is_judged_soon(tmp_path):
+    start = time.time()
+    many = "needs: x\n        run: |" + ("\n          " + GATE) * 5000
+    ok, why = judged(tmp_path, changed("github/gate.yml", ("run: " + GATE, many)))["gate"]
+    assert not ok and "only the first 20 mentions are judged" in why and time.time() - start < 5
+
+
+@pytest.mark.parametrize("held", ["[,x]", "[x,,y]", "[x, ,y]", "[ , x]", "{>x}", "{a: *b}"])
+def test_what_yaml_does_not_allow_on_a_line_is_not_read(held):
+    with pytest.raises(bootstrap.NotRead):
+        bootstrap.read_yaml("a: %s\n" % held)
+
+
+def test_the_limits_are_the_audits_own():
+    long = "x" * (bootstrap.AUDIT_COMMAND + 1)
+    facts = collect.parse_workflow("jobs:\n  a:\n    steps:\n      - run: %s\n" % long)
+    assert [len(cmd) for _, _, cmd in facts["runs"]] == [bootstrap.AUDIT_COMMAND]
+    assert bootstrap.AUDIT_FILE == collect.MAX_READ
 
 
 def test_a_file_that_nests_too_deeply_is_not_read():
