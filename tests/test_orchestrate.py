@@ -1612,6 +1612,14 @@ COMMENTS = {
     "over several lines, after a tag and a NUL": (before_proof("<div>\0<!--\n\n-->"), False),
     "over two lines, after a NUL in a quote": (before_proof("> \0<!--\n-->"), False),
     "closed on its line, in a list item": (before_proof("- <!-- a -->\n- b"), True),
+    # Only plain spaces and tabs are whitespace on a fence line. Any other makes it uncertain.
+    "in a fence that opens with a no-break space": (
+        before_proof("```\u00a0html\n<!-- a note\n```"), False),
+    "after a fence that a no-break space keeps open": (
+        before_proof("```\ncode\n```\u00a0"), False),
+    "over two lines, after a no-break space and backticks": (
+        before_proof("-->\u00a0```\n\n<!-- a\nnote -->"), False),
+    "after a fence with an em space": (before_proof("```\ncode\n```\u2003\n<!-- a note"), False),
 }
 
 
@@ -1638,6 +1646,24 @@ def test_both_scripts_name_the_line_of_a_comment_that_hides_the_proof(tmp_path, 
                           capture_output=True, text=True)
     assert lint.returncode == 1 and "PR BODY: %s\n" % message in lint.stdout, lint.stdout
     assert handoff.proof_problems(body) == ["no '## Proof' section", message]
+
+
+@pytest.mark.parametrize("space", ["\u00a0", "\u2003"])
+def test_both_scripts_name_the_comment_that_hides_the_closing_reference(tmp_path, space):
+    good = fixture("pr_cases.json")["base"]["repos/owner/app/pulls/12"]["body"]
+    assert good.count("Closes #") == 1
+    line = next(l for l in good.split("\n") if l.startswith("Closes #"))
+    body = good.replace(line, "") + "\n\n## Notes\n\n```%shtml\n<!-- a note\n```\n\n%s\n" % (
+        space, line)
+    number = body.split("\n").index("<!-- a note") + 1
+    message = ("the `<!--` on line %d counts as a comment that hides everything after it; close it "
+               "on the same line, or remove it" % number)
+    lint = subprocess.run([sys.executable, str(PR_BODY_LINT), str(write(tmp_path, "b.md", body))],
+                          capture_output=True, text=True, encoding="utf-8")
+    assert lint.returncode == 1 and "PR BODY: %s\n" % message in lint.stdout, lint.stdout
+    assert handoff.proof_problems(body) == []
+    assert handoff.closing_problems(body, "the PR body") == [
+        "no closing reference (Closes #n) in the PR body", message]
 
 
 def filled_in_template(what, evidence):

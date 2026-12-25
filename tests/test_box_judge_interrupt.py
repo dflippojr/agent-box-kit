@@ -146,7 +146,11 @@ def test_what_a_judge_left_running_ends_with_it(owner, tmp_path):
 @pytest.mark.parametrize("old,new,cut,kept", [
     ('{"s": 1}', '{"s": 2}', False, False), ('{"s": 1}', '{"s": 2}', True, False),
     ('{"s": 1}', '', False, True), ('{"s": 1}', ' \n', False, True),
-    ('{"s": 1}', '{"s": 2', False, True), ('s = 1', 's = 2', False, False),
+    ('{"s": 1}', '{"s": 2', False, True), ('["s"]', '["t"]', True, False),
+    ('"s"', '"t"', True, False), ('12345678', '8765', False, False),
+    # Half of a number is a number, so it says nothing about the end of the file.
+    ('12345678', '8765', True, True), ('{"s": 1}', '1', True, True), ('1', '{"s": 1}', True, True),
+    ('s = 1', 's = 2', False, False),
     ('s = 1', '', False, True), ('s = 1', 's = ', True, True)])
 def test_an_empty_or_broken_login_never_replaces_a_good_one(tmp_path, capsys, old, new, cut, kept):
     """`cut`: the session was stopped, so a login in a format that cannot be checked may be half
