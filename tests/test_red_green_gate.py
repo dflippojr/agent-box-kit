@@ -7,7 +7,8 @@ import time
 
 import pytest
 
-from conftest import DEFAULTS, LEAVES, SCRIPTS, TERMINAL, git, py, run, running, wait_for, write
+from conftest import (DEFAULTS, LEAVES, SCRIPTS, TERMINAL, git, py, run, running, signal_group,
+                      wait_for, write)
 
 BUGGY = "def avg(total, n):\n    return total // n\n"
 FIXED = "def avg(total, n):\n    if n == 0:\n        return 0\n    return total // n\n"
@@ -229,7 +230,7 @@ def test_a_signal_stops_the_command_and_restores_the_tree(bug, name, fixed):
     terminal) does not reach it: the gate has to stop it, and take the patch out again."""
     with Running(*bug, fixed) as gate:
         gate.until_it_hangs()
-        os.killpg(gate.proc.pid, getattr(signal, name))
+        signal_group(gate.proc, getattr(signal, name))
         out, err = gate.proc.communicate(timeout=10)
         gate.assert_stopped(out, err)
         assert gate.proc.returncode == 2 and "interrupted by " + name in err, err
@@ -245,7 +246,7 @@ def test_a_signal_while_git_works_does_not_cut_it_short(bug, monkeypatch, step):
     with Running(*bug, True) as gate:
         if step == "take out":
             gate.until_it_hangs()
-            os.killpg(gate.proc.pid, signal.SIGINT)
+            signal_group(gate.proc, signal.SIGINT)
         out, err = gate.proc.communicate(timeout=15)
         gate.assert_stopped(out, err)
         assert gate.proc.returncode == 2 and "interrupted by SIGINT" in err, err
@@ -257,7 +258,7 @@ def test_a_signal_the_gate_was_started_to_ignore_stays_ignored(bug, name):
     """nohup, and a job a shell runs in the background."""
     with Running(*bug, True, ignore=name, sleep=2) as gate:
         gate.until_it_hangs()
-        os.killpg(gate.proc.pid, getattr(signal, name))
+        signal_group(gate.proc, getattr(signal, name))
         out, err = gate.proc.communicate(timeout=20)
         assert gate.proc.returncode == 0 and "RED->GREEN: PASS" in out, out + err
 
@@ -295,7 +296,7 @@ def test_a_reader_that_is_gone_does_not_change_the_exit_code(bug):
         os.close(writer)
         gate.until_it_hangs()
         os.close(reader)
-        os.killpg(gate.proc.pid, signal.SIGHUP)
+        signal_group(gate.proc, signal.SIGHUP)
         _, err = gate.proc.communicate(timeout=15)
         gate.assert_stopped("", err)
         assert gate.proc.returncode == 2, err
