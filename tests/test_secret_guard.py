@@ -578,6 +578,62 @@ def test_both_modes_read_nul_terminated_strings_one_by_one(repo, encoding, table
     assert "(%d chars)" % len(value) in scan(repo, "--tree").stdout
 
 
+# Characters with a byte that is an ASCII letter, digit, underscore or hyphen, and a few without.
+NEIGHBOURS = "\u3000\u3001\u3002\u300c\u300d\u3010\u3011\u3042\u302d\u2d30\u5f00\u4e5f\u0130\u0301" \
+             "\u00e9\u0100\uff1d\uffff\U0001f511\U00010000\U00013000"
+
+
+@pytest.mark.parametrize("encoding", WIDE)
+def test_both_modes_find_a_wide_value_between_any_two_characters(repo, encoding):
+    lines = ["one"] + [c + value + c for c in NEIGHBOURS for value in (AWS, GOOGLE)]
+    (repo / "a.txt").write_bytes("\n".join(lines + [""]).encode(encoding))
+    git(repo, "add", "a.txt")
+    assert_each_mode_prints(repo, *(
+        "a.txt:%d: %s... (%d chars)" % (n, found, size) for n, (found, size) in enumerate(
+            [("AWS access key id: AKIA", 20), ("Google API key: AIza", 39)] * len(NEIGHBOURS), 2)))
+
+
+@pytest.mark.parametrize("ending", ["", "\n"])
+@pytest.mark.parametrize("encoding", WIDE)
+def test_a_wide_value_at_the_end_of_a_file_is_found(repo, encoding, ending):
+    (repo / "a.txt").write_bytes(("one\n\u3000" + AWS + ending).encode(encoding))
+    git(repo, "add", "a.txt")
+    assert_each_mode_prints(repo, "a.txt:2: AWS access key id: AKIA... (20 chars)")
+
+
+@pytest.mark.parametrize("encoding", WIDE)
+def test_wide_text_is_read_as_its_decoding_is(monkeypatch, encoding):
+    """Random text. What the patterns find in it, with one sign for each character that is not
+    ASCII, is found in its bytes too, on the line that git counts, in pieces of any size."""
+    guard = secret_guard_module()
+    cfg = {"extra_patterns": [], "allow_substrings": [], "ignore_paths": []}
+    rnd, wanted = random.Random(encoding), 0
+    parts = [AWS, SKKEY, HF, JWT, GOOGLE, ASSIGNED, "token=", VALUE, " ", "-", "x", "=", "'", "\0",
+             "\r", "\n", "\r\n"]
+    for _ in range(400):
+        text = "".join(rnd.choice(parts) if rnd.random() < 0.5 else rnd.choice(NEIGHBOURS)
+                       if rnd.random() < 0.5 else chr(rnd.randint(0x80, 0xd7ff))
+                       for _ in range(rnd.randint(1, 25)))
+        raw = text.encode(encoding)
+        got = findings_in(guard, raw, 1 << 20, 1 << 16, monkeypatch)
+        for m in guard.re.finditer(r"[^\0\r\n]+", text):
+            plain = guard.re.sub(r"[^\x01-\x7f]", "\ufffd", m.group())
+            for label, rx in guard.PATTERNS:
+                for hit in rx.finditer(plain):
+                    value = guard.value_of(label, hit, cfg)
+                    if value is None:
+                        continue
+                    before = text[:m.start() + hit.start()].encode(encoding)
+                    # An earlier reading may have found it with a sign more or less at an end.
+                    assert any(n == before.count(b"\n") + 1 and name == label
+                               and (value in found or found in value)
+                               for n, name, found in got), (label, value, text, got)
+                    wanted += 1
+        for piece in (1, 7, 64):
+            assert findings_in(guard, raw, piece, 700, monkeypatch) == got, (piece, text)
+    assert wanted > 300
+
+
 # --- a record is read in pieces ---
 
 PIECE = 1 << 20
