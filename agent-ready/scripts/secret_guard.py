@@ -40,8 +40,9 @@ Design notes
     paths from the root, and --tree scans that subfolder, with paths from there.
   * Covered are values written out on one line, in text of one width on that line (plain, UTF-16
     or UTF-32), and set apart by a character such as a space, a quote or `=`. In UTF-16 and
-    UTF-32 text that is an ASCII character, or a NUL. Not covered: compressed, encrypted
-    or encoded (base64) data, values split over lines, file names, commit messages, a submodule's
+    UTF-32 text any character that is not ASCII sets a value apart too, and a name is read with
+    its value where all between them is ASCII. Not covered: compressed, encrypted or encoded
+    (base64) data, values split over lines, file names, commit messages, a submodule's
     own files, and any shape that no pattern describes.
   * A pre-commit hook is a safety net, not enforcement: `git commit --no-verify` skips it.
     Back it with a CI check (run `--tree`) if the repo matters.
@@ -73,9 +74,32 @@ MAX_FILE_BYTES = 1_000_000  # of the config
 PIECE = 1 << 20  # bytes read at a time from a record, however long it is
 OVERLAP = 1 << 16  # characters of a piece read again with the next: the longest match to rely on
 
-# UTF-16 and UTF-32: a NUL character next to the zero bytes of an ASCII one makes at least 2 of
-# them in a row, or 4.
-WIDE_GAPS = (2, 4)
+
+
+class Wide:
+    """A way to read UTF-16 text (width 2) or UTF-32 text (width 4) from its UTF-8 decoding. A NUL
+    character next to the zero bytes of an ASCII one makes at least width NULs in a row. An ASCII
+    character has all its zero bytes on one side: after it (little-endian) or before it. With
+    zeros given, any other character that is not NUL is a byte of a character that is not ASCII. A
+    sign that no pattern takes for a letter, a digit or a space stands in for it, one for one."""
+    # What ends a line for splitlines(). These stay, so that all ways agree on the rows.
+    ENDS = r"\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029"
+
+    def __init__(self, width, zeros=None):
+        self.width, self.after = width, zeros == "after"
+        nuls = r"\0{%d}" % (width - 1)
+        byte = r"[^\0%s]" % self.ENDS
+        self.other = zeros and re.compile(r"(?![\0-\x7f])%s|%s" % (byte, {
+            "after": "%s(?!%s)" % (byte, nuls), "before": "(?<!%s)%s" % (nuls, byte)}[zeros]))
+        self.end = re.compile(r"\0{%d,}" % width)
+
+    def read(self, text):
+        if self.other:
+            text = self.other.sub("\ufffd", text)
+        return self.end.sub("\n", text).replace("\0", "")
+
+
+WIDE = [Wide(2), Wide(4), Wide(2, "before"), Wide(2, "after"), Wide(4, "before"), Wide(4, "after")]
 
 
 class PerRun:
@@ -335,19 +359,13 @@ def places(text, start, end):
     return end - start - text.count("\0", start, end) - text.count("\n", start, end)
 
 
-def as_wide(text, gap):
-    """text without its NUL characters, where gap or more of them in a row end a string."""
-    return re.sub("\0{%d,}" % gap, "\n", text).replace("\0", "")
-
-
 class Reading:
     """One way to read a record that comes in pieces, with the findings scan_line() would have on
-    each of its lines. gap 0 reads the text as it is. Another gap reads wide text, which has NUL
-    bytes between the characters of an ASCII string: that many of them or more end a string, and
-    fewer are left out. Only the part of a line that a match can still reach is kept."""
+    each of its lines. wide is None for the text as it is, or one of WIDE. Only the part of a line
+    that a match can still reach is kept."""
 
     def __init__(self, cfg):
-        self.cfg, self.gap, self.nuls = cfg, 0, ""
+        self.cfg, self.wide, self.held = cfg, None, ""
         self.patterns = PATTERNS + cfg["extra_patterns"]
         self.place = 0  # of the first character of self.line in the record
         self.hits = [[] for _ in self.patterns]  # (start, end, label, value, row) by pattern
@@ -355,25 +373,37 @@ class Reading:
         self.allowed = set()  # rows with an allow marker
         self.start_line()
 
-    def with_gap(self, gap):
-        """This reading so far, to go on with another gap. Up to the first NUL all are the same."""
+    def going_on(self, wide):
+        """This reading so far, to go on as wide text from the first NUL. The text before it is
+        what a way without zeros reads there. For one with zeros it is no ASCII character, but for
+        the last one, which the NUL may belong to."""
         other = copy.copy(self)
-        other.gap, other.allowed = gap, set(self.allowed)
+        other.wide, other.allowed = wide, set(self.allowed)
         other.hits = [list(hits) for hits in self.hits]
         other.search_from = list(self.search_from)
+        if wide.other:
+            if wide.after:
+                other.held, other.line = self.line[-1:], self.line[:-1]
+            other.line = wide.read(other.line)
+            other.search_from = [0] * len(self.patterns)
+            other.hits = [[] for _ in self.patterns]
         return other
 
     def start_line(self):
         self.line = ""
         self.search_from = [0] * len(self.patterns)
 
-    def feed(self, text):
-        if self.gap:
-            # NUL bytes at the end may go on in the next piece. More than gap of them say no more.
-            text = self.nuls + text
-            body = text.rstrip("\0")
-            self.nuls = "\0" * min(len(text) - len(body), self.gap)
-            text = as_wide(body, self.gap)
+    def feed(self, text, last):
+        if self.wide:
+            text = self.held + text
+            if not last:
+                # NUL bytes at the end may go on in the next piece, and say what the character
+                # before them is. More than width of them say no more.
+                body = text.rstrip("\0")
+                body = body[:-1] if self.wide.after else body
+                self.held = text[len(body):len(body) + self.wide.width + 1]
+                text = body
+            text = self.wide.read(text)
         for part in text.splitlines(True):
             self.line += part
             text = part.splitlines()[0]
@@ -451,16 +481,16 @@ def scan_record(raw, stream, cfg):
         found = scan_lines(text, cfg)
         # Most records with NUL bytes hold nothing in any reading. That is quick to see here.
         if "\0" not in text or not (found or any(
-                scan_lines(wide, cfg) for wide in {as_wide(text, gap) for gap in WIDE_GAPS})):
+                scan_lines(read, cfg) for read in {wide.read(text) for wide in WIDE})):
             return found
     readings = [Reading(cfg)]
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     while raw:
         text = decoder.decode(raw, final=not more)
         if len(readings) == 1 and "\0" in text:
-            readings += [readings[0].with_gap(gap) for gap in WIDE_GAPS]
+            readings += [readings[0].going_on(wide) for wide in WIDE]
         for reading in readings:
-            reading.feed(text)
+            reading.feed(text, last=not more)
         raw, more = more, b"" if more.endswith(b"\n") or not more else stream.readline(PIECE)
     for reading in readings:
         reading.end_line()
