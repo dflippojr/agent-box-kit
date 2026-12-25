@@ -4,16 +4,16 @@ behind. Stdlib only; Python 3.8+. Not a script: box-audit's judge.py and audit.p
 skill-eval's runner.py and skill_eval.py, import it from box/lib (issue #36). judge.py's
 docstring states the isolation contract (`run`, `--keep-env`, `--copy-home`, `--work-root`).
 
-run(bundle, command, keep, copy, timeout, out, work_root, protect) starts command with
+run(bundle, command, keep, copy, timeout, out, work_root, protect, live) starts command with
 bundle/prompt.md on stdin, isolated, and returns judge.py run's exit code (0 output written, 1
 failed or timed out, 2 usage error). check_copy, unsafe_root, sweep, copy_home and write_back are
 its parts, which skill-eval's runner reuses with its own folder prefix and mark text.
 
 Every path digest, copy_home and write_back read, hash or copy comes from the command line
-(issue #47). Anything the session started can outlive it (run kills only the command, not its
-descendants) and can rename or replace anything in its run folder, the isolated home included.
-So both homes are opened as a paths.Anchor before the session starts, and every later read and
-write goes through those descriptors without following a link: the isolated home is never
+(issue #47). Anything the session started can outlive it (run ends only the command's process
+group) and can rename or replace anything in its run folder, the isolated home included. So both
+homes are opened as a paths.Anchor before the session starts, and every later read and write goes
+through those descriptors without following a link: the isolated home is never
 resolved again (review r2). Owner-side links that stay in the owner's home are resolved once,
 with paths.contained, when the file is copied. Each file is read once and only the bytes read are
 hashed or copied; each write is a new file renamed into place, so nothing at the destination is
@@ -21,6 +21,7 @@ written through. A session copy with other hard links is refused. Without folder
 (Windows) --copy-home is refused: check_copy says so, and Anchor raises.
 """
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -31,6 +32,7 @@ import time
 from pathlib import Path
 
 import paths
+from live import Ended, Live
 from paths import Anchor, contained, inside, is_link
 
 ALLOW_ENV = ("PATH", "PATHEXT", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "SystemDrive",
@@ -40,6 +42,9 @@ ALLOW_ENV = ("PATH", "PATHEXT", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC",
              "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
              "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE")
 STALE_SECONDS = 7200
+HALF = "the session was cut off, so it may be half written"
+KEPT = (".local", "state", "agent-box-kit", "kept-logins")  # below the owner's home, mode 700
+TOLD = set()  # the kept logins this process has named already
 OWN_MARK = ".box-audit-judge"  # written into each judge folder: only marked folders are swept
 REFUSED_NAME = re.compile(r"\.md$|instruction|memory|rules|prompt", re.I)
 INSTRUCTION_ENTRIES = ("AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md",
@@ -143,6 +148,40 @@ def isolated_env(home, keep):
     return env
 
 
+def kept_slot(original, real_home):
+    """Where keep_login() puts a copy of the login `original`: one place for each login, by its
+    resolved path."""
+    key = hashlib.sha256(os.fsencode(str(original))).hexdigest()[:16]
+    return real_home.real.joinpath(*KEPT) / ("%s.%s" % (original.name, key))
+
+
+def keep_login(original, data, real_home):
+    """Put a login that may be whole into its kept_slot(), in place of an earlier one, with mode
+    600, and say where. Not inside a git checkout, where it could be committed, and not through a
+    link, which may lead into one: then it is not kept."""
+    slot = kept_slot(original, real_home)
+    try:
+        for folder in slot.parents:
+            if os.path.lexists(str(folder / ".git")):
+                raise ValueError("%s is a git checkout" % folder)
+        real_home.write(slot, data, 0o600, make=True)
+    except (OSError, ValueError) as e:
+        return "it could not be kept (%s): if your login no longer works, log in again" % e
+    TOLD.add(slot)
+    return "if it is whole, it is your newest login: %s" % slot
+
+
+def tell_kept(original, real_home):
+    """Say once in a process where an earlier session's copy of this login is: the run that kept
+    it may have lost its terminal."""
+    slot = kept_slot(original, real_home)
+    if slot not in TOLD and os.path.lexists(str(slot)):
+        TOLD.add(slot)
+        print("judge: an earlier session was cut off and left its copy of %s, perhaps half "
+              "written: %s. Put it in place if it is whole and your login no longer works; else "
+              "delete it" % (original.name, slot), file=sys.stderr)
+
+
 def copy_home(home, copy, keep, real_home):
     """Copy each --copy-home file, already checked, from the owner's home into the empty
     isolated home in order, then make the isolated environment. `home` and `real_home` are
@@ -155,6 +194,7 @@ def copy_home(home, copy, keep, real_home):
     copied = []
     for rel in copy:
         src = contained(real_home.given / rel, real_home.given)  # resolved now, once
+        tell_kept(src, real_home)
         data, mode = real_home.read(src)
         dst = home.given / rel
         home.write(dst, data, mode, make=True)
@@ -182,9 +222,26 @@ def close(*anchors_):
 
 
 def run(bundle, command, keep=(), copy=(), timeout=1800, out=None, work_root=None,
-        protect=None):
+        protect=None, live=None):
     """Run the judge. `protect` is the audited checkout: the sweep never deletes it and a
-    --copy-home file that would be written back into it is refused."""
+    --copy-home file that would be written back into it is refused. `live` is the caller's Live
+    (box/lib/live.py), which ends the judge when the caller is told to stop. Without one, SIGINT,
+    SIGTERM and SIGHUP end it here; either way its folder is deleted and the code is 1, also when
+    the signal came after the judge had returned."""
+    if live is None:
+        live = Live()
+        with live.ended_by_signals():
+            code = _run(bundle, command, keep, copy, timeout, out, work_root, protect, live)
+    else:
+        code = _run(bundle, command, keep, copy, timeout, out, work_root, protect, live)
+    # Last, with the folder deleted and the old handlers back, so that no signal is missed.
+    if code == 0 and live.ended:
+        print("judge: %s" % live.ended, file=sys.stderr)
+        return 1
+    return code
+
+
+def _run(bundle, command, keep, copy, timeout, out, work_root, protect, live):
     prompt = Path(bundle) / "prompt.md"
     if not prompt.is_file():
         print("judge: %s not found; run prepare first" % prompt, file=sys.stderr)
@@ -218,16 +275,24 @@ def run(bundle, command, keep=(), copy=(), timeout=1800, out=None, work_root=Non
         if not exe:
             print("judge: command not found: %s" % command[0], file=sys.stderr)
             return 2
+        cut = True  # the judge was stopped, perhaps while it wrote its login
         try:
             with open(work / "prompt.md", "rb") as stdin:
-                p = subprocess.run([exe] + list(command[1:]), stdin=stdin, cwd=str(work), env=env,
-                                   capture_output=True, timeout=timeout)
+                p = live.run([exe] + list(command[1:]), stdin=stdin, cwd=str(work), env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+            cut = cut_off(p.returncode, p.left, live)
+        except Ended as e:
+            print("judge: %s" % e, file=sys.stderr)
+            return 1
         except subprocess.TimeoutExpired:
             print("judge: timed out after %ss" % timeout, file=sys.stderr)
             return 1
         finally:
             for original, dst, before in copied:
-                write_back(original, dst, before, home, real_home)
+                write_back(original, dst, before, home, real_home, cut)
+        if live.ended:
+            print("judge: %s" % live.ended, file=sys.stderr)
+            return 1
         text = p.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
         if p.returncode != 0 or not text.strip():
             print("judge: command exited %d with %d bytes of output\n%s" % (
@@ -245,14 +310,40 @@ def run(bundle, command, keep=(), copy=(), timeout=1800, out=None, work_root=Non
         shutil.rmtree(root, ignore_errors=True)
 
 
-def write_back(original, copy, before, home, real_home):
+def cut_off(code, left, live):
+    """Whether a session may have been ended in the middle of a write: it did not return (`code`
+    None), died of a signal (negative, or above 128 behind a shell), left something running in its
+    group (`left`), or the script was told to stop."""
+    return code is None or not 0 <= code <= 128 or left or bool(live.ended)
+
+
+def broken(data, was, cut):
+    """Why `data` cannot take the place of the login `was`, or None. Half a JSON file is not JSON;
+    of any other format nothing can be said when the session was cut_off() (`cut`)."""
+    if not data.strip():
+        return "the session left it empty"
+    try:
+        json.loads(was)
+    except (ValueError, RecursionError):
+        return HALF if cut else None
+    try:
+        json.loads(data)
+    except (ValueError, RecursionError):
+        return "it is no longer valid JSON"
+    return None
+
+
+def write_back(original, copy, before, home, real_home, cut=False):
     """Keep a login the judge refreshed, unless the owner's file changed meanwhile. `home` and
     `real_home` are the paths.Anchor objects opened before the session, so a session that
     replaced its home, or the run folder above it, still has only its own copy read. `original`
     was resolved when it was copied and is reached from the owner's home descriptor; a folder on
     it that has become a link since is refused. A copy that is a link, not a regular file or
-    hard linked is refused. The copy is read once, and the bytes hashed are the bytes written,
-    as a new file renamed over the original with the original's mode."""
+    hard linked is refused, and so is one that is broken(): `cut` is cut_off().
+    One that is only HALF known may be a complete refresh, so keep_login() keeps it for the owner to
+    look at.
+    The copy is read once, and the bytes hashed are the bytes written, as a new file renamed over
+    the original with the original's mode."""
     try:
         try:
             data = home.read(copy, single=True)[0]
@@ -260,6 +351,11 @@ def write_back(original, copy, before, home, real_home):
             return
         if hashlib.sha256(data).hexdigest() == before or digest(original, real_home) != before:
             return
+        why = broken(data, real_home.read(original)[0], cut)
+        if why == HALF:
+            why += "; " + keep_login(original, data, real_home)
+        if why:
+            raise ValueError(why)
         real_home.write(original, data)
         print("judge: wrote the refreshed %s back" % original.name, file=sys.stderr)
     except (OSError, ValueError) as e:

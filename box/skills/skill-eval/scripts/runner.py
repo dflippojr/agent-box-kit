@@ -44,10 +44,11 @@ failed); command_not_run fails on any request, refused or not.
 The run folder and the workspace are opened as folder handles before the session. Every read
 after it goes through those handles, one folder at a time with no link followed: the file
 checks, the snapshot and the fixture diffs. exit_zero starts inside the workspace from its
-handle (fchdir), never by its path. The agent runs in its own process group, killed when it
-returns or times out. The snapshot walks folders without recursion, down to MAX_DEPTH (64)
-levels: a folder below that is named as "(too deep, not read)" and no file check under it passes.
-It holds one handle per level of the path it is on, so at most MAX_DEPTH besides the workspace's.
+handle (fchdir), never by its path. The agent runs in its own process group, ended when it
+returns or times out, or when the run is stopped (box/lib/live.py). The snapshot walks folders
+without recursion, down to MAX_DEPTH (64) levels: a folder below that is named as "(too deep, not
+read)" and no file check under it passes. It holds one handle per level of the path it is on, so
+at most MAX_DEPTH besides the workspace's.
 A name that is not valid UTF-8 is shown with the bad bytes escaped (\\xff).
 
 Every read is capped by the file's size (fstat) before it starts, and never reads more than one
@@ -147,6 +148,7 @@ except ImportError:  # Windows: no resource limits to read
     resource = None
 
 import isolation as iso  # noqa: E402  box-audit's isolation: empty home, reduced env, safe work root
+from live import Live  # noqa: E402
 import paths  # noqa: E402  link detection and containment, shared with box-audit
 
 PREFIX = "skill-eval-run-"
@@ -510,14 +512,15 @@ def read_session(stdout, profile, skill):
 
 
 def grade(checks, work, result, commands, env=None, has_commands=True, files=None, guard=None,
-          start=None):
+          start=None, live=None):
     """One {"check", "pass", "detail"} per check. pass is None when it cannot be decided. An
     error grading a check fails it ("grading error: ValueError"), except harness_error(), which
     is raised: the caller makes the record infra.
     `commands` are read_commands() entries; `files` are the task's fixtures. `work` is a folder
     handle or a path, opened only when a check needs the workspace. `guard`, when given, returns
     why the workspace is no longer the session's, or None; exit_zero does not run while it says
-    so. `start`, when given (child_start()), also runs in exit_zero's child before the command."""
+    so. `start`, when given (child_start()), also runs in exit_zero's child before the command,
+    and `live` is the run's Live (box/lib/live.py), which ends the command with the run."""
     with contextlib.ExitStack() as stack:
         top = []
 
@@ -530,7 +533,7 @@ def grade(checks, work, result, commands, env=None, has_commands=True, files=Non
         for c in checks:
             try:
                 out.append(_grade_one(c, folder, result, commands, env, has_commands, files,
-                                      guard, start))
+                                      guard, start, live))
             except Exception as e:  # noqa: BLE001  the version's, unless the harness ran out
                 if harness_error(e):
                     raise
@@ -538,7 +541,8 @@ def grade(checks, work, result, commands, env=None, has_commands=True, files=Non
         return out
 
 
-def _grade_one(c, folder, result, commands, env, has_commands, files, guard, start=None):
+def _grade_one(c, folder, result, commands, env, has_commands, files, guard, start=None,
+               live=None):
     kind, ok, detail = c["type"], None, ""
     if kind.startswith("file_"):
         # A link at the path or above it is never followed: the check fails and says so.
@@ -600,8 +604,9 @@ def _grade_one(c, folder, result, commands, env, has_commands, files, guard, sta
                     start()
 
             try:
-                p = subprocess.run(argv, preexec_fn=enter, env=env,
-                                   capture_output=True, timeout=int(c.get("timeout", 120)))
+                p = (live or Live()).run(argv, preexec_fn=enter, env=env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE,
+                                         timeout=int(c.get("timeout", 120)))
                 ok, detail = p.returncode == 0, "exit %d" % p.returncode
             except (OSError, subprocess.SubprocessError) as e:  # TimeoutExpired too
                 if harness_error(e):
@@ -691,17 +696,6 @@ def folder_state(root, work, ids):
     if not same_folder(work, ids[1]):
         return "the workspace folder was replaced: %s" % work.name, False
     return None
-
-
-def end_group(proc):
-    """Stop every process left in the session's process group. A process that started its own
-    session escapes this; the readers after the session do not depend on it."""
-    killpg = getattr(os, "killpg", None)
-    if killpg is not None and proc is not None:
-        try:
-            killpg(proc.pid, signal.SIGKILL)
-        except OSError:  # the group has gone, or was never ours
-            pass
 
 
 def remove_run(root, work_root, ids, pin):
@@ -1081,15 +1075,24 @@ def folders_failed(record, checks, why, infra):
     return record
 
 
+def interrupted(record, checks, why):
+    """The record of a session that still ran or was being graded when the run was stopped. The
+    owner ended it, not the version, so it is infra. What it spent stays."""
+    return folders_failed(record, checks, why, True)
+
+
 def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, checks=(),
-            allow=None, model=None, budget=0.5, timeout=600, keep=(), copy=(), baseline=None):
+            allow=None, model=None, budget=0.5, timeout=600, keep=(), copy=(), baseline=None,
+            live=None):
     """Run one session and return its record. `copy` must already be checked. `baseline` is the
     run's harness_limits(), read before its first session (default: read now). A limit found
     lower than it before the agent starts was lowered while no session ran: a lowered soft limit
     is put back and the session runs; a lowered hard limit, or a lowered limit with the setup
     failing, gives not_started(), never infra. "cost_usd" is 0 until the agent has started; from
-    then on it is what the session reports, None when that cannot be read (charged at the cap)."""
-    files = files or {}
+    then on it is what the session reports, None when that cannot be read (charged at the cap).
+    `live` is the run's Live (box/lib/live.py): once it has ended, no agent starts, one that runs
+    is killed, and the record is interrupted()."""
+    files, live = files or {}, live or Live()
     record = {"exit": None, "timed_out": False, "seconds": 0.0, "cost_usd": 0.0, "result": None,
               "commands": [], "skill_used": None, "files": {}, "deleted": [], "diffs": {},
               "checks": [], "error": None, "infra": False}
@@ -1162,42 +1165,46 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
         if lowered and lowered[1]:
             return not_started(record, lowered)
         start, proc, lost, stdout, stderr = time.monotonic(), None, None, b"", b""
+        left = False
         try:
             try:
-                # Its own process group, stopped as soon as the session returns or times out.
+                # Its own process group, stopped as soon as the session returns or times out,
+                # or the run is stopped (live).
                 # It starts with the harness's limits, which the check just above compared
                 # with `limits`, putting back a lowered soft limit; no code runs in the child.
-                proc = subprocess.Popen([exe] + argv[1:], stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        cwd=str(work), env=env, start_new_session=True)
+                proc = live.start([exe] + argv[1:], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  cwd=str(work), env=env)
             except (OSError, ValueError) as e:  # only the start itself is the harness's
                 return could_not_start(e)
             record["cost_usd"] = None  # it started: what it spent is unknown until it is read
             try:
                 try:
-                    stdout, stderr = proc.communicate(prompt.encode("utf-8"), timeout=timeout)
+                    stdout, stderr = live.communicate(proc, prompt.encode("utf-8"), timeout)
                     record["exit"] = proc.returncode
                 except subprocess.TimeoutExpired:
                     record["timed_out"] = True
-                    end_group(proc)
-                    proc.kill()
+                    live.stop(proc)
                     try:
                         stdout, stderr = proc.communicate(timeout=10)
                     except subprocess.TimeoutExpired:  # a process outside the group holds a pipe
                         stdout, stderr = b"", b""
             except OSError as e:  # the session's: it can lower the limit that poll() needs
                 lost, stdout, stderr = e, b"", b""
-                end_group(proc)
+                live.stop(proc)
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
                     proc.kill()
                     proc.wait(timeout=10)
         finally:
-            end_group(proc)
+            if proc is not None:
+                left = live.stop(proc)
+                live.done(proc)
             # Before anything below opens a file: a lowered soft limit is put back here.
             lowered = limits_lowered(limits)
             record["seconds"] = round(time.monotonic() - start, 1)
+            cut = iso.cut_off(record["exit"], left, live)
             for original, dst, before in copied:
-                iso.write_back(original, dst, before, anchored, real_home)
+                iso.write_back(original, dst, before, anchored, real_home, cut)
         state = folder_state(root, work, ids)
         text = (stdout or b"").decode("utf-8", errors="replace")
         result, cost, commands, used = read_session(text, profile, skill or "")
@@ -1216,6 +1223,8 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
             return limits_failed(record, checks, lowered)
         if state:
             return folders_failed(record, checks, *state)
+        if live.ended:
+            return interrupted(record, checks, live.ended)
 
         def guard():
             moved = folder_state(root, work, ids)
@@ -1225,7 +1234,7 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
         try:
             record["checks"] = grade(checks, work_fd, result, commands, env,
                                      has_commands=bool(profile.get("commands")), files=files,
-                                     guard=guard, start=child_start(limits))
+                                     guard=guard, start=child_start(limits), live=live)
         except Exception as e:  # noqa: BLE001  the version's, unless the harness ran out
             if harness_error(e):  # no handle left, say: no check is decided
                 failure = "grading", e
@@ -1254,6 +1263,8 @@ def session(profile, prompt, work_root, skill=None, skill_dir=None, files=None, 
         state = folder_state(root, work, ids)
         if state:
             return folders_failed(record, checks, *state)
+        if live.ended:  # a check's command may have been killed with the run
+            return interrupted(record, checks, live.ended)
         if failure is not None:
             # The harness ran out of handles or memory reading the workspace after a session that
             # otherwise finished: infra, left out of the comparison. A session that already

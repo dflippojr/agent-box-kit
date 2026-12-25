@@ -1,6 +1,7 @@
 """Shared helpers. Tests use real git in temporary repositories; nothing is mocked."""
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -57,6 +58,75 @@ def git(repo, *args):
     proc = run(["git", "-C", str(repo)] + list(args))
     assert proc.returncode == 0, "git %s failed: %s" % (" ".join(args), proc.stderr)
     return proc.stdout
+
+
+def running(lock):
+    """Whether the process that locked this file still runs. Its id would not say: a dead process
+    keeps it until something waits for it."""
+    import fcntl
+    with open(str(lock)) as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+    return False
+
+
+def wait_for(what, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if what():
+            return True
+        time.sleep(0.05)
+    return bool(what())
+
+
+# Run with `python -c`, before the script and its arguments. A process that a shell started in the
+# background ignores SIGINT, so the script starts from the default actions, but for the signals
+# named in the first argument ("" for none), which it ignores, as under nohup.
+DEFAULTS = """import os, signal, sys
+for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+    ignored = name in sys.argv[1].split(",")
+    signal.signal(getattr(signal, name), signal.SIG_IGN if ignored else signal.SIG_DFL)
+os.execv(sys.executable, [sys.executable] + sys.argv[2:])
+"""
+# Runs its arguments in a new terminal, closes that terminal when its own stdin ends, and prints
+# the exit code.
+TERMINAL = """import os, pty, sys
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+sys.stdin.read()
+os.close(terminal)
+status = os.waitpid(pid, 0)[1]
+print(os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status))
+"""
+
+
+# An agent CLI that is stopped while it writes a refreshed login: with "finishes", SIGTERM lets it
+# write the rest; with "dies", half a login stays behind.
+MID_WRITE = """import os, signal, sys, time
+login = open(os.path.join(os.environ["HOME"], ".agent", "login.json"), "w")
+def finish(*args):
+    login.write('o"}')
+    login.close()
+    sys.exit(0)
+if sys.argv[1] == "finishes":
+    signal.signal(signal.SIGTERM, finish)
+login.write('{"session": "tw')
+login.flush()
+time.sleep(30)
+"""
+# Starts a process that holds a lock on the file named first, and returns without it.
+LEAVES = """import subprocess, sys, time, os
+code = ("import fcntl, os, sys, time; f = open(sys.argv[1] + '.tmp', 'w'); "
+        "fcntl.flock(f, fcntl.LOCK_EX); os.rename(sys.argv[1] + '.tmp', sys.argv[1]); "
+        "time.sleep(30)")
+null = subprocess.DEVNULL
+subprocess.Popen([sys.executable, "-c", code, sys.argv[1]], stdin=null, stdout=null, stderr=null)
+while not os.path.exists(sys.argv[1]):
+    time.sleep(0.02)
+"""
 
 
 def write(repo, name, text):

@@ -98,8 +98,9 @@ class UsageError(Exception):
 # ----- PR body: proof table and closing reference --------------------------------------------
 
 def strip_comments(text):
-    """text without HTML comments. One left open hides the rest of the text, as on the host."""
-    return re.sub(r"<!--.*?(?:-->|\Z)", "", (text or "").replace("\r\n", "\n"), flags=re.S)
+    """(text without HTML comments, the line of the one that hides the rest or None):
+    md.without_comments."""
+    return md.without_comments((text or "").replace("\r\n", "\n"))
 
 
 def cells(line):
@@ -107,10 +108,16 @@ def cells(line):
 
 
 def proof_problems(body):
-    """The PR body's proof against the rule in the README: a `## Proof` section holding a table
-    with Criterion, How verified and Evidence columns and at least one row with no empty cell,
-    then non-empty `### Not verified` and `### Gate changes` sections."""
-    text = strip_comments(body)
+    """What is wrong with the proof, and the line of a comment that hides the rest of the body."""
+    text, hidden = strip_comments(body)
+    out = shown_proof_problems(text)
+    return out + [md.HIDES % hidden] if out and hidden else out
+
+
+def shown_proof_problems(text):
+    """The PR body's proof, its comments removed, against the rule in the README: a `## Proof`
+    section holding a table with Criterion, How verified and Evidence columns and at least one row
+    with no empty cell, then non-empty `### Not verified` and `### Gate changes` sections."""
     found = md.headings(text)
     at = next((i for i, h in enumerate(found) if h[0] == 2 and h[1].lower() == "proof"), None)
     if at is None:
@@ -152,7 +159,7 @@ def proof_problems(body):
 
 
 def closing_refs(body):
-    return [m.group(0) for m in CLOSING.finditer(strip_comments(body))]
+    return [m.group(0) for m in CLOSING.finditer(strip_comments(body)[0])]
 
 
 # ----- host mode -----------------------------------------------------------------------------

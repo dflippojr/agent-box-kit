@@ -1542,8 +1542,125 @@ def test_a_proof_the_host_renders_as_code_or_html_is_not_ready(wrap):
 
 def test_an_unclosed_comment_hides_the_rest_of_the_body():
     good = fixture("pr_cases.json")["base"]["repos/owner/app/pulls/12"]["body"]
-    assert handoff.proof_problems("<!--\n" + proof_of(good)) == ["no '## Proof' section"]
+    assert handoff.proof_problems("<!--\n" + proof_of(good)) == [
+        "no '## Proof' section",
+        "the `<!--` on line 1 counts as a comment that hides everything after it; close it on the "
+        "same line, or remove it"]
     assert handoff.proof_problems(proof_of(good) + "\n\n<!-- left open\n") == []
+
+
+PR_BODY_LINT = (SCRIPTS.parents[1] / "skills" / "box-bootstrap" / "templates" / "scripts"
+                / "pr_body_lint.py")
+
+
+def before_proof(text):
+    return lambda body: body.replace("## Proof", text + "\n\n## Proof", 1)
+
+
+# (an edit of a good body, whether the owner still sees the whole proof on the host)
+COMMENTS = {
+    "no comment": (lambda b: b, True),
+    "closed, before the proof": (lambda b: b.replace("## Proof", "<!-- a\nnote -->\n\n## Proof"),
+                                 True),
+    "left open before the proof": (lambda b: b.replace("## Proof", "<!-- a note\n\n## Proof"),
+                                   False),
+    "around the proof": (lambda b: b.replace("## Proof", "<!--\n## Proof") + "\n-->\n", False),
+    "left open after a closed one": (
+        lambda b: b.replace("## Proof", "<!-- a --> <!-- b\n\n## Proof"), False),
+    "left open in the table": (lambda b: b.replace("| Negative", "<!--\n| Negative"), False),
+    "left open before the gate changes": (
+        lambda b: b.replace("### Gate changes", "<!--\n\n### Gate changes"), False),
+    "left open after the proof": (lambda b: b + "\n\n<!-- a note\n", True),
+    # In code it is text, and hides nothing.
+    "in a code span": (before_proof("It reads `<!--` and ``a ` <!--`` now."), True),
+    "in a fenced block": (before_proof("```html\n<!-- a note\n```"), True),
+    "in a code span in the table": (
+        lambda b: b.replace("| Negative", "| `<!--` Negative"), True),
+    "in a code span after a note of two lines": (
+        before_proof("<!-- a\nnote -->\n\nIt reads `<!--` now."), True),
+    # Not surely code on the host, so it still counts as a comment.
+    "in what may be a span of two lines": (before_proof("a ` b\n` <!-- ` c"), False),
+    "after an escaped backtick": (before_proof("a \\` <!-- ` c"), False),
+    "between backticks in two cells": (
+        lambda b: b.replace("| Negative", "| ` | <!-- ` | Negative"), False),
+    "in backticks in an HTML block": (before_proof("<details>\n`<!-- `\n</details>"), False),
+    "in backticks after a comment on its line": (before_proof("<!-- a --> `<!-- `"), False),
+    "after a fence that an indented line closed": (
+        before_proof("```\ncode\n  ```\n<!-- a note"), False),
+    "after a fence in a quote in a list": (
+        before_proof("1. > ~~~\n\n<div>`<!-- `</div>"), False),
+    "in a fence in a list item": (before_proof("- a\n\n  ```\n<!-- a note\n  ```"), False),
+    # A comment over several lines ends at its `-->` only when nothing can end its block earlier.
+    "over two lines, in a list item": (before_proof("- <!--\n-->"), False),
+    "over two lines, in a quote": (before_proof("> <!--\n-->"), False),
+    "over two lines, indented under a list item": (before_proof("- a\n\n  <!--\n-->"), False),
+    "over two lines, after a closed one": (before_proof("<!-- a --><!--\n-->"), False),
+    "over two lines, after the end of a longer one": (
+        before_proof("<!-- a\nnote --><!--\n-->"), False),
+    "over several lines, in an HTML block": (before_proof("<div>\n<!--\n\n-->"), False),
+    "over two lines, after an empty one and a list item": (
+        before_proof("<!-->\n- <!--\n-->"), False),
+    "over two lines, after a fence that an indented line closed": (
+        before_proof("```\ncode\n  ```\n<!-- a\nnote -->"), False),
+    "over several lines, with a blank line and a list in it": (
+        before_proof("<!-- a\n\n- note\n-->"), True),
+    "over two lines, right after a list item": (before_proof("- a\n<!-- a\nnote -->"), True),
+    "over two lines, after a tag and a backtick in a line": (
+        before_proof("Reads a<br>b, <https://ci.example.com/1> and 5 ` now.\n\n<!-- a\nnote -->"),
+        True),
+    # A NUL is no mark of the scripts' own: the host shows U+FFFD in its place.
+    "over several lines, after a tag and a NUL": (before_proof("<div>\0<!--\n\n-->"), False),
+    "over two lines, after a NUL in a quote": (before_proof("> \0<!--\n-->"), False),
+    "closed on its line, in a list item": (before_proof("- <!-- a -->\n- b"), True),
+}
+
+
+@pytest.mark.parametrize("edit,seen", COMMENTS.values(), ids=COMMENTS.keys())
+def test_the_pr_body_lint_and_handoff_check_agree_on_what_a_comment_hides(tmp_path, edit, seen):
+    """Two scripts read the same description, and neither can import the other: pr_body_lint.py
+    is copied into other repositories. So the same bodies go through both."""
+    good = fixture("pr_cases.json")["base"]["repos/owner/app/pulls/12"]["body"]
+    body = edit(good)
+    assert (body == good) == (edit is COMMENTS["no comment"][0]), "the edit changed nothing"
+    lint = subprocess.run([sys.executable, str(PR_BODY_LINT), str(write(tmp_path, "b.md", body))],
+                          capture_output=True, text=True)
+    assert (handoff.proof_problems(body) == []) == seen, handoff.proof_problems(body)
+    assert (lint.returncode, lint.stderr) == (0 if seen else 1, ""), lint.stdout
+
+
+@pytest.mark.parametrize("before,line", [("<!--", 3), ("- a\n- <!--\n-->", 4),
+                                         ("<!-- a\nnote -->\n\n> <!--\n-->", 6)])
+def test_both_scripts_name_the_line_of_a_comment_that_hides_the_proof(tmp_path, before, line):
+    body = "Fixes #7\n\n%s\n\n## Proof\n\nnone\n" % before
+    message = ("the `<!--` on line %d counts as a comment that hides everything after it; close it "
+               "on the same line, or remove it" % line)
+    lint = subprocess.run([sys.executable, str(PR_BODY_LINT), str(write(tmp_path, "b.md", body))],
+                          capture_output=True, text=True)
+    assert lint.returncode == 1 and "PR BODY: %s\n" % message in lint.stdout, lint.stdout
+    assert handoff.proof_problems(body) == ["no '## Proof' section", message]
+
+
+def filled_in_template(what, evidence):
+    """The kit's pull request template with its comments kept, two of them over several lines."""
+    text = (PR_BODY_LINT.parents[1] / "pull_request_template.md").read_text(encoding="utf-8")
+    assert len(re.findall(r"^<!--[^>]*\n[^>]*-->$", text, re.M)) == 2
+    for left, filled in (("Closes #<issue>", what + "\n\nCloses #7"),
+                         ("<criterion>", "it works"), ("<output, link or file>", evidence),
+                         ("<command you ran, or what you observed>", "`python scripts/check.py`")):
+        assert text.count(left) == 1
+        text = text.replace(left, filled)
+    return text.replace("### Gate changes", "Nothing on Windows.\n\n### Gate changes") + "\nnone\n"
+
+
+@pytest.mark.parametrize("what", ["A few words.", "- one\n- `List<int>` and a <kbd>key</kbd>",
+                                  "It reads `<!--` now.\n\n5 ` here.", "```\n<!-- code\n```"])
+@pytest.mark.parametrize("evidence", ["GATE_PASS", "see<br>log", "<https://ci.example.com/1>"])
+def test_the_filled_in_template_with_its_comments_passes_both(tmp_path, what, evidence):
+    body = filled_in_template(what, evidence)
+    lint = subprocess.run([sys.executable, str(PR_BODY_LINT), str(write(tmp_path, "b.md", body))],
+                          capture_output=True, text=True)
+    assert lint.returncode == 0, lint.stdout
+    assert handoff.proof_problems(body) == []
 
 
 def test_html_and_odd_fences_after_the_proof_do_not_count():

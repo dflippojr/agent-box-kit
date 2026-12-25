@@ -55,6 +55,11 @@ virtual environment in it, say). Without -B, a prefix inside the checkout is ref
 but what startup already wrote cannot be undone, and a Python installed inside the checkout is
 not detected. The script turns bytecode off at its first statement.
 
+From the first judge's start until the card is written, Ctrl+C, SIGTERM or a closed terminal ends
+the judge, no other judge starts, no card is written and the exit is 1; `judge.py` says what that
+does not cover. A signal that comes while the card is being written changes nothing: the card is
+whole, and the exit code is the card's.
+
 Exit codes: 0 card written and valid (or bundle written); 1 judge failed, or the card is still
 invalid after the retry (it is written anyway, with the problems printed); 2 usage error,
 including an --out or --bundle-only folder that cannot be made or written to. An --out like that
@@ -82,6 +87,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lib"))
 
 import collect  # noqa: E402
 import judge  # noqa: E402
+from live import Live  # noqa: E402
 import scorecard  # noqa: E402
 from paths import inside, startup_bytecode, unsafe_output, write_outside  # noqa: E402
 
@@ -120,6 +126,31 @@ def temp_dir(repo):
         if usable and not inside(Path(folder), repo):
             return os.path.abspath(folder), None
     return None, "no writable temp dir outside the audited repo; set TMPDIR to one"
+
+
+def score(args, command, evidence, tmp, repo, work_root, live):
+    """(exit code, card, its problems) of at most two judges. None starts once `live` has ended:
+    judge.run() looks at it before the start, and once more after its clean-up."""
+    standard = scorecard.standard_hash()
+    feedback, problems, text = None, None, ""
+    for attempt in (1, 2):
+        bundle = tmp / ("bundle%d" % attempt)
+        judge.prepare(evidence, bundle, args.date, args.judge_line, feedback)
+        raw = tmp / ("raw%d.md" % attempt)
+        code = judge.run(bundle, command, args.keep_env, args.copy_home, args.timeout,
+                         str(raw), work_root, protect=repo, live=live)
+        if code:
+            return code, text, problems
+        text = scorecard.stamp_standard(
+            scorecard.stamp_proven(clean(raw.read_text(encoding="utf-8"))), standard)
+        problems = scorecard.check(text)
+        if not problems or live.ended:
+            break
+        feedback = tmp / "feedback.md"
+        feedback.write_text("Problems found by card.py check:\n\n%s\n\nYour previous card:\n\n"
+                            "%s" % ("\n".join("- " + p for p in problems), text),
+                            encoding="utf-8")
+    return 0, text, problems
 
 
 def main(argv=None):
@@ -216,29 +247,19 @@ def main(argv=None):
                 raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
         except OSError as e:
             return cannot_write(out_dir, e)
-        standard = scorecard.standard_hash()
-        feedback, problems, text = None, None, ""
-        for attempt in (1, 2):
-            bundle = tmp / ("bundle%d" % attempt)
-            judge.prepare(evidence, bundle, args.date, args.judge_line, feedback)
-            raw = tmp / ("raw%d.md" % attempt)
-            code = judge.run(bundle, command, args.keep_env, args.copy_home, args.timeout,
-                             str(raw), args.work_root or tmp_root, protect=repo)
+        live = Live()
+        with live.ended_by_signals():
+            code, text, problems = score(args, command, evidence, tmp, repo,
+                                         args.work_root or tmp_root, live)
             if code:
                 return code
-            text = scorecard.stamp_standard(
-                scorecard.stamp_proven(clean(raw.read_text(encoding="utf-8"))), standard)
-            problems = scorecard.check(text)
-            if not problems:
-                break
-            feedback = tmp / "feedback.md"
-            feedback.write_text("Problems found by card.py check:\n\n%s\n\nYour previous card:\n\n"
-                                "%s" % ("\n".join("- " + p for p in problems), text),
-                                encoding="utf-8")
-        try:
-            write_outside(target, text, repo)
-        except OSError as e:
-            return cannot_write(target, e)
+            if live.ended:  # the last look: from here on the card is written whole
+                print("audit: %s; no card written" % live.ended, file=sys.stderr)
+                return 1
+            try:
+                write_outside(target, text, repo)
+            except OSError as e:
+                return cannot_write(target, e)
         print(target)
         if problems:
             print("CARD_INVALID after %d attempts:" % 2)
@@ -248,7 +269,8 @@ def main(argv=None):
         print("CARD_OK")
         return 0
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        with Live().ended_by_signals():  # a signal does not cut this short
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

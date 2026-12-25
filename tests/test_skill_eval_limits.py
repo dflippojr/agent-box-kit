@@ -302,7 +302,7 @@ def test_no_handle_left_at_an_open_while_grading_makes_the_record_infra(env, mon
 @needs_handles
 @pytest.mark.parametrize("code", [errno.EMFILE, errno.ENFILE], ids=errno.errorcode.get)
 def test_no_handle_left_starting_exit_zero_makes_the_record_infra(env, monkeypatch, code):
-    raised = armed_during_grade(monkeypatch, runner.subprocess, "run",
+    raised = armed_during_grade(monkeypatch, runner.subprocess, "Popen",
                                 lambda: no_handle(code))
     checks = [{"type": "exit_zero", "command": ["{python}", "-c", "pass"]}]
     record = session(env, env["a"], checks)

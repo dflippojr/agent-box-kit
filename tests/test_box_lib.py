@@ -1,7 +1,10 @@
 """box/lib: the one home of the helpers box scripts share (issue #36). Pure stdlib; real files,
 with a stat result faked only where a platform cannot make the file kind under test."""
+import ast
 import os
+import re
 import stat
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -274,3 +277,53 @@ def test_a_long_heading_line_is_read_in_linear_time(rest):
     start = time.perf_counter()
     assert len(md.headings("## " + rest + "\n")) == 1
     assert time.perf_counter() - start < 2  # quadratic takes far longer; linear is milliseconds
+
+
+@pytest.mark.parametrize("module", ["md", "live"])
+def test_a_helper_names_the_scripts_that_import_it(module):
+    """A change to the helper reaches each of them, so its docstring's first paragraph lists them:
+    all of them, and no other script."""
+    importers = set()
+    for path in (ROOT / "box").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = ([a.name for a in node.names] if isinstance(node, ast.Import) else
+                     [node.module] if isinstance(node, ast.ImportFrom) else [])
+            if module in names:
+                importers.add(path.name)
+    doc = ast.get_docstring(ast.parse(
+        (ROOT / "box" / "lib" / (module + ".py")).read_text(encoding="utf-8")))
+    assert set(re.findall(r"\w+\.py\b", doc.split("\n\n")[0])) == importers
+
+
+BARE_LOADS = {"live.py": ["libgcc_s.so.1"], "paths.py": ["kernel32"],
+              "secret_guard.py": ["kernel32"]}
+IMPORT_AS = """import ctypes, sys
+sys.path.insert(0, sys.argv[2])
+import subprocess, threading  # with the platform's own code
+loaded = []
+ctypes.CDLL = lambda name, *args, **kwargs: loaded.append(name)
+sys.platform = sys.argv[1]
+import live, isolation
+print(loaded)
+"""
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "freebsd14"])
+def test_only_linux_loads_a_library_by_a_bare_name(platform):
+    """The library is glibc's, so the other platforms load nothing when live.py is imported."""
+    done = subprocess.run([sys.executable, "-c", IMPORT_AS, platform, str(ROOT / "box" / "lib")],
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == ("['libgcc_s.so.1']" if platform == "linux" else "[]")
+
+
+def test_the_kit_loads_no_other_library():
+    """kernel32 is loaded only on Windows, where every process has it already."""
+    found = {}
+    for path in [p for top in ("box", "agent-ready") for p in (ROOT / top).rglob("*.py")]:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Call) and re.search(
+                    r"DLL|LoadLibrary|find_library|dlopen", ast.dump(node.func))
+                    and not isinstance(node.func.value, ast.Call)):
+                found.setdefault(path.name, []).append(ast.literal_eval(node.args[0]))
+    assert found == BARE_LOADS

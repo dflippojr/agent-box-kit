@@ -1,10 +1,13 @@
 import os
+import shutil
+import signal
+import subprocess
 import sys
 import time
 
 import pytest
 
-from conftest import SCRIPTS, git, py, run, write
+from conftest import DEFAULTS, LEAVES, SCRIPTS, TERMINAL, git, py, run, running, wait_for, write
 
 BUGGY = "def avg(total, n):\n    return total // n\n"
 FIXED = "def avg(total, n):\n    if n == 0:\n        return 0\n    return total // n\n"
@@ -153,6 +156,149 @@ def test_a_timeout_stops_what_the_command_started(bug, fixed):
     if os.name == "posix":
         time.sleep(5)  # it started before the timeout, so it would have written by now
         assert not (repo / "late.txt").exists()
+
+
+# --- a signal while the gate runs ---
+
+posix = pytest.mark.skipif(os.name != "posix", reason="no process groups or signals like these")
+# The test command: on one tree it hangs, holding a lock, as does a process it started.
+HOLDS = ("import fcntl, os, subprocess, sys, time\n"
+         "if len(sys.argv) > 1 or ('n == 0' in open('calc.py').read()) == %r:\n"
+         "    name = '../held-by-' + (sys.argv[1] if len(sys.argv) > 1 else 'command')\n"
+         "    if len(sys.argv) == 1:\n"
+         "        subprocess.Popen([sys.executable, __file__, 'child'])\n"
+         "    f = open(name + '.tmp', 'w')\n"
+         "    fcntl.flock(f, fcntl.LOCK_EX)\n"
+         "    os.rename(name + '.tmp', name)\n"
+         "    time.sleep(%d)\n"
+         "import calc\n"
+         "assert calc.avg(10, 0) == 0\n")
+# git, but one of its calls first sends the gate's group a signal, as an impatient owner does.
+IMPATIENT = """#!%s
+import os, signal, sys, time
+args = sys.argv[1:]
+step = ("take out" if "-R" in args and "--check" not in args else
+        "put in" if "apply" in args and "-R" not in args and "--check" not in args else
+        "first" if "rev-parse" in args else "")
+if step == %r:
+    os.killpg(os.getpgid(os.getppid()), signal.SIGINT)
+    time.sleep(0.3)
+os.execv(%r, ["git"] + args)
+"""
+
+
+class Running:
+    """The gate in a process group of its own, as a shell starts it, on a command that hangs on
+    the buggy tree or, with `fixed`, on the fixed one."""
+
+    def __init__(self, repo, patch, fixed, ignore="", around=(), sleep=20, stdout=None):
+        write(repo, "check.py", HOLDS % (fixed, sleep))
+        self.repo = repo
+        self.held = [repo.parent / "held-by-command", repo.parent / "held-by-child"]
+        self.proc = subprocess.Popen(
+            list(around) + [sys.executable, "-c", DEFAULTS, ignore,
+                            str(SCRIPTS / "red_green_gate.py"), "--fix", str(patch), "--dir",
+                            str(repo), "--", sys.executable, "check.py"],
+            stdin=subprocess.PIPE, stdout=stdout or subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.proc.kill()
+        self.proc.communicate()
+
+    def until_it_hangs(self):
+        assert wait_for(lambda: all(p.exists() for p in self.held), 20)
+        assert self.proc.poll() is None and all(map(running, self.held))
+
+    def assert_stopped(self, out, err):
+        assert wait_for(lambda: not any(running(p) for p in self.held if p.exists()), 3), (
+            "the command runs on")
+        assert (self.repo / "calc.py").read_text() == BUGGY and tree_is_clean(self.repo), out + err
+        assert "Traceback" not in err and "NOT restored" not in err, err
+        assert "PASS" not in out and "FAIL" not in out, out
+
+
+@posix
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])
+@pytest.mark.parametrize("fixed", [False, True], ids=["red run", "green run"])
+def test_a_signal_stops_the_command_and_restores_the_tree(bug, name, fixed):
+    """The command runs in a session of its own, so a signal to the gate's group (Ctrl+C, a closed
+    terminal) does not reach it: the gate has to stop it, and take the patch out again."""
+    with Running(*bug, fixed) as gate:
+        gate.until_it_hangs()
+        os.killpg(gate.proc.pid, getattr(signal, name))
+        out, err = gate.proc.communicate(timeout=10)
+        gate.assert_stopped(out, err)
+        assert gate.proc.returncode == 2 and "interrupted by " + name in err, err
+
+
+@posix
+@pytest.mark.parametrize("step", ["first", "put in", "take out"])
+def test_a_signal_while_git_works_does_not_cut_it_short(bug, monkeypatch, step):
+    """`take out` is the second Ctrl+C: the first one stopped the command."""
+    shim = write(bug[0].parent, "bin/git", IMPATIENT % (sys.executable, step, shutil.which("git")))
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", str(shim.parent), prepend=os.pathsep)
+    with Running(*bug, True) as gate:
+        if step == "take out":
+            gate.until_it_hangs()
+            os.killpg(gate.proc.pid, signal.SIGINT)
+        out, err = gate.proc.communicate(timeout=15)
+        gate.assert_stopped(out, err)
+        assert gate.proc.returncode == 2 and "interrupted by SIGINT" in err, err
+
+
+@posix
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])
+def test_a_signal_the_gate_was_started_to_ignore_stays_ignored(bug, name):
+    """nohup, and a job a shell runs in the background."""
+    with Running(*bug, True, ignore=name, sleep=2) as gate:
+        gate.until_it_hangs()
+        os.killpg(gate.proc.pid, getattr(signal, name))
+        out, err = gate.proc.communicate(timeout=20)
+        assert gate.proc.returncode == 0 and "RED->GREEN: PASS" in out, out + err
+
+
+@posix
+def test_what_a_command_left_running_ends_with_it(bug):
+    """The command returned, so no timeout and no signal ends what it started, which could still
+    write to the tree while the patch goes in or comes out."""
+    repo, patch = bug
+    write(repo, "check.py", "import sys\nfixed = 'n == 0' in open('calc.py').read()\n"
+          "sys.argv[1:] = ['../left-%s' % fixed]\n" + LEAVES + REPRO_TEST)
+    r = gate(repo, patch, "check.py")
+    assert r.returncode == 0, r.stdout + r.stderr
+    left = [repo.parent / "left-False", repo.parent / "left-True"]
+    assert all(p.exists() for p in left)
+    assert wait_for(lambda: not any(map(running, left)), 3), "it runs on"
+    assert tree_is_clean(repo)
+
+
+@posix
+def test_a_closed_terminal_stops_the_gate(bug):
+    """The real thing: everything the gate still prints fails."""
+    with Running(*bug, True, around=[sys.executable, "-c", TERMINAL]) as gate:
+        gate.until_it_hangs()
+        out, err = gate.proc.communicate("", timeout=15)
+        assert out.split() == ["2"], out + err
+        gate.assert_stopped("", err)
+
+
+@posix
+def test_a_reader_that_is_gone_does_not_change_the_exit_code(bug):
+    """A closed terminal ends `| tee` too."""
+    reader, writer = os.pipe()
+    with Running(*bug, True, stdout=writer) as gate:
+        os.close(writer)
+        gate.until_it_hangs()
+        os.close(reader)
+        os.killpg(gate.proc.pid, signal.SIGHUP)
+        _, err = gate.proc.communicate(timeout=15)
+        gate.assert_stopped("", err)
+        assert gate.proc.returncode == 2, err
 
 
 def test_missing_command_separator_and_patch_are_usage_errors(bug):

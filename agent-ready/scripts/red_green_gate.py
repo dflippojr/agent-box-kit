@@ -27,13 +27,17 @@ Verdicts and exit codes
                         the fix, or red for a reason that does not match --red-pattern
   2  harness error      a bad option (an invalid --red-pattern too), preflight failed, git
                         skipped part of the patch, the patch is not fully in the tree after
-                        applying it, command not found, timeout, or the tree could not be
-                        restored. Never treated as red: a broken harness proves nothing.
+                        applying it, command not found, timeout, a signal stopped the gate, or the
+                        tree could not be restored. Never treated as red: a broken harness
+                        proves nothing.
 
-On a timeout or an interrupt the gate stops the command and, on POSIX, everything it started: the
-command runs in its own process group. A process that moved to another group or session escapes
-this. On Windows only the command itself is stopped, so what it started can go on writing to the
-tree.
+On a timeout, Ctrl+C, SIGTERM or a closed terminal (SIGHUP) the gate stops the command and
+restores the tree; another signal does not cut that short. A signal it was started to ignore
+(nohup) stays ignored. The command runs in its own process group: on POSIX everything in it is
+stopped too, also when the command returned.
+Not covered: kill -9 and Ctrl+\\ leave the command running and the patch in the tree; Ctrl+Z stops
+only the gate; a process that moved to another group or session runs on; and on Windows only the
+command itself is stopped, so what it started can go on writing to the tree.
 
 The command is run without a shell (pass arguments after `--`). The model never decides the
 verdict; only the exit code of your command does.
@@ -54,13 +58,51 @@ class HarnessError(Exception):
     pass
 
 
+class Interrupted(BaseException):
+    """A signal told the gate to stop."""
+
+
+class Signals:
+    """After watch(), SIGINT, SIGTERM and SIGHUP are noted, and raise Interrupted only out of
+    `with signals:`, the wait for the command, or at check(). So git, and the clean-up after the
+    first signal, always finish."""
+
+    def __init__(self):
+        self.name, self.waiting = None, False
+
+    def watch(self):
+        for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)
+            if number is not None and signal.getsignal(number) not in (signal.SIG_IGN, None):
+                signal.signal(number, self.note)
+        return self
+
+    def note(self, number, frame):
+        self.name = self.name or signal.Signals(number).name
+        if self.waiting:
+            self.check()
+
+    def check(self):
+        if self.name:
+            self.waiting = False
+            raise Interrupted("interrupted by %s" % self.name)
+
+    def __enter__(self):
+        self.waiting = True
+        self.check()
+
+    def __exit__(self, *exc):
+        self.waiting = False
+
+
 # git's messages are localised; the "Skipped patch" check below must read the English ones.
 GIT_ENV = dict(os.environ, LC_ALL="C", LANGUAGE="C")
 
 
 def run_git(root, *args):
+    # Its own session: Ctrl+C must not end git halfway through a patch.
     return subprocess.run(["git", "-C", str(root)] + list(args), capture_output=True, text=True,
-                          env=GIT_ENV)
+                          env=GIT_ENV, start_new_session=True)
 
 
 def top_level(folder):
@@ -95,21 +137,19 @@ def tracked_dirty(root):
 
 def stop(proc):
     """Stop the command and, on POSIX, the process group it leads. The group's id is the command's
-    process id, which stays taken until the command is waited for, so no other group is hit."""
-    if proc.returncode is not None:  # already waited for
-        return
+    process id, which stays taken while the command or anything else in the group is there."""
     if os.name == "posix":
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:  # nothing in the group is left to stop
             pass
         proc.wait()
-    else:
+    elif proc.returncode is None:
         proc.kill()
         proc.communicate()  # as subprocess.run does there: let its pipe readers finish
 
 
-def run_command(cmd, root, timeout):
+def run_command(cmd, root, timeout, signals):
     try:
         # Disabling writes alone still permits reading existing stale bytecode.
         with tempfile.TemporaryDirectory(prefix="red-green-pyc-") as cache:
@@ -121,14 +161,15 @@ def run_command(cmd, root, timeout):
                                   stderr=subprocess.PIPE, text=True, errors="replace", env=env,
                                   start_new_session=True) as proc:
                 try:
-                    out, err = proc.communicate(timeout=timeout)
-                except BaseException:  # Ctrl-C too: it does not reach another session
+                    with signals:
+                        out, err = proc.communicate(timeout=timeout)
+                finally:  # also when it returned: what it left running could change the tree
                     stop(proc)
-                    raise
     except FileNotFoundError:
         raise HarnessError("command not found: %s" % cmd[0])
     except subprocess.TimeoutExpired:
         raise HarnessError("command timed out after %ss" % timeout)
+    signals.check()  # the same signal may have ended the command: its exit code proves nothing
     return proc.returncode, out + err
 
 
@@ -137,7 +178,8 @@ def tail(text, n):
     return "\n".join("    " + line for line in lines[-n:])
 
 
-def gate(root, patch, cmd, timeout, red_pattern, tail_lines):
+def gate(root, patch, cmd, timeout, red_pattern, tail_lines, signals=None):
+    signals = signals or Signals()
     root = Path(root).resolve()
     patch = Path(patch).resolve()
     if not patch.is_file():
@@ -155,7 +197,7 @@ def gate(root, patch, cmd, timeout, red_pattern, tail_lines):
     if skipped(check):
         raise HarnessError("git would skip part of the fix patch: %s" % ", ".join(skipped(check)))
 
-    code, out = run_command(cmd, root, timeout)
+    code, out = run_command(cmd, root, timeout, signals)
     if code == 0:
         print("RED->GREEN: FAIL")
         print("  The test PASSED on the buggy tree, so it does not reproduce the bug "
@@ -174,7 +216,7 @@ def gate(root, patch, cmd, timeout, red_pattern, tail_lines):
         raise HarnessError("could not apply the fix patch: %s" % applied.stderr.strip())
     try:
         assert_fully_applied(top, patch)
-        code, out = run_command(cmd, root, timeout)
+        code, out = run_command(cmd, root, timeout, signals)
     finally:
         reverted = run_git(top, "apply", "-R", str(patch))
         leftover = tracked_dirty(top)
@@ -190,6 +232,7 @@ def gate(root, patch, cmd, timeout, red_pattern, tail_lines):
             # Do not mask an in-flight exception; the caller sees exit 2 either way.
             raise SystemExit(2)
 
+    signals.check()
     if code != 0:
         print("RED->GREEN: FAIL")
         print("  The test still FAILS after the fix (exit %d). Either the test asserts the wrong "
@@ -200,6 +243,18 @@ def gate(root, patch, cmd, timeout, red_pattern, tail_lines):
     print("  [green] passed after the fix, as expected")
     print("RED->GREEN: PASS")
     return 0
+
+
+def flush():
+    """Send what a closed terminal or pipe does not take nowhere: Python would fail on it at
+    exit, and change the exit code."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except OSError:
+            null = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(null, stream.fileno())
+            os.close(null)
 
 
 def regex(text):
@@ -231,10 +286,16 @@ def main(argv=None):
     ap.add_argument("--tail", type=int, default=20, help="output lines to show on failure")
     args = ap.parse_args(opts)
     try:
-        return gate(args.dir, args.fix, cmd, args.timeout, args.red_pattern, args.tail)
-    except HarnessError as exc:
-        print("RED->GREEN: harness error: %s" % exc, file=sys.stderr)
+        return gate(args.dir, args.fix, cmd, args.timeout, args.red_pattern, args.tail,
+                    Signals().watch())
+    except (HarnessError, Interrupted, OSError) as exc:  # OSError: nobody reads the output, say
+        try:
+            print("RED->GREEN: harness error: %s" % exc, file=sys.stderr)
+        except OSError:
+            pass
         return 2
+    finally:
+        flush()
 
 
 if __name__ == "__main__":
