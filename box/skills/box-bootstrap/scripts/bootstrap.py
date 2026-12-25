@@ -171,7 +171,7 @@ def read(repo, rel, as_is=False):
         text = (Path(repo) / rel).read_bytes().decode("utf-8", errors="replace")
     except OSError:
         return None
-    return text if as_is else re.sub("^\ufeff|\r(?=\n)", "", text).replace("\r", "\n")
+    return text if as_is else re.sub("(?:^\ufeff)|(?:\r(?=\n))", "", text).replace("\r", "\n")
 
 
 def evidence(repo):
@@ -377,13 +377,18 @@ class Script(str):
     line = 0
 
 
-ENTRY = re.compile(r"([A-Za-z_][\w.-]*|\"on\"|'on'):(?: +(.*))?$", re.A)
-COMMENT = r"(?<! ) +#.*"
+ENTRY = re.compile(r"([A-Za-z_][\w.-]*|\"on\"|'on'):(?: +((?:[^ \n].*)?))?$", re.A)
 IN_QUOTES = r"\"(?:[^\"\\]|\\[\"\\])*\"|'[^']*'"
 ONE = r"(?: *(?:" + IN_QUOTES + r") *|[^\[\]{}#\"',?]*)"
 LIST = re.compile(r"\[(" + ONE + "(?:," + ONE + r")*)\](?: +#.*)?$")
 MAPPING = re.compile(r"\{(?:" + IN_QUOTES + r"|[^\[\]{}#\"'&*!|>%@`?])*\}(?: +#.*)?$")
 TEXT = re.compile(r"(?:[^\s\"'#{}\[\],&*!|>%@`?:-]|-(?=[^\s-]))(?:[^:]|:(?=[^ ]))*$")
+
+
+def uncommented(text):
+    """A line without the comment that a space and a # begin, and the spaces before it."""
+    held, begun, _ = text.partition(" #")
+    return held.rstrip(" ") if begun else text
 
 
 def scalar(text, n, entry=False):
@@ -402,7 +407,7 @@ def scalar(text, n, entry=False):
         return [scalar(part.strip(" "), n, True) for part in inside or [""]]
     if MAPPING.match(text):
         return NotKnown(text)
-    text = re.sub(COMMENT, "", text)
+    text = uncommented(text)
     if not TEXT.match(text) or "\t" in text:
         raise NotRead(n)
     if entry and (not PLAIN.match(text) or text.lower() in YAML_WORDS):
@@ -458,7 +463,7 @@ def block(lines, i, column):
         out = {} if out is None else out
         key, held = entry.group(1).strip("\"'"), (entry.group(2) or "").strip(" ")
         if held and held[0] != "#":
-            header = re.sub(COMMENT, "", held)
+            header = uncommented(held)
             if header in ("|", "|-", ">", ">-"):
                 out[key], i = script_block(lines, i, column, header)
                 continue
@@ -738,7 +743,7 @@ def ready_doubts(rel, text, script, base):
     out = []
     for n, held in enumerate(lines, 1):
         if script in held and not held.lstrip(" \t").startswith("#"):
-            command = re.sub(r"(?<![ \t])[ \t]+#.*", "", held).strip(" \t")
+            command = re.split(r"[ \t]#", held, maxsplit=1)[0].strip(" \t")
             if script not in command:
                 continue
             doubt = "the file has carriage returns, which a shell takes for text" if "\r" in text \
