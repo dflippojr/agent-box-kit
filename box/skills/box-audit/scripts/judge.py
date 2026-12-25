@@ -27,10 +27,13 @@ Usage:
               copied; if a folder on that path has since become a link, it is not written back, nor
               is an empty copy or a JSON file that is no longer valid JSON. A file in any other
               format may be half written when the judge was stopped, died of a signal or left a
-              process running: then your file stays, and the new one is kept beside it (mode 600,
-              a name ending in .not-copied-back-<8 hex digits>, printed on stderr). If it is whole
-              and your login no longer works, put it in place; else delete it. Not noticed: a judge
-              that fails by itself in the middle of a write.
+              process running: then your file stays, and the new one is kept (mode 600) in
+              ~/.local/state/agent-box-kit/kept-logins, one place for each login, which the next
+              one replaces. Its path is printed on stderr. When the terminal was closed nobody sees
+              that, so the next run that copies this login says once where it is. If it is whole
+              and your login no longer works, put it in place; else delete it. It is not kept when
+              that folder is inside a git checkout or reached through a link; stderr says so. Not
+              noticed: a judge that fails by itself in the middle of a write.
               Linux and macOS only: it needs folder descriptors (openat), so on Windows it is
               refused (exit 2).
   --work-root Where the judge's temporary home and working directory are made (default: the

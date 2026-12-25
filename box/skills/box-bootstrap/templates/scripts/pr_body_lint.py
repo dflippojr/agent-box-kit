@@ -172,7 +172,9 @@ def left_open(line):
 def without_comments(text):
     """(text without comments, the number of the line whose `<!--` hides everything after it, or
     None). A `<!--` that its line does not close hides the rest, unless marked() is certain that it
-    is code or that a later `-->` closes it. The lines keep their numbers."""
+    is code or that a later `-->` closes it. The lines keep their numbers. A NUL in the text becomes
+    U+FFFD, as on a host: marked() has its own use for it."""
+    text = text.replace("\0", "\ufffd")
     text = re.sub(r"\0<!--.*?-->", lambda m: "\n" * m.group().count("\n"), marked(text), flags=re.S)
     read, hidden = text.replace("\0<!--", "<!--").split("\n"), None
     for i, line in enumerate(read):

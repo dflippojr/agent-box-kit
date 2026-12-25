@@ -43,6 +43,8 @@ ALLOW_ENV = ("PATH", "PATHEXT", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC",
              "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE")
 STALE_SECONDS = 7200
 HALF = "the session was cut off, so it may be half written"
+KEPT = (".local", "state", "agent-box-kit", "kept-logins")  # below the owner's home, mode 700
+TOLD = set()  # the kept logins this process has named already
 OWN_MARK = ".box-audit-judge"  # written into each judge folder: only marked folders are swept
 REFUSED_NAME = re.compile(r"\.md$|instruction|memory|rules|prompt", re.I)
 INSTRUCTION_ENTRIES = ("AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md",
@@ -146,6 +148,40 @@ def isolated_env(home, keep):
     return env
 
 
+def kept_slot(original, real_home):
+    """Where keep_login() puts a copy of the login `original`: one place for each login, by its
+    resolved path."""
+    key = hashlib.sha256(os.fsencode(str(original))).hexdigest()[:16]
+    return real_home.real.joinpath(*KEPT) / ("%s.%s" % (original.name, key))
+
+
+def keep_login(original, data, real_home):
+    """Put a login that may be whole into its kept_slot(), in place of an earlier one, with mode
+    600, and say where. Not inside a git checkout, where it could be committed, and not through a
+    link, which may lead into one: then it is not kept."""
+    slot = kept_slot(original, real_home)
+    try:
+        for folder in slot.parents:
+            if os.path.lexists(str(folder / ".git")):
+                raise ValueError("%s is a git checkout" % folder)
+        real_home.write(slot, data, 0o600, make=True)
+    except (OSError, ValueError) as e:
+        return "it could not be kept (%s): if your login no longer works, log in again" % e
+    TOLD.add(slot)
+    return "if it is whole, it is your newest login: %s" % slot
+
+
+def tell_kept(original, real_home):
+    """Say once in a process where an earlier session's copy of this login is: the run that kept
+    it may have lost its terminal."""
+    slot = kept_slot(original, real_home)
+    if slot not in TOLD and os.path.lexists(str(slot)):
+        TOLD.add(slot)
+        print("judge: an earlier session was cut off and left its copy of %s, perhaps half "
+              "written: %s. Put it in place if it is whole and your login no longer works; else "
+              "delete it" % (original.name, slot), file=sys.stderr)
+
+
 def copy_home(home, copy, keep, real_home):
     """Copy each --copy-home file, already checked, from the owner's home into the empty
     isolated home in order, then make the isolated environment. `home` and `real_home` are
@@ -158,6 +194,7 @@ def copy_home(home, copy, keep, real_home):
     copied = []
     for rel in copy:
         src = contained(real_home.given / rel, real_home.given)  # resolved now, once
+        tell_kept(src, real_home)
         data, mode = real_home.read(src)
         dst = home.given / rel
         home.write(dst, data, mode, make=True)
@@ -303,8 +340,8 @@ def write_back(original, copy, before, home, real_home, cut=False):
     was resolved when it was copied and is reached from the owner's home descriptor; a folder on
     it that has become a link since is refused. A copy that is a link, not a regular file or
     hard linked is refused, and so is one that is broken(): `cut` is cut_off().
-    One that is only HALF known may be a complete refresh, so it is kept beside the original, as a
-    new file with mode 600, for the owner to look at.
+    One that is only HALF known may be a complete refresh, so keep_login() keeps it for the owner to
+    look at.
     The copy is read once, and the bytes hashed are the bytes written, as a new file renamed over
     the original with the original's mode."""
     try:
@@ -316,10 +353,7 @@ def write_back(original, copy, before, home, real_home, cut=False):
             return
         why = broken(data, real_home.read(original)[0], cut)
         if why == HALF:
-            odd = original.with_name("%s.not-copied-back-%s" % (original.name,
-                                                                 os.urandom(4).hex()))
-            real_home.write(odd, data, 0o600)
-            why += "; if it is whole, it is your newest login: %s" % odd
+            why += "; " + keep_login(original, data, real_home)
         if why:
             raise ValueError(why)
         real_home.write(original, data)
