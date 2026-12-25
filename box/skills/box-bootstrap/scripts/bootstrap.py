@@ -78,6 +78,10 @@ BOX = SKILL.parent.parent
 # evidence is the auditor's own, and nothing of box-audit is imported.
 COLLECT = BOX / "skills" / "box-audit" / "scripts" / "collect.py"
 COLLECT_SECONDS = 600
+# Where box-audit stops reading: a file at this many bytes, a command at this many characters.
+AUDIT_FILE, AUDIT_COMMAND = 200000, 200
+MENTIONS = 20  # of a script in one workflow; those after them are not judged
+TOO_LONG = "its line is longer than the audit reads"
 
 SUPPORTED = ["python"]
 STACK_MARKERS = {
@@ -158,14 +162,16 @@ def branches(repo):
             git(repo, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines()]
 
 
-def read(repo, rel):
-    """Text of a file in REPO, or None if it is missing, unreadable or behind a link."""
+def read(repo, rel, as_is=False):
+    """Text of a file in REPO, or None if it is missing, unreadable or behind a link. Unless it is
+    wanted as it is, a byte order mark is dropped and line ends read as LF."""
     if linked(repo, rel):
         return None
     try:
-        return (Path(repo) / rel).read_text(encoding="utf-8", errors="replace")
+        text = (Path(repo) / rel).read_bytes().decode("utf-8", errors="replace")
     except OSError:
         return None
+    return text if as_is else re.sub("^\ufeff|\r(?=\n)", "", text).replace("\r", "\n")
 
 
 def evidence(repo):
@@ -353,7 +359,10 @@ def values(profile, base, project, pr_template):
 # ----- what the collectors find -------------------------------------------------------------
 
 class NotRead(ValueError):
-    """A workflow with a line, its argument, in a form that read_yaml does not read."""
+    """A line, by its number, in a form that read_yaml does not read."""
+
+    def __str__(self):
+        return "line %s is in a form that is not read" % self.args
 
 
 class NotKnown:
@@ -368,11 +377,12 @@ class Script(str):
     line = 0
 
 
-ENTRY = re.compile(r"([A-Za-z_][\w.-]*):(?: +(.*))?$", re.A)
+ENTRY = re.compile(r"([A-Za-z_][\w.-]*|\"on\"|'on'):(?: +(.*))?$", re.A)
+COMMENT = r"(?<! ) +#.*"
 IN_QUOTES = r"\"(?:[^\"\\]|\\[\"\\])*\"|'[^']*'"
 ONE = r"(?: *(?:" + IN_QUOTES + r") *|[^\[\]{}#\"',?]*)"
 LIST = re.compile(r"\[(" + ONE + "(?:," + ONE + r")*)\](?: +#.*)?$")
-MAPPING = re.compile(r"\{(?:" + IN_QUOTES + r"|[^\[\]{}#\"'])*\}(?: +#.*)?$")
+MAPPING = re.compile(r"\{(?:" + IN_QUOTES + r"|[^\[\]{}#\"'&*!|>%@`?])*\}(?: +#.*)?$")
 TEXT = re.compile(r"(?:[^\s\"'#{}\[\],&*!|>%@`?:-]|-(?=[^\s-]))(?:[^:]|:(?=[^ ]))*$")
 
 
@@ -384,11 +394,12 @@ def scalar(text, n, entry=False):
         return re.sub(r"\\(.)", r"\1", held[1:-1]) if held[0] == '"' else held[1:-1]
     flow = LIST.match(text)
     if flow:
-        return [scalar(part.strip(" "), n, True) for part in re.findall(
-            "(?:" + IN_QUOTES + r"|[^,\"'])+", flow.group(1)) if part.strip(" ")]
+        inside = re.findall("(?:" + IN_QUOTES + r"|[^,\"'])+|(?<=,)(?=,)|^(?=,)", flow.group(1))
+        return [scalar(part.strip(" "), n, True) for part in inside] if flow.group(1).strip(
+            " ") else []
     if MAPPING.match(text):
         return NotKnown(text)
-    text = re.sub(r" +#.*", "", text)
+    text = re.sub(COMMENT, "", text)
     if not TEXT.match(text) or "\t" in text:
         raise NotRead(n)
     if entry and (not PLAIN.match(text) or text.lower() in YAML_WORDS):
@@ -429,7 +440,7 @@ def block(lines, i, column):
             break
         dash, entry = re.match(r"- +", text), ENTRY.match(text)
         if at > column or not (dash and not isinstance(out, dict) or
-                               entry and entry.group(1) not in (out or {})):
+                               entry and entry.group(1).strip("\"'") not in (out or {})):
             raise NotRead(i + 1)
         if dash:
             out = [] if out is None else out
@@ -442,9 +453,9 @@ def block(lines, i, column):
             out.append(value)
             continue
         out = {} if out is None else out
-        key, held = entry.group(1), (entry.group(2) or "").strip(" ")
+        key, held = entry.group(1).strip("\"'"), (entry.group(2) or "").strip(" ")
         if held and held[0] != "#":
-            header = re.sub(r" +#.*", "", held)
+            header = re.sub(COMMENT, "", held)
             if header in ("|", "|-", ">", ">-"):
                 out[key], i = script_block(lines, i, column, header)
                 continue
@@ -522,23 +533,48 @@ def only(held, *keys):
     return isinstance(held, dict) and set(held) <= set(keys)
 
 
-# The settings that may stand around a gate, each with what its value must be, given the default
-# branch (None: anything, or judged elsewhere).
+# What differs between a pull request and the default branch in the name of a group.
+OWN_GROUPS = ("github.ref", "github.sha", "github.event.pull_request.number || github.ref",
+              "github.event.pull_request.number || github.sha")
+
+
+def spares(value, base):
+    """Whether this `concurrency` never cancels a run in progress on the default branch: it cancels
+    none, or only those of pull requests, in a group that such a run is not in."""
+    if isinstance(value, str) and value:  # only the group's name
+        return True
+    if not only(value, "group", "cancel-in-progress"):
+        return False
+    cancel, group = value.get("cancel-in-progress", "false"), value.get("group")
+    return cancel == "false" or cancel in (
+        "${{ github.event_name == 'pull_request' }}",
+        "${{ github.ref != 'refs/heads/%s' }}" % base) and isinstance(group, str) and any(
+            "${{ %s }}" % own in group for own in OWN_GROUPS)
+
+
+# The settings that may stand around a gate, on each level, and what the value of some must be,
+# given the default branch. The audit judges `if`, `shell` and `runs-on`.
 SETTINGS = {
-    "env": lambda v, base: isinstance(v, dict) and not {
-        "BASH_ENV", "ENV", "PATH", "SHELLOPTS", "BASHOPTS", "PYTHONINSPECT"} & set(v),
+    "its step": {"name", "id", "run", "env", "shell", "if", "timeout-minutes", "continue-on-error"},
+    "its job": {"name", "runs-on", "steps", "permissions", "env", "defaults", "concurrency", "if",
+                "strategy", "outputs", "timeout-minutes", "continue-on-error"},
+    "the workflow": {"name", "run-name", "on", "permissions", "env", "defaults", "concurrency",
+                     "jobs"},
+}
+VALUES = {
+    "env": lambda v, base: isinstance(v, dict) and set(v) <= VARIABLES,
     "defaults": lambda v, base: only(v, "run") and only(v.get("run"), "shell"),
-    "concurrency": lambda v, base: only(v, "group", "cancel-in-progress") and v.get(
-        "cancel-in-progress", "false") in (
-            "false", "${{ github.event_name == 'pull_request' }}",
-            "${{ github.ref != 'refs/heads/%s' }}" % base),
+    "concurrency": spares,
     "strategy": lambda v, base: only(v, "matrix", "fail-fast", "max-parallel") and isinstance(
         v.get("matrix"), dict) and "exclude" not in v["matrix"] and all(
-            isinstance(held, list) for held in v["matrix"].values()),
+            held and isinstance(held, list) for held in v["matrix"].values()),
     "continue-on-error": lambda v, base: v == "false",
 }
-SETTINGS.update(dict.fromkeys(["name", "run-name", "on", "permissions", "jobs", "runs-on", "steps",
-                               "if", "timeout-minutes", "outputs", "id", "run", "shell"]))
+# The variables that may be set around a gate: they change what is printed, or hold what the kit's
+# own steps and a token need. Any other might change what the gate runs or finds.
+VARIABLES = {"APPROVED", "BASE_SHA", "PR_BODY", "GITHUB_TOKEN", "GH_TOKEN", "FORCE_COLOR",
+             "NO_COLOR", "PIP_DISABLE_PIP_VERSION_CHECK", "PYTHONDONTWRITEBYTECODE",
+             "PYTHONUNBUFFERED"}
 
 
 def steps(tree):
@@ -549,6 +585,18 @@ def steps(tree):
         for step in held if isinstance(held, list) else []:
             if isinstance(step, dict):
                 yield job, step
+
+
+def left_out(tree, facts, script):
+    """[(line, why it is no proof)] for each line of a step that names the script, is no comment,
+    and is not in the audit's list of commands, or not to its end."""
+    listed = {n: cmd for n, _, cmd in facts["runs"]}
+    runs = [step.get("run") for _, step in steps(tree)] if isinstance(tree, dict) else []
+    return [(n, TOO_LONG if n in listed else "its `if: false` never lets it run")
+            for run in runs if isinstance(run, Script)
+            for n, held in enumerate(run.split("\n"), run.line)
+            if script in held and not held.lstrip(" \t").startswith("#") and (
+                n not in listed or len(listed[n]) >= AUDIT_COMMAND and script not in listed[n])]
 
 
 @functools.lru_cache(maxsize=None)
@@ -580,19 +628,23 @@ def not_proven(tree, line, command, script, base):
     """Why the command on this line of a workflow is no proof that the script gates each change,
     or None if it is. This is the whole rule. All of it must hold, and what it does not name is not
     proof:
-      1. Every line of the workflow is in a form that read_yaml reads.
+      1. Every line of the workflow is in a form that read_yaml reads, and the audit reads the file
+         and the command to their end.
       2. The workflow runs on each change: the gate on `pull_request` and `push`, the other scripts
          on `pull_request` or `pull_request_target`, with no filter but those that the kit's own
          templates write.
-      3. The workflow, the job and the step have no settings but the SETTINGS, so that a failure
-         fails the job and no run on the default branch is cancelled while it is in progress.
+      3. The workflow, the job and the step have no settings but the SETTINGS, with these VALUES,
+         and set no variables but the VARIABLES: so the workflow starts, a failure fails the job,
+         and no run on the default branch is cancelled while it is in progress.
       4. The step runs the script: the gate as a command of its own, without arguments, after no
          other lines than options that keep a failure a failure; the other scripts with the very
          `run` and `env` of the kit's pr-checks.yml.
       5. box-audit says that the command surely runs (the caller asks that first).
     What the script does, and what the steps before it do, is not judged."""
-    if isinstance(tree, NotRead):
-        return "line %s is in a form that is not read" % tree
+    if isinstance(tree, str):
+        return tree
+    if len(command) >= AUDIT_COMMAND:
+        return TOO_LONG
     found = [(job, step) for job, step in steps(tree) if isinstance(step.get("run"), Script) and
              0 <= line - step["run"].line <= step["run"].count("\n")]
     if not found:
@@ -610,8 +662,14 @@ def not_proven(tree, line, command, script, base):
         return doubt
     for held, where in ((step, "its step"), (job, "its job"), (tree, "the workflow")):
         for key, value in held.items():
-            if key not in SETTINGS or SETTINGS[key] and not SETTINGS[key](value, base):
-                return "%s on %s is not known to keep it a gate" % (shown(key, value), where)
+            if key not in SETTINGS[where] or key in VALUES and not VALUES[key](value, base):
+                odd = sorted(set(value) - VARIABLES) if key == "env" and isinstance(
+                    value, dict) else []
+                return "%s on %s is not known to keep it a gate" % (
+                    "`%s` in `env`" % odd[0] if odd else shown(key, value), where)
+    if not all(isinstance(j, dict) and (j.get("runs-on") or j.get("uses"))
+               for j in tree["jobs"].values()):
+        return "a job without `runs-on` keeps the workflow from starting"
     if script == GATE:
         return event_doubt(tree, base, "pull_request") or event_doubt(tree, base, "push")
     return event_doubt(tree, base, "pull_request", "pull_request_target")
@@ -621,13 +679,14 @@ def ready_doubts(rel, text, script, base):
     """[(line, why it is no proof, or None)] for each line of a ready script that names the script,
     or None for a file of another type, which is not read. Known are the kit's own ready.py, and
     a shell script that runs the script on a line of its own after `set -e`."""
-    lines = text.split("\n")
     if rel.endswith(".py"):
+        text = text.replace("\r\n", "\n")
         own = text == render("neutral/ready.py", {"DEFAULT_BRANCH": base})
         name = script.rsplit("/", 1)[-1]
         return [(n, None if own else "not the kit's own ready.py; add steps to %s instead" % GATE)
-                for n, held in enumerate(lines, 1) if name in held][:1]
-    shell = re.match(r"#!(?:/usr)?/bin/(?:env )?(?:ba|da)?sh *$", lines[0])
+                for n, held in enumerate(text.split("\n"), 1) if name in held][:1]
+    lines = text.split("\n")
+    shell = re.match(r"#!(?:/usr)?/bin/(?:env )?(?:ba|da)?sh(?: -[eux]+)? *$", lines[0])
     if not shell and (lines[0].startswith("#!") or not rel.endswith(".sh")):
         return None
     behind = {GATE: "", "scripts/tamper_guard.py": " --base " + re.escape(shlex.quote(base)),
@@ -635,10 +694,11 @@ def ready_doubts(rel, text, script, base):
     out = []
     for n, held in enumerate(lines, 1):
         if script in held and not held.lstrip(" \t").startswith("#"):
-            command = re.sub(r"[ \t]+#.*", "", held).strip(" \t")
+            command = re.sub(r"(?<![ \t])[ \t]+#.*", "", held).strip(" \t")
             if script not in command:
                 continue
-            doubt = command_doubt(command, lines[:n - 1], script, behind)
+            doubt = "the file has carriage returns, which a shell takes for text" if "\r" in text \
+                else command_doubt(command, lines[:n - 1], script, behind)
             if not doubt and not any(re.match(r" *set -[ux]*e", b) for b in lines[:n - 1]):
                 doubt = "no `set -e` before it"
             out.append((n, doubt))
@@ -653,16 +713,17 @@ def present(repo, profile, evidence, base):
     workflows, trees = ci["workflows"], {}
     for wf in workflows:
         try:
-            trees[wf] = read_yaml(read(repo, wf) or "")
+            trees[wf] = read_yaml(read(repo, wf) or "") if len((read(
+                repo, wf, as_is=True) or "").encode("utf-8")) <= AUDIT_FILE else (
+                    "the file is longer than %d bytes, where the audit stops" % AUDIT_FILE)
         except NotRead as exc:
-            trees[wf] = exc
+            trees[wf] = str(exc)
 
     def in_workflows(script):
         maybe, doubts = [], []
         for wf, facts in sorted(workflows.items()):
-            for n, _, cmd in facts["runs"]:
-                if script not in cmd:
-                    continue
+            named = [(n, cmd) for n, _, cmd in facts["runs"] if script in cmd]
+            for n, cmd in named[:MENTIONS]:
                 if n in facts["unclear"]:
                     maybe.append("%s:%d%s" % (
                         wf, n, " (shell not known to be bash or sh; a bash script needs "
@@ -672,13 +733,17 @@ def present(repo, profile, evidence, base):
                 if not doubt:
                     return True, ""
                 doubts.append("%s:%d (%s)" % (wf, n, doubt))
+            doubts += ["%s:%d (%s)" % (wf, n, doubt) for n, doubt in
+                       left_out(trees[wf], facts, script)[:MENTIONS] + [
+                           (n, "only the first %d mentions are judged" % MENTIONS)
+                           for n, _ in named[MENTIONS:MENTIONS + 1]]]
         return False, ("; found, but it may not run: %s" % ", ".join(maybe) if maybe else "") + (
             "; not proven: %s" % ", ".join(doubts) if doubts else "")
 
     def in_ready(script):
         unread, doubts = [], []
         for rel in sorted(by_name["protection"]["data"]["ready_scripts"]):
-            found = ready_doubts(rel, read(repo, rel) or "", script, base)
+            found = ready_doubts(rel, read(repo, rel, as_is=True) or "", script, base)
             if found is None:
                 unread.append(rel)
             for n, doubt in found or []:
@@ -1027,6 +1092,8 @@ def run(args):
         print("Round %d: missing %s; wrote %s; committed %s" % (
             n, ", ".join(i[0] for i in missing) or "nothing", ", ".join(written),
             git(repo, "rev-parse", "--short=12", "HEAD")))
+        for key in [i[0] for i in missing if "; " in found[i[0]][1]]:  # it names what was there
+            print("  %s: %s" % (key, found[key][1]))
     found = present(repo, profile, evidence(repo), base)
     if git(repo, "rev-parse", base_ref) != base_commit:
         raise Failure(3, "the default branch %s moved during the run" % base)

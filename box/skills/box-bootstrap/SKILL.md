@@ -105,11 +105,12 @@ collectors, but they prove nothing until a worker fills them in from the code.
 
 - A gate or a pull request check counts only in a form that is known to protect each change. The
   whole rule is the text of `not_proven()` in `scripts/bootstrap.py`: the events and their
-  filters, the settings around the command, and the command itself. All else is "not proven", with
-  the line and the reason. The usual fixes: give `python scripts/check.py` a step of its own,
-  without `needs` or `continue-on-error`; on a runner from a matrix, a Windows runner or a
-  self-hosted one, set `shell: bash`; keep `env` and `run` of the two checks as the kit's
-  `pr-checks.yml` has them.
+  filters, the settings and variables around the command, and the command itself. All else is "not
+  proven", with the line and the reason. The usual fixes: give `python scripts/check.py` a step of
+  its own, without `needs` or `continue-on-error`; set no `env` around it that is not on the list
+  there; put `${{ github.ref }}` in the name of a `concurrency` group that cancels runs; on a
+  runner from a matrix, a Windows runner or a self-hosted one, set `shell: bash`; keep `env` and
+  `run` of the two checks as the kit's `pr-checks.yml` has them.
 - Of the ready scripts, the kit's own unchanged `ready.py` counts, and a shell script (`.sh`, or
   no suffix and a shell first line) that has `set -e` and then the script on a line of its own.
   Add steps to `scripts/check.py`, not to `ready.py`. Files of other types are reported as not
