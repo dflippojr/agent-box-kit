@@ -544,8 +544,11 @@ OWN_GROUPS = {"%s%s" % (first, last) for last in ("github.sha", "github.run_id")
 
 
 def expressions(text):
-    """What stands in each ${{ }} of a text, without the spaces around it."""
-    return [held.strip(" ") for held in re.findall(r"\$\{\{([^{}]*)\}\}", text)]
+    """What stands in each ${{ }} of a text, without the spaces around it. Nothing if a ${{ or }}
+    is left over: then one may be text inside another."""
+    parts = re.split(r"\$\{\{([^{}]*)\}\}", text)
+    left = any("${{" in part or "}}" in part for part in parts[::2])
+    return [] if left else [held.strip(" ") for held in parts[1::2]]
 
 
 def spares(value, base):
@@ -668,9 +671,9 @@ def not_proven(tree, line, command, script, base):
          on `pull_request` or `pull_request_target`, with no filter but those that the kit's own
          templates write.
       3. The workflow, the job and the step have no settings but the SETTINGS, with these VALUES,
-         and set no variables but the VARIABLES: so a failure fails the job, and no newer run in
-         this file cancels one on the default branch. Whether GitHub accepts the file is not
-         checked in full, nor whether another file uses the same group.
+         and set no variables but the VARIABLES: so a failure fails the job, and no newer run of
+         this file for another commit cancels one on the default branch. Whether GitHub accepts the
+         file is not checked in full, nor whether another file uses the same group.
       4. The step runs the script: the gate as a command of its own, without arguments, after no
          other lines than options that keep a failure a failure; the other scripts with the very
          `run` and `env` of the kit's pr-checks.yml.

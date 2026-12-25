@@ -109,9 +109,9 @@ collectors, but they prove nothing until a worker fills them in from the code.
   proven" or "may not run", with the line and the reason. The usual fixes: give `python
   scripts/check.py` a step of its own, without `needs` or `continue-on-error`; set no `env` around
   it that is not on the list there; put `${{ github.sha }}` in the name of a `concurrency` group,
-  as the kit's `gate.yml` does, so that no newer run replaces one on the default branch; on a
-  runner from a matrix, a Windows runner or a self-hosted one, set `shell: bash`; keep `env` and
-  `run` of the two checks as the kit's `pr-checks.yml` has them.
+  as the kit's `gate.yml` does, so that no newer run for another commit replaces one on the default
+  branch; on a runner from a matrix, a Windows runner or a self-hosted one, set `shell: bash`; keep
+  `env` and `run` of the two checks as the kit's `pr-checks.yml` has them.
 - Of the ready scripts, the kit's own unchanged `scripts/ready.py` counts, and a shell script
   (`.sh`, or no suffix and a shell first line) that has `set -e` and then the script on a line of
   its own. Add steps to `scripts/check.py`, not to `ready.py`. Files of other types are reported
