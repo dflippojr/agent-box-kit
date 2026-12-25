@@ -522,18 +522,20 @@ def only(held, *keys):
     return isinstance(held, dict) and set(held) <= set(keys)
 
 
-# The settings that may stand around a gate, each with what its value must be (None: anything, or
-# judged elsewhere).
+# The settings that may stand around a gate, each with what its value must be, given the default
+# branch (None: anything, or judged elsewhere).
 SETTINGS = {
-    "env": lambda v: isinstance(v, dict) and not {"BASH_ENV", "ENV", "PATH", "SHELLOPTS",
-                                                  "BASHOPTS", "PYTHONINSPECT"} & set(v),
-    "defaults": lambda v: only(v, "run") and only(v.get("run"), "shell"),
-    "concurrency": lambda v: only(v, "group", "cancel-in-progress") and v.get(
-        "cancel-in-progress", "false") in ("false", "${{ github.event_name == 'pull_request' }}"),
-    "strategy": lambda v: only(v, "matrix", "fail-fast", "max-parallel") and isinstance(
+    "env": lambda v, base: isinstance(v, dict) and not {
+        "BASH_ENV", "ENV", "PATH", "SHELLOPTS", "BASHOPTS", "PYTHONINSPECT"} & set(v),
+    "defaults": lambda v, base: only(v, "run") and only(v.get("run"), "shell"),
+    "concurrency": lambda v, base: only(v, "group", "cancel-in-progress") and v.get(
+        "cancel-in-progress", "false") in (
+            "false", "${{ github.event_name == 'pull_request' }}",
+            "${{ github.ref != 'refs/heads/%s' }}" % base),
+    "strategy": lambda v, base: only(v, "matrix", "fail-fast", "max-parallel") and isinstance(
         v.get("matrix"), dict) and "exclude" not in v["matrix"] and all(
             isinstance(held, list) for held in v["matrix"].values()),
-    "continue-on-error": lambda v: v == "false",
+    "continue-on-error": lambda v, base: v == "false",
 }
 SETTINGS.update(dict.fromkeys(["name", "run-name", "on", "permissions", "jobs", "runs-on", "steps",
                                "if", "timeout-minutes", "outputs", "id", "run", "shell"]))
@@ -608,7 +610,7 @@ def not_proven(tree, line, command, script, base):
         return doubt
     for held, where in ((step, "its step"), (job, "its job"), (tree, "the workflow")):
         for key, value in held.items():
-            if key not in SETTINGS or SETTINGS[key] and not SETTINGS[key](value):
+            if key not in SETTINGS or SETTINGS[key] and not SETTINGS[key](value, base):
                 return "%s on %s is not known to keep it a gate" % (shown(key, value), where)
     if script == GATE:
         return event_doubt(tree, base, "pull_request") or event_doubt(tree, base, "push")
