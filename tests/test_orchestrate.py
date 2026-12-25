@@ -10,11 +10,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
 
 from conftest import git, write
+from test_box_bootstrap import CLOSING_IN_TEXT
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "box" / "orchestrate" / "scripts"
@@ -834,6 +836,26 @@ def test_proof_rule_details():
     assert handoff.closing_refs(commented) == []
     assert handoff.closing_refs("Fixes: owner/app#9 and resolves #3") == ["Fixes: owner/app#9",
                                                                           "resolves #3"]
+
+
+@pytest.mark.parametrize("text, counts", CLOSING_IN_TEXT + [
+    ("Write `Closes #7` in it", False), ("Write ``a ` Closes #7`` in it", False),
+    ("`Closes #7` and a stray `` here", False), ("Closes `x` #7", False),
+    ("The `x` closes #7", True), ("a stray ` closes #7", True), ("\\`Closes #7\\`", True),
+    ("\\\\`Closes #7`", False), ("`x\\` closes #7 `y`", True)])
+def test_a_closing_reference_that_stands_only_in_code_does_not_count(text, counts):
+    """Issue #119: the host links no issue from code."""
+    problems = handoff.closing_problems("Intro.\n\n%s\n" % text, "the PR body")
+    assert problems == ([] if counts else ["no closing reference (Closes #n) in the PR body"])
+
+
+@pytest.mark.parametrize("line", ["- " * 30000 + "x", "> " * 30000 + "x", "`\\" * 30000,
+                                  "a " + "`" * 60000, "` `` " * 12000, " " * 60000 + "x"],
+                         ids=["items", "quotes", "escaped", "run", "spans", "spaces"])
+def test_a_long_line_is_read_for_closing_references_in_little_time(line):
+    start = time.monotonic()
+    assert handoff.closing_refs(line + "\n\nCloses #7") == ["Closes #7"]
+    assert time.monotonic() - start < 3
 
 
 @pytest.mark.parametrize("case, code, first", [

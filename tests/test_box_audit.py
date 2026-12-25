@@ -1894,6 +1894,31 @@ def test_probe_with_a_command_that_cannot_start_exits_2(owner, capsys, monkeypat
     assert out == "" and err.startswith("judge: cannot run %s: " % command) and err.count("\n") == 1
 
 
+@pytest.mark.skipif(os.name == "nt", reason="needs a shebang and file modes")
+@pytest.mark.parametrize("how", ["a relative path", "no interpreter"])
+@pytest.mark.parametrize("entry", ["judge.py run", "audit.py"])
+def test_a_judge_that_cannot_start_is_one_line_and_exit_1(box_repo, owner, capsys, monkeypatch,
+                                                          entry, how):
+    """Issue #119. The judge starts in a folder of its own, so a relative path that was found here
+    is not there."""
+    body = "#!/bin/sh\ncat\n" if how == "a relative path" else "#!/no-such-interpreter\n"
+    tool = write(owner["tmp"] / "cli", "tool", body)
+    tool.chmod(0o755)
+    monkeypatch.chdir(tool.parent)
+    command = "./tool" if how == "a relative path" else str(tool)
+    if entry == "judge.py run":
+        bundle = owner["tmp"] / "bundle-119"
+        write(bundle, "prompt.md", "score this\n")
+        argv, main = ["run", str(bundle)], judge.main
+    else:
+        argv, main = [str(box_repo), "--no-remote", "--out", str(owner["tmp"] / "cards")], audit.main
+    assert main(argv + ["--work-root", str(owner["root"]), "--", command]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and err.startswith("judge: cannot run %s: " % command) and err.count("\n") == 1
+    assert "No such file or directory" in err
+    assert list(owner["root"].iterdir()) == []
+
+
 def test_prepare_inlines_everything_the_judge_needs(tmp_path):
     ev = tmp_path / "evidence.md"
     ev.write_text("# Evidence for app\n- [verified] thing\n", encoding="utf-8")
