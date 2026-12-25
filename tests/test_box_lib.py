@@ -115,6 +115,31 @@ def test_inside_and_startup_bytecode_are_one_check(tmp_path, monkeypatch):
     assert collect.startup_bytecode is paths.startup_bytecode
 
 
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_a_loop_of_links_is_resolved_without_an_error(tmp_path):
+    """Path.resolve() raises RuntimeError for one before Python 3.13."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    for top in (tmp_path, root):
+        (top / "loop").symlink_to(top / "pool")
+        (top / "pool").symlink_to(top / "loop")
+        assert paths.inside(top / "loop" / "x", root) == (top == root)
+    assert isolation.unsafe_root(tmp_path / "loop").endswith("loop is not a directory")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("script,args", [
+    ("audit.py", ["--bundle-only", "loop/out"]), ("audit.py", ["--out", "loop", "--", "true"]),
+    ("collect.py", ["--out", "loop/evidence.md"])])
+def test_an_output_path_through_a_loop_of_links_is_a_usage_error(repo, tmp_path, script, args):
+    (tmp_path / "loop").symlink_to(tmp_path / "pool")
+    (tmp_path / "pool").symlink_to(tmp_path / "loop")
+    p = subprocess.run([sys.executable, "-B", str(AUDIT / script), str(repo), "--no-remote"] + args,
+                       cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True)
+    assert p.returncode == 2 and "cannot write " in p.stderr and "Traceback" not in p.stderr, p
+
+
 def test_unsafe_output_refuses_inside_and_hard_links(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()

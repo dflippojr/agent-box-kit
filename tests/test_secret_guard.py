@@ -916,6 +916,16 @@ def test_not_a_git_repo_is_an_error(tmp_path):
     assert r.returncode not in (0, 1)
 
 
+@pytest.mark.parametrize("mode", ["--staged", "--tree", "--install-hook"])
+def test_without_git_it_exits_2_in_one_line(repo, tmp_path, mode):
+    """Exit 1 says that a secret was found."""
+    (tmp_path / "empty").mkdir()
+    r = py("secret_guard.py", mode, "--dir", str(repo),
+           env=dict(os.environ, PATH=str(tmp_path / "empty")))
+    assert (r.returncode, r.stdout) == (2, ""), r
+    assert r.stderr.startswith("secret_guard: cannot run git: ") and r.stderr.count("\n") == 1
+
+
 # ---- the installed pre-commit hook, exercised with real `git commit` ----
 
 def test_hook_blocks_a_secret_commit_and_allows_a_clean_one(repo):

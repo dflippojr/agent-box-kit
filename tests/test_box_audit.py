@@ -1877,6 +1877,23 @@ def test_probe_passes_leaks_and_is_inconclusive(owner, capsys):
     assert "PROBE_INCONCLUSIVE" in capsys.readouterr().out
 
 
+@pytest.mark.skipif(os.name == "nt", reason="needs a shebang and file modes")
+@pytest.mark.parametrize("how", ["a relative path", "no interpreter"])
+def test_probe_with_a_command_that_cannot_start_exits_2(owner, capsys, monkeypatch, how):
+    """Exit 1 says that the instructions leaked. The probe starts the command in a temp folder, so
+    a relative path that was found here is not there."""
+    body = "#!/bin/sh\ncat\n" if how == "a relative path" else "#!/no-such-interpreter\n"
+    tool = write(owner["tmp"] / "cli", "tool", body)
+    tool.chmod(0o755)
+    monkeypatch.chdir(tool.parent)
+    command = "./tool" if how == "a relative path" else str(tool)
+    instructions = str(owner["home"] / ".agent" / "AGENTS.md")
+    assert judge.main(["probe", "--instructions", instructions, "--work-root", str(owner["root"]),
+                       "--", command]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and err.startswith("judge: cannot run %s: " % command) and err.count("\n") == 1
+
+
 def test_prepare_inlines_everything_the_judge_needs(tmp_path):
     ev = tmp_path / "evidence.md"
     ev.write_text("# Evidence for app\n- [verified] thing\n", encoding="utf-8")

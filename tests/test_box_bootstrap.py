@@ -1007,3 +1007,11 @@ def test_an_untouched_file_whose_restore_is_refused_is_not_named(tmp_path, monke
     err = capsys.readouterr().err
     assert code == 3 and err.endswith(FAILED_ROUND + "\n") and printed_commands(err) == []
     assert worktree_state(repo) == before
+
+
+def test_deep_json_from_the_collector_is_a_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(bootstrap_script, "COLLECT",
+                        write(tmp_path, "deep.py", "print('[' * 200000)\n"))
+    with pytest.raises(bootstrap_script.Failure, match="collect.py failed") as failure:
+        bootstrap_script.evidence(tmp_path)
+    assert failure.value.code == 3
