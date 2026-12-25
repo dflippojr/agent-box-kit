@@ -53,7 +53,7 @@ def changed(name, *edits):
 
 # ----- what is proof ------------------------------------------------------------------------
 
-@pytest.mark.parametrize("base", ["main", "release/2.x", "1.10", "on", "a #b"])
+@pytest.mark.parametrize("base", ["main", "release/2.x", "1.10", "on", "a,b", "#1", 'a"b', "it's"])
 def test_the_kits_own_templates_prove_their_gates(tmp_path, base):
     assert judged(tmp_path / "a", template("github/gate.yml", base), base=base)["gate"][0]
     checks = judged(tmp_path / "b", template("github/pr-checks.yml", base), base=base)
@@ -102,15 +102,14 @@ def test_the_pull_request_checks_may_run_from_the_base_branch(tmp_path):
 
 NAMED = "named, but not run"
 STEP = [
-    ("chmod +x scripts/check.py", NAMED), ('echo "next: %s"' % GATE, NAMED),
+    ("chmod +x scripts/check.py", NAMED), ("'echo \"next: %s\"'" % GATE, NAMED),
     ("cat scripts/check.py", NAMED), ("python -m py_compile scripts/check.py", NAMED),
     ("python -c scripts/check.py", NAMED), ("python -V scripts/check.py", NAMED),
     ("python other/scripts/check.py", NAMED), ("python scripts/check.pyc", NAMED),
     (GATE + " --help", "`--help` behind it"), (GATE + " | tee log", "`| tee log` behind it"),
-    (GATE + "; true", "`; true` behind it"), (GATE + " &", "`&` behind it"),
+    (GATE + "; true", "`; true` behind it"),
     ("true; " + GATE, "`true;` before it"),
     ("|\n          set +e\n          " + GATE, "`set +e` before it"),
-    ("|\n          set -e +e\n          " + GATE, "`set -e +e` before it"),
     ("|\n          cd docs\n          " + GATE, "`cd docs` before it"),
     ("|\n          PATH=here\n          " + GATE, "`PATH=here` before it"),
 ]
@@ -168,8 +167,7 @@ SETTINGS = [
     ("branches: [main]", "branches: [dev]", "`branches: [dev]` on `push`"),
     ("branches: [main]", "branches-ignore: [main]", "`branches-ignore: [main]` on `push`"),
     ("branches: [main]", "tags: [main]", "`tags: [main]` on `push`"),
-    ("name: gate", "name: gate\nname: gate", "line 5 is in a form that is not read"),
-    ("name: gate", "x: &a b", "line 4 is in a form that is not read"),
+    ("name: gate", "name: 'it''s a gate'", "line 4 is in a form that is not read"),
 ]
 
 
@@ -178,6 +176,19 @@ SETTINGS = [
 def test_a_setting_that_the_rule_does_not_know_is_no_proof(tmp_path, old, new, why):
     ok, said = judged(tmp_path, changed("github/gate.yml", (old, new)))["gate"]
     assert not ok and why in said, said
+
+
+def test_a_folded_script_is_no_proof(tmp_path):
+    ok, said = judged(tmp_path, changed("github/gate.yml", (GATE, ">\n          " + GATE)))["gate"]
+    assert not ok and "ci.yml:37 (its step is in a form that is not read)" in said
+
+
+@pytest.mark.parametrize("old, new", [
+    (GATE, GATE + " &"), (GATE, "true && " + GATE), ("name: gate", "name: gate\nname: gate"),
+    (GATE, "|\n          set -e +e\n          " + GATE), ("name: gate", "x: &a b")])
+def test_a_command_that_the_audit_is_not_sure_of_is_no_proof(tmp_path, old, new):
+    ok, said = judged(tmp_path, changed("github/gate.yml", (old, new)))["gate"]
+    assert not ok and "found, but it may not run: .github/workflows/ci.yml:" in said
 
 
 @pytest.mark.parametrize("old, new, why", [
@@ -292,7 +303,7 @@ def same(read, parsed):
 @pytest.mark.parametrize("path", sorted((ROOT / ".github/workflows").glob("*.yml")) +
                          sorted((TEMPLATES / "github").glob("*.yml")), ids=lambda p: p.name)
 def test_the_kits_workflows_are_read_as_a_yaml_parser_reads_them(path):
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8").replace("@@DEFAULT_BRANCH@@", "main")
     assert same(bootstrap.read_yaml(text), yaml.load(text, Loader=yaml.BaseLoader))
 
 
@@ -306,7 +317,7 @@ PARTS = ["a:", "b:", "a: x", "b: 'x # y'", 'c: "x"', "c: x # y", "d: [x, y]", "d
 
 def test_what_is_read_agrees_with_a_yaml_parser():
     rand, read = random.Random(1), 0
-    for _ in range(20000):
+    for _ in range(40000):
         text = "\n".join(" " * rand.choice((0, 0, 2, 2, 4, 3)) + rand.choice(PARTS)
                          for _ in range(rand.randint(1, 6))) + "\n"
         try:
