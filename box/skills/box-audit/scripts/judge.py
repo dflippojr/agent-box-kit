@@ -68,7 +68,8 @@ This isolates startup context. It is not a sandbox: the judge can still
 read any path it is told about. If the CLI has its own flag that turns off instruction discovery,
 add it to COMMAND as well.
 
-Exit codes: 0 judge exited 0 and wrote output (probe: PASS); 1 judge failed, timed out, was
+Exit codes: 0 judge exited 0 and wrote output (probe: PASS); 1 judge failed, timed out, could not
+be started (it starts in its own working directory, so give a relative command in full), was
 interrupted or wrote nothing (probe: LEAK, the isolated judge quoted FILE); 2 usage error (missing
 prompt or evidence, a probe FILE that is missing or cannot be read, refused --copy-home, unsafe
 --work-root, command not found, or for probe one that cannot be started); 3 probe inconclusive (the
@@ -90,7 +91,7 @@ import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 
 import scorecard  # noqa: E402
-from isolation import run  # noqa: E402  the isolated judge run, shared with skill-eval
+from isolation import NotRun, run  # noqa: E402  the isolated run, shared with skill-eval
 from live import Ended, Live  # noqa: E402
 
 SKILL = Path(__file__).resolve().parent.parent
@@ -118,6 +119,15 @@ def prepare(evidence, out, date=None, judge_line=None, feedback=None, standard=S
     out.mkdir(parents=True, exist_ok=True)
     (out / "prompt.md").write_text("\n".join(parts) + "\n", encoding="utf-8")
     return out / "prompt.md"
+
+
+def run_or_say(bundle, command, *args, **kwargs):
+    """run(), or one line on stderr and 1 when the command cannot be started."""
+    try:
+        return run(bundle, command, *args, **kwargs)
+    except NotRun as e:
+        print("judge: cannot run %s: %s" % (command[0], e), file=sys.stderr)
+        return 1
 
 
 def shingles(text, n=8):
@@ -231,8 +241,8 @@ def main(argv=None):
         sys.stdout.reconfigure(encoding="utf-8")
         return probe(args.instructions, command, args.keep_env, args.copy_home, args.timeout,
                      args.work_root)
-    return run(args.bundle, command, args.keep_env, args.copy_home, args.timeout, args.out,
-               args.work_root)
+    return run_or_say(args.bundle, command, args.keep_env, args.copy_home, args.timeout, args.out,
+                      args.work_root)
 
 
 if __name__ == "__main__":

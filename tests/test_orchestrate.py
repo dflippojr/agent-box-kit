@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -846,6 +847,15 @@ def test_a_closing_reference_that_stands_only_in_code_does_not_count(text, count
     """Issue #119: the host links no issue from code."""
     problems = handoff.closing_problems("Intro.\n\n%s\n" % text, "the PR body")
     assert problems == ([] if counts else ["no closing reference (Closes #n) in the PR body"])
+
+
+@pytest.mark.parametrize("line", ["- " * 30000 + "x", "> " * 30000 + "x", "`\\" * 30000,
+                                  "a " + "`" * 60000, "` `` " * 12000, " " * 60000 + "x"],
+                         ids=["items", "quotes", "escaped", "run", "spans", "spaces"])
+def test_a_long_line_is_read_for_closing_references_in_little_time(line):
+    start = time.monotonic()
+    assert handoff.closing_refs(line + "\n\nCloses #7") == ["Closes #7"]
+    assert time.monotonic() - start < 3
 
 
 @pytest.mark.parametrize("case, code, first", [
