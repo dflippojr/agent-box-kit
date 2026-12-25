@@ -444,14 +444,16 @@ def test_a_ready_script_that_only_mentions_the_gate_in_a_comment_does_not_run_it
 
 
 @pytest.mark.parametrize("name, text, holds", [
-    ("ready.py", "run('# a', 'scripts/check.py')  # b\n", True),
-    ("ready.py", "run(HERE / 'check.py')\n", True),
+    ("ready.py", "run('# a', 'scripts/check.py')  # b\n", False),
+    ("ready.py", "run(HERE / 'check.py')\n", False),
     ("ready.py", "run(HERE / 'precheck.py')\n", False),
-    ("ready", "#!/usr/bin/env python3\nrun('# a', 'scripts/check.py')\n", True),
-    ("ready.py", "run('scripts/check.py'\n", None),
+    ("ready", "#!/usr/bin/env python3\nrun('# a', 'scripts/check.py')\n", None),
+    ("ready.py", "run('scripts/check.py'\n", False),
     ("ready.py", "def f():\n    'scripts/check.py'\n", False),
-    ("ready.sh", "echo a#b; python scripts/check.py # b\n", True),
-    ("ready", "#!/bin/sh\npython scripts/check.py\n", True),
+    ("ready.sh", "set -e\npython scripts/check.py # b\n", True),
+    ("ready.sh", "set -e\necho a#b; python scripts/check.py # b\n", False),
+    ("ready", "#!/bin/sh\nset -e\npython scripts/check.py\n", True),
+    ("ready", "#!/bin/sh\npython scripts/check.py\n", False),
     ("ready.sh", "# python scripts/check.py\necho ready\n", False),
     ("ready.sh", "echo ready # python scripts/check.py\n", False),
     ("ready.sh", "echo ready;# python scripts/check.py\n", False),
@@ -461,18 +463,23 @@ def test_a_ready_script_that_only_mentions_the_gate_in_a_comment_does_not_run_it
     ("ready.cmd", "REM scripts/check.py\n", None),
     ("ready.ps1", "<#\nscripts/check.py\n#>\n", None),
 ])
-def test_what_a_ready_script_holds_besides_comments(name, text, holds):
-    code = bootstrap_script.ready_code("scripts/" + name, text)
-    assert code is None if holds is None else \
-        bootstrap_script.names(code, "scripts/check.py") == holds
+def test_which_ready_script_is_proof_that_the_gate_runs(name, text, holds):
+    """None: a file of another type, which is not read."""
+    found = bootstrap_script.ready_doubts("scripts/" + name, text, "scripts/check.py", "main")
+    assert found is None if holds is None else any(not why for _, why in found) == holds
 
 
-@pytest.mark.parametrize("error", [MemoryError, RecursionError, SyntaxError, ValueError])
-def test_a_ready_script_that_python_cannot_parse_is_not_read(monkeypatch, error):
-    def parse(_):
-        raise error("too deep")
-    monkeypatch.setattr(bootstrap_script.ast, "parse", parse)
-    assert bootstrap_script.ready_code("scripts/ready.py", "run('scripts/check.py')\n") is None
+def test_bootstrap_says_why_a_workflow_that_is_there_was_no_proof(tmp_path):
+    repo = make("python", tmp_path)
+    shapes.put(repo, {".github/workflows/ci.yml": "on: [push, pull_request]\njobs:\n  a:\n"
+                      "    runs-on: ubuntu-latest\n    steps:\n"
+                      "      - run: chmod +x scripts/check.py\n"})
+    shapes.commit(repo, "Own workflow")
+    result = bootstrap(repo)
+    assert result.returncode == 0 and ".github/workflows/gate.yml" in named(result.stdout)
+    said = result.stdout.split("Round 1: ")[1].split("Round 2: ")[0]
+    assert "  gate: no workflow runs scripts/check.py" in said
+    assert "not proven: .github/workflows/ci.yml:6 (named, but not run)" in said
 
 
 def test_an_audit_that_does_not_end_is_no_evidence(tmp_path, monkeypatch, capsys):
