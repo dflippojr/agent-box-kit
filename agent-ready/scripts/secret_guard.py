@@ -492,8 +492,18 @@ def git_command(root, *args):
     return ["git", "--no-replace-objects", "-C", str(root), "-c", "core.quotepath=off"] + list(args)
 
 
+def no_git(exc):
+    """git could not be started: exit 2, unless memory ran out, which main() says."""
+    if exc.errno == errno.ENOMEM:
+        raise exc
+    die("secret_guard: cannot run git: %s" % (exc.strerror or exc))
+
+
 def git(root, *args):
-    return subprocess.run(git_command(root, *args), capture_output=True)
+    try:
+        return subprocess.run(git_command(root, *args), capture_output=True)
+    except OSError as exc:
+        no_git(exc)
 
 
 C_ESCAPES = {b"a": b"\a", b"b": b"\b", b"t": b"\t", b"n": b"\n", b"v": b"\v", b"f": b"\f",
@@ -555,7 +565,11 @@ def scan_staged_as(root, cfg, *how):
     command = git_command(root, "-c", "diff.relative=false", "diff", "--cached", "--unified=0",
                           "--no-color", "--no-ext-diff", "--no-renames",
                           "--src-prefix=a/", "--dst-prefix=b/", *how)
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
+    try:
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE)
+    except OSError as exc:
+        no_git(exc)
+    with proc:
         findings, unread = scan_diff(proc.stdout, cfg)
     if proc.returncode != 0:
         die("secret_guard: git diff failed (exit %d)" % proc.returncode)

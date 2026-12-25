@@ -114,7 +114,7 @@ def sweep(work_root, max_age, protect=None, prefix="box-audit-judge-"):
 
 def unsafe_root(root):
     """Why `root` cannot hold the judge's working directory, or None."""
-    root = Path(root).resolve()
+    root = paths.resolve(root)
     if not root.is_dir():
         return "%s is not a directory" % root
     home = Path.home().resolve()

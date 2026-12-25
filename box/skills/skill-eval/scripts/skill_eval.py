@@ -617,7 +617,10 @@ def _start(args):
             problems.append("--out %s is inside the skill folder %s" % (out, folder))
     if problems:
         raise Refused(problems)
-    out.mkdir(parents=True, exist_ok=True)
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise Refused(["cannot make --out %s: %s" % (out, e.strerror or e)])
     for name in RUN_FILES:
         if os.path.lexists(str(out / name)):
             raise Refused(["%s already holds a run; pass a new --out" % out])
