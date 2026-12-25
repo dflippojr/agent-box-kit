@@ -229,17 +229,22 @@ def can_lower(name, soft, hard):
         pytest.skip(why)
 
 
-def unlimited_to(name):
-    """Lower than unlimited, and more than the harness uses."""
-    return 1 << 30 if name == "RLIMIT_CPU" else FAR
+def below(name, now):
+    """A value for `name` lower than `now` that the harness survives: just below it, for the stack
+    in whole memory pages (macOS refused to lower it by less), or what no harness uses up."""
+    if now == resource.RLIM_INFINITY:
+        return 1 << 30 if name == "RLIMIT_CPU" else FAR
+    if name == "RLIMIT_STACK":
+        page = resource.getpagesize()
+        return (now - page) // page * page
+    return now - 1
 
 
-def lower_soft(name, by=1):
+def lower_soft(name):
     """A soft limit for `name`, lower than the current one, that the harness survives."""
     soft, hard = settled()[name]
-    assert soft == resource.RLIM_INFINITY or soft > by, (
-        "the %s soft limit here is too low to lower" % name)
-    low = unlimited_to(name) if soft == resource.RLIM_INFINITY else soft - by
+    low = below(name, soft)
+    assert low > 0, "the %s soft limit here is too low to lower" % name
     can_lower(name, low, hard)
     return low
 
@@ -392,7 +397,7 @@ def lower_to(name, kind):
     now = soft if kind == "soft" else hard
     if now != resource.RLIM_INFINITY and now <= 1:
         return None
-    low = unlimited_to(name) if now == resource.RLIM_INFINITY else now - 1
+    low = below(name, now)
     if kind == "soft":
         can_lower(name, low, hard)
     else:
@@ -438,7 +443,7 @@ def test_a_command_a_check_starts_begins_with_the_limits_the_harness_started_wit
     # the limits the harness had before the session, and the session fails by name.
     show = env["tmp"] / "show"
     show.mkdir()
-    lowered = lower_soft("RLIMIT_STACK", 4096)
+    lowered = lower_soft("RLIMIT_STACK")
     out = lowering(env, "b", "", checks=SHOW_CHECKS, FAKE_SHOW_LIMITS=str(show),
                    lower_in_grade=[["RLIMIT_STACK", lowered], ["RLIMIT_CPU", 1 << 30]])
     assert out["record"]["error"].startswith("the session lowered the harness's RLIMIT_CPU "), (
@@ -458,7 +463,7 @@ def run_argv(env, b, out_dir, *extra):
 def test_the_judge_and_every_agent_begin_with_the_limits_the_run_started_with(env):
     show = env["tmp"] / "show"
     show.mkdir()
-    lowered = lower_soft("RLIMIT_STACK", 4096)
+    lowered = lower_soft("RLIMIT_STACK")
     # Only B's first session lowers it: the other four pairs are judged.
     b = variant(env, "b", GOOD_SKILL + "\nNTH 1 %s\nLOWER-LIMIT STACK %d\n" % (
         env["tmp"] / "b-sessions", lowered))
