@@ -162,7 +162,8 @@ def test_every_run_on_the_default_branch_has_a_group_of_its_own(tmp_path, group,
     "ci", "${{ github.workflow }}", "ci-${{ github.ref_type }}", "github.sha", "",
     "${{ github.workflow || github.sha }}", "${{ github.sha == 'x' }}", "ci-${{ github.ref }}",
     "${{ github.ref_name }}", "${{ github.event.pull_request.number || github.ref }}",
-    "${{ github.head_ref || github.run_id }}"])
+    "${{ github.head_ref || github.run_id }}", "\"${{ 'a${{ github.sha }}' }}\"",
+    "\"${{ 'a' }} }} ${{ github.sha }}\"", "\"${{ x ${{ github.sha }}\""])
 @pytest.mark.parametrize("cancel", ["", "\n  cancel-in-progress: false", "\n  " + CANCEL,
                                     "\n  " + NOT_MAIN])
 def test_a_group_that_runs_on_the_default_branch_may_share_is_no_proof(tmp_path, group, cancel):
