@@ -1636,6 +1636,34 @@ def test_the_pr_body_lint_and_handoff_check_agree_on_what_a_comment_hides(tmp_pa
     assert (lint.returncode, lint.stderr) == (0 if seen else 1, ""), lint.stdout
 
 
+def fenced_table(body):
+    start, end = body.index("| Criterion"), body.index("\n\n### Not verified")
+    return body[:start] + "```\n" + body[start:end] + "\n```" + body[end:]
+
+
+# (an edit of a good body, whether the proof table is still shown as a table)
+TABLES = {
+    "only in a fence": (fenced_table, False),
+    "after a fenced line with a pipe": (
+        lambda b: b.replace("| Criterion", "```\n| grep x\n```\n\n| Criterion", 1), True),
+    "after a fenced table": (
+        lambda b: b.replace("| Criterion", "~~~\n| a |\n|---|\n| b |\n~~~\n| Criterion", 1), True),
+    "with a fence before its rows": (
+        lambda b: b.replace("|---|---|---|\n", "|---|---|---|\n```\nx\n```\n", 1), False),
+}
+
+
+@pytest.mark.parametrize("edit,seen", TABLES.values(), ids=TABLES.keys())
+def test_both_scripts_read_the_proof_table_outside_fences(tmp_path, edit, seen):
+    good = fixture("pr_cases.json")["base"]["repos/owner/app/pulls/12"]["body"]
+    body = edit(good)
+    assert body != good
+    lint = subprocess.run([sys.executable, str(PR_BODY_LINT), str(write(tmp_path, "b.md", body))],
+                          capture_output=True, text=True)
+    assert (handoff.proof_problems(body) == []) == seen, handoff.proof_problems(body)
+    assert (lint.returncode, lint.stderr) == (0 if seen else 1, ""), lint.stdout
+
+
 @pytest.mark.parametrize("before,line", [("<!--", 3), ("- a\n- <!--\n-->", 4),
                                          ("<!-- a\nnote -->\n\n> <!--\n-->", 6)])
 def test_both_scripts_name_the_line_of_a_comment_that_hides_the_proof(tmp_path, before, line):
