@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -192,31 +193,99 @@ CUT_OFF = {
 }
 
 
-def odd_copies(owner):
-    return [p for p in (owner["home"] / TOML).parent.iterdir() if p.name != "login.toml"]
+def kept_copies(owner):
+    """The copies in the state folder. Beside the login there is never one."""
+    assert [p.name for p in (owner["home"] / TOML).parent.iterdir()] == ["login.toml"]
+    folder = owner["home"] / ".local" / "state" / "agent-box-kit" / "kept-logins"
+    assert not folder.exists() or stat.S_IMODE(folder.stat().st_mode) == 0o700
+    return list(folder.iterdir()) if folder.exists() else []
 
 
+# outside_checkout: no login is kept in a home that is inside a checkout.
+@pytest.mark.outside_checkout
 @pytest.mark.parametrize("caller", CALLERS)
 @pytest.mark.parametrize("how", CUT_OFF)
 def test_a_login_whose_writer_was_cut_off_does_not_replace_the_owners(caller, how, owner, capfd):
     """Nobody told the script to stop, and nothing shows that a login that is not JSON is whole.
-    What the session left is kept beside the owner's file: it may be a complete refresh."""
+    What the session left is kept in the state folder: it may be a complete refresh."""
     login = write(owner["home"], TOML, 't="aaaa"\n')
     out = launch(caller, owner, cli(owner, CUT_OFF[how]), copy=[TOML])
     code = {"killed": -9, "killed behind a shell": 137, "a child still writes": 0}[how]
     assert out == (0 if code == 0 else 1) if caller == "judge" else out["exit"] == code, out
     assert login.read_text() == 't="aaaa"\n'
-    kept, = odd_copies(owner)
+    kept, = kept_copies(owner)
     assert kept.read_text() == 't="b' and stat.S_IMODE(kept.stat().st_mode) == 0o600
     assert str(kept) in capfd.readouterr().err
     assert list(owner["root"].iterdir()) == []
+
+
+@pytest.mark.outside_checkout
+@pytest.mark.parametrize("caller", CALLERS)
+def test_a_kept_login_has_one_place_that_the_next_one_replaces(caller, owner):
+    write(owner["home"], TOML, 't="aaaa"\n')
+    other = write(owner["home"], ".other/login.toml", 't="other"\n')
+    launch(caller, owner, cli(owner, CUT_OFF["killed"]), copy=[TOML])
+    first, = kept_copies(owner)
+    again = refresh([TOML, ".other/login.toml"], b't="c"\n') + "os.kill(os.getpid(), 9)\n"
+    launch(caller, owner, cli(owner, again), copy=[TOML, ".other/login.toml"])
+    assert first.read_text() == 't="c"\n' and other.read_text() == 't="other"\n'
+    assert len(kept_copies(owner)) == 2  # one for each login, also of the same name
+
+
+@pytest.mark.outside_checkout
+@pytest.mark.parametrize("caller", CALLERS)
+def test_the_next_run_says_once_where_a_kept_login_is(caller, owner, capfd, monkeypatch):
+    """The run that kept it may have lost its terminal, and its message with it."""
+    write(owner["home"], TOML, 't="aaaa"\n')
+    launch(caller, owner, cli(owner, CUT_OFF["killed"]), copy=[TOML])
+    kept, = kept_copies(owner)
+    assert capfd.readouterr().err.count(str(kept)) == 1
+    launch(caller, owner, cli(owner, ""), copy=[TOML])
+    assert str(kept) not in capfd.readouterr().err  # the same run has said it already
+    monkeypatch.setattr(isolation, "TOLD", set())  # a new process
+    for _ in range(2):  # two sessions of one run
+        launch(caller, owner, cli(owner, ""), copy=[TOML])
+    assert capfd.readouterr().err.count(str(kept)) == 1
+    assert kept.read_text() == 't="b'
+
+
+@pytest.mark.outside_checkout
+@pytest.mark.parametrize("caller", CALLERS)
+def test_a_kept_login_is_not_in_the_checkout_that_holds_the_login(caller, owner):
+    """A settings folder may be a link into a repository that ignores the login by its name."""
+    repo = owner["home"] / "dotfiles"
+    write(repo, "tool/login.toml", 't="aaaa"\n')
+    write(repo, ".gitignore", "tool/login.toml\n")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    os.symlink(str(repo / "tool"), str(owner["home"] / ".tool"))
+    launch(caller, owner, cli(owner, CUT_OFF["killed"]), copy=[TOML])
+    assert len(kept_copies(owner)) == 1
+    status = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "-uall"],
+                            stdout=subprocess.PIPE, universal_newlines=True, check=True)
+    assert status.stdout == "?? .gitignore\n"
+
+
+@pytest.mark.parametrize("caller", CALLERS)
+@pytest.mark.parametrize("why", ("a checkout", "a link"))
+def test_no_login_is_kept_where_a_checkout_may_hold_it(caller, why, owner, capfd):
+    login = write(owner["home"], TOML, 't="aaaa"\n')
+    if why == "a checkout":
+        (owner["home"] / ".git").mkdir()
+    else:
+        (owner["tmp"] / "elsewhere").mkdir()
+        os.symlink(str(owner["tmp"] / "elsewhere"), str(owner["home"] / ".local"))
+    launch(caller, owner, cli(owner, CUT_OFF["killed"]), copy=[TOML])
+    assert login.read_text() == 't="aaaa"\n' and kept_copies(owner) == []
+    assert "it could not be kept (" in capfd.readouterr().err
+    assert not (owner["tmp"] / "elsewhere").exists() or not list(
+        (owner["tmp"] / "elsewhere").iterdir())
 
 
 @pytest.mark.parametrize("caller", CALLERS)
 def test_an_ordinary_end_keeps_no_odd_copy(caller, owner):
     login = write(owner["home"], TOML, 't="aaaa"\n')
     launch(caller, owner, cli(owner, refresh([TOML], b't="b"\n')), copy=[TOML])
-    assert login.read_text() == 't="b"\n' and odd_copies(owner) == []
+    assert login.read_text() == 't="b"\n' and kept_copies(owner) == []
 
 
 @pytest.mark.parametrize("caller", CALLERS)

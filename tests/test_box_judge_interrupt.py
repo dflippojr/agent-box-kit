@@ -141,6 +141,8 @@ def test_what_a_judge_left_running_ends_with_it(owner, tmp_path):
     assert wait_for(lambda: not running(tmp_path / "left"), 3), "it runs on"
 
 
+# outside_checkout: no login is kept in a home that is inside a checkout.
+@pytest.mark.outside_checkout
 @pytest.mark.parametrize("old,new,cut,kept", [
     ('{"s": 1}', '{"s": 2}', False, False), ('{"s": 1}', '{"s": 2}', True, False),
     ('{"s": 1}', '', False, True), ('{"s": 1}', ' \n', False, True),
@@ -165,7 +167,7 @@ def test_an_empty_or_broken_login_never_replaces_a_good_one(tmp_path, capsys, ol
     err = capsys.readouterr().err
     assert ("could not write back login" in err) == kept
     # Only what may be whole is kept for the owner: not an empty file, nor half of a JSON one.
-    odd = [p for p in original.parent.iterdir() if p != original]
+    odd = [p for p in original.parent.rglob("*") if p.is_file() and p != original]
     assert [p.read_text() for p in odd] == ([new] if cut and kept else [])
     assert all(p.stat().st_mode & 0o777 == 0o600 and str(p) in err for p in odd)
 

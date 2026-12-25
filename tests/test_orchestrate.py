@@ -1608,6 +1608,9 @@ COMMENTS = {
     "over two lines, after a tag and a backtick in a line": (
         before_proof("Reads a<br>b, <https://ci.example.com/1> and 5 ` now.\n\n<!-- a\nnote -->"),
         True),
+    # A NUL is no mark of the scripts' own: the host shows U+FFFD in its place.
+    "over several lines, after a tag and a NUL": (before_proof("<div>\0<!--\n\n-->"), False),
+    "over two lines, after a NUL in a quote": (before_proof("> \0<!--\n-->"), False),
     "closed on its line, in a list item": (before_proof("- <!-- a -->\n- b"), True),
 }
 
