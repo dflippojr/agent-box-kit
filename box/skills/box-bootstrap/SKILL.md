@@ -103,10 +103,19 @@ collectors, but they prove nothing until a worker fills them in from the code.
 
 ## Limits
 
-- A workflow is proof of a gate only if the gate surely runs. On a runner from a matrix, a Windows
-  runner or a self-hosted one, its step (or `defaults`) needs `shell: bash` for that.
-- A ready script is proof only if it is a `.py` or `.sh` file, or has no suffix and a Python or shell
-  first line; comments and docstrings do not count. Others are reported as not read.
+- A gate or a pull request check counts only in a form that is known to protect each change. The
+  whole rule is the text of `not_proven()` in `scripts/bootstrap.py`: the events and their
+  filters, the settings around the command, and the command itself. All else is "not proven", with
+  the line and the reason. The usual fixes: give `python scripts/check.py` a step of its own,
+  without `needs` or `continue-on-error`; on a runner from a matrix, a Windows runner or a
+  self-hosted one, set `shell: bash`; keep `env` and `run` of the two checks as the kit's
+  `pr-checks.yml` has them.
+- Of the ready scripts, the kit's own unchanged `ready.py` counts, and a shell script (`.sh`, or
+  no suffix and a shell first line) that has `set -e` and then the script on a line of its own.
+  Add steps to `scripts/check.py`, not to `ready.py`. Files of other types are reported as not
+  read.
+- What a script does, and what the steps before it do (a checkout of another commit, say), is not
+  judged.
 - Python only. The gate runs pytest; add lint, type-check or coverage steps to
   `scripts/check.py`, never to the CI config alone.
 - The tamper guard matches file paths and added lines. It flags deleted or skipped tests, added
