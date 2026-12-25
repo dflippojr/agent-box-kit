@@ -35,7 +35,8 @@ load_profile reports a profile that is not a JSON object, lacks a required field
 UTF-8 cannot encode, in any text or key; skill_eval.py then exits 2 before any session starts.
 
 Events are the JSON objects in the CLI's stdout (one document, or one per line), searched at any
-depth. When several match, the last one wins for result and cost.
+depth; a document nested more than JSON_DEPTH (100) levels deep is not read. When several match,
+the last one wins for result and cost.
 
 Each command in a record has a status: "ran", "failed" (ran, and its result was an error), "denied"
 (refused, never ran) or "no result". command_run counts only commands that ran (or ran and
@@ -200,6 +201,7 @@ DIR_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | paths.DIRECTORY | paths
 OUTPUT_LIMIT = 1500  # characters of each command's output kept, from the end
 EXECUTED = ("ran", "failed")
 CENT = Decimal("0.01")
+JSON_DEPTH = 100  # levels of an event that is read; a recursive look at one takes far more
 CHECK_TIMEOUT_MAX = 3600  # seconds a check may give its command, at most
 SURROGATE = re.compile("[\ud800-\udfff]")
 CHECKS = {
@@ -420,8 +422,20 @@ def argv_for(profile, model=None, budget=None, allow=None, judge=False):
     return argv
 
 
+def shallow(doc):
+    """Whether a JSON document is nested at most JSON_DEPTH levels deep."""
+    level = [doc]
+    for _ in range(JSON_DEPTH + 1):
+        level = [v for x in level if isinstance(x, (dict, list))
+                 for v in (x.values() if isinstance(x, dict) else x)]
+        if not level:
+            return True
+    return False
+
+
 def events(stdout):
-    """Every JSON object in stdout, at any depth, in document order."""
+    """Every JSON object in stdout, at any depth, in document order. A document that is not
+    shallow() is not read, like one that is no JSON."""
     docs = []
     try:
         docs = [json.loads(stdout)]
@@ -433,7 +447,7 @@ def events(stdout):
                     docs.append(json.loads(line))
                 except (ValueError, RecursionError):
                     pass
-    found, stack = [], list(reversed(docs))
+    found, stack = [], [doc for doc in reversed(docs) if shallow(doc)]
     while stack:
         x = stack.pop()
         if isinstance(x, dict):
