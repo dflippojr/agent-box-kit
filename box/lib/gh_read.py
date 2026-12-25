@@ -35,7 +35,7 @@ def read(argv, env=None):
         return None, ("HTTP %s" % m.group(1)) if m else first[:MAX_REASON]
     try:
         return json.loads(p.stdout or "null"), None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, "gh returned non-JSON output"
 
 

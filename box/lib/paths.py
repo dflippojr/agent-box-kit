@@ -8,6 +8,8 @@ is_link(path): is_link_stat of os.lstat(path); False when path does not exist. A
 propagates, so a caller that must refuse on doubt (linked) or keep on doubt decides.
 linked(root, rel): rel, or a folder on the way to it from root, is a link; a component that
 cannot be checked counts as a link.
+resolve(path): Path.resolve(), which raises RuntimeError at a loop of links before Python 3.13; here
+the path is then left as it is from the loop on, as in later versions, and using it fails.
 inside(path, root): path, after links are resolved, is root or below it.
 contained(path, root, strict=True): path, resolved once, after checking that it stays inside root
 at every level: no `..`, not elsewhere, and no link on the way from root to it that leaves root.
@@ -69,8 +71,15 @@ def linked(root, rel):
     return False
 
 
+def resolve(path):
+    try:
+        return Path(path).resolve()
+    except RuntimeError:  # a loop
+        return Path(os.path.realpath(str(path)))
+
+
 def inside(path, root):
-    path, root = Path(path).resolve(), Path(root).resolve()
+    path, root = resolve(path), resolve(root)
     return path == root or root in path.parents
 
 

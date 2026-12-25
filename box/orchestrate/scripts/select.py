@@ -125,7 +125,7 @@ def read_json(path):
     try:
         text = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
         data = json.loads(text)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:
         raise InputError("%s: %s" % (path, e))
     if not isinstance(data, list):
         raise InputError("%s: expected a list of issues" % path)

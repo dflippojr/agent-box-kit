@@ -2,6 +2,7 @@
 with a stat result faked only where a platform cannot make the file kind under test."""
 import ast
 import os
+import platform
 import re
 import stat
 import subprocess
@@ -112,6 +113,31 @@ def test_inside_and_startup_bytecode_are_one_check(tmp_path, monkeypatch):
         assert "is inside the audited repo" in paths.startup_bytecode(root)
         assert "is inside %s," % root in paths.startup_bytecode(root, root)
     assert collect.startup_bytecode is paths.startup_bytecode
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_a_loop_of_links_is_resolved_without_an_error(tmp_path):
+    """Path.resolve() raises RuntimeError for one before Python 3.13."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    for top in (tmp_path, root):
+        (top / "loop").symlink_to(top / "pool")
+        (top / "pool").symlink_to(top / "loop")
+        assert paths.inside(top / "loop" / "x", root) == (top == root)
+    assert isolation.unsafe_root(tmp_path / "loop").endswith("loop is not a directory")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("script,args", [
+    ("audit.py", ["--bundle-only", "loop/out"]), ("audit.py", ["--out", "loop", "--", "true"]),
+    ("collect.py", ["--out", "loop/evidence.md"])])
+def test_an_output_path_through_a_loop_of_links_is_a_usage_error(repo, tmp_path, script, args):
+    (tmp_path / "loop").symlink_to(tmp_path / "pool")
+    (tmp_path / "pool").symlink_to(tmp_path / "loop")
+    p = subprocess.run([sys.executable, "-B", str(AUDIT / script), str(repo), "--no-remote"] + args,
+                       cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True)
+    assert p.returncode == 2 and "cannot write " in p.stderr and "Traceback" not in p.stderr, p
 
 
 def test_unsafe_output_refuses_inside_and_hard_links(tmp_path):
@@ -327,3 +353,45 @@ def test_the_kit_loads_no_other_library():
                     and not isinstance(node.func.value, ast.Call)):
                 found.setdefault(path.name, []).append(ast.literal_eval(node.args[0]))
     assert found == BARE_LOADS
+
+
+# A parent that never reaps, as in a container without an init. The leader's child ends first, and
+# is left to this process when the leader ends.
+ZOMBIE = """import ctypes, os, sys, time
+sys.path.insert(0, sys.argv[1])
+import live
+assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+begin = time.monotonic()
+done = live.Live().run([sys.executable, "-c", sys.argv[2]])
+print(done.left, time.monotonic() - begin < live.GRACE)
+"""
+LEFT = {
+    "only a zombie": ("import os, time\nif os.fork():\n    time.sleep(0.5)\n", "False True"),
+    "a zombie and a process": ("import os, time\nif os.fork():\n    if not os.fork():\n"
+                               "        time.sleep(30)\n    time.sleep(0.5)\n", "True True"),
+    # Its first thread has ended, so the process looks like a zombie, but another one runs.
+    "a process without its first thread": (
+        "import ctypes, os, threading, time\nif os.fork():\n    time.sleep(1)\nelse:\n"
+        "    threading.Thread(target=time.sleep, args=(30,)).start()\n    time.sleep(0.2)\n"
+        "    ctypes.CDLL(None).syscall(%d, 0)\n" % {"x86_64": 60}.get(platform.machine(), 93),
+        "True True"),
+}
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="only Linux tells")
+@pytest.mark.parametrize("code,said", LEFT.values(), ids=LEFT.keys())
+def test_a_group_that_holds_only_zombies_has_ended(code, said):
+    p = subprocess.run([sys.executable, "-c", ZOMBIE, str(ROOT / "box" / "lib"), code],
+                       stdout=subprocess.PIPE, universal_newlines=True, timeout=30)
+    assert p.stdout.strip() == said
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="needs process groups")
+def test_a_group_whose_processes_cannot_be_listed_still_counts(monkeypatch):
+    import live
+    done = subprocess.Popen(["true"], start_new_session=True)
+    done.wait()
+    monkeypatch.setattr(live.os, "killpg", lambda group, number: None)  # something is there
+    assert live._runs(done)
+    monkeypatch.setattr(live, "PROC", "/no-such-folder")
+    assert live._runs(done)

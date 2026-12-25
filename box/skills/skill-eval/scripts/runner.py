@@ -217,7 +217,7 @@ def load_profile(path):
     """Return (profile, problems)."""
     try:
         profile = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:
         return None, ["profile %s: %s" % (path, e)]
     if not isinstance(profile, dict):
         return None, ["profile %s: must be a JSON object" % path]

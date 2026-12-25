@@ -77,7 +77,7 @@ def load_profile(name):
     path = PROFILES / (name + ".json")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ProfileError("%s: unreadable: %s" % (path.name, exc))
     found = problems(data, name)
     if found:

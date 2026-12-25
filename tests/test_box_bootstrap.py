@@ -423,6 +423,53 @@ def test_pr_body_lint_a_hash_line_in_a_fence_ends_no_section(tmp_path, block, he
     assert result.returncode == 0, result.stdout
 
 
+def lint_text(tmp_path, text):
+    result = run([sys.executable, TEMPLATES / "scripts" / "pr_body_lint.py",
+                  write(tmp_path, "body.md", text)])
+    return result.returncode, result.stdout
+
+
+GENERICS = ["```java\nList<String> a;\n```", "~~~\nMap<Key, Value>\n~~~",
+            "- run:\n\n  ```\n  List<String> a;\n  ```", "1. ```\n   <what>\n   ```",
+            "> ```\n> List<String> a;\n> ```"]
+
+
+@pytest.mark.parametrize("heading", ["## Proof", "### Not verified", "### Gate changes"])
+@pytest.mark.parametrize("block", GENERICS)
+def test_pr_body_lint_reads_no_placeholder_in_a_fence(tmp_path, block, heading):
+    body = GOOD_BODY.replace(heading + "\n", "%s\n\n%s\n" % (heading, block))
+    assert body != GOOD_BODY
+    assert lint_text(tmp_path, body) == (0, "PR_BODY_PASS\n")
+
+
+@pytest.mark.parametrize("block", GENERICS)
+def test_pr_body_lint_still_reports_a_placeholder_after_a_fence(tmp_path, block):
+    body = GOOD_BODY.replace("Nothing on Windows.", block + "\n\n<say what>")
+    code, out = lint_text(tmp_path, body)
+    assert code == 1 and out.count("placeholder left in") == 1 and "in: <say what>" in out, out
+
+
+@pytest.mark.parametrize("before,after", [
+    ("- run:\n\n  ```\n", "\n  ```"), ("1. ```\n", "\n   ```"), ("> ```\n", "\n> ```"),
+    ("```\n", "\n```")])
+def test_pr_body_lint_takes_no_proof_from_a_fence(tmp_path, before, after):
+    start, end = GOOD_BODY.index("|"), GOOD_BODY.rindex("|") + 1
+    code, out = lint_text(tmp_path, GOOD_BODY[:start] + before + GOOD_BODY[start:end] + after
+                          + GOOD_BODY[end:])
+    assert code == 1 and "`## Proof` has no table" in out, out
+
+
+@pytest.mark.parametrize("closing,passes", [
+    ("Closes <br>", False), ("Closes #<b>7</b>", False), ("Closes <a href='x'>it</a>", False),
+    ("Closes <mailto:ci@example.com>", False), ("Closes <https://example.com/issues/7>", True),
+    # What follows the reference changes nothing: the host has read it by then.
+    ("Closes #7<br>and more", True), ("Closes #7\n\nFixes <b>rounding</b>", True)])
+def test_pr_body_lint_takes_no_tag_for_a_closing_reference(tmp_path, closing, passes):
+    assert GOOD_BODY.count("Closes #7") == 1
+    code, out = lint_text(tmp_path, GOOD_BODY.replace("Closes #7", closing))
+    assert code == (0 if passes else 1) and ("no closing reference" in out) == (not passes), out
+
+
 def test_pr_body_lint_a_heading_in_a_fence_starts_no_section(tmp_path):
     lint = TEMPLATES / "scripts" / "pr_body_lint.py"
     body = GOOD_BODY.replace("### Gate changes\n\nnone\n",
@@ -960,3 +1007,11 @@ def test_an_untouched_file_whose_restore_is_refused_is_not_named(tmp_path, monke
     err = capsys.readouterr().err
     assert code == 3 and err.endswith(FAILED_ROUND + "\n") and printed_commands(err) == []
     assert worktree_state(repo) == before
+
+
+def test_deep_json_from_the_collector_is_a_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(bootstrap_script, "COLLECT",
+                        write(tmp_path, "deep.py", "print('[' * 200000)\n"))
+    with pytest.raises(bootstrap_script.Failure, match="collect.py failed") as failure:
+        bootstrap_script.evidence(tmp_path)
+    assert failure.value.code == 3

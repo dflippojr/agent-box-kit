@@ -306,3 +306,10 @@ def test_readme_and_skill_point_at_the_profile():
         assert ".box-profile" in text and "profile.py" in text
     assert "corporate" in readme and "home" in readme
     assert "--no-remote" in skill and "--offline" in skill
+
+
+def test_a_profile_nested_too_deeply_is_unreadable(tmp_path, monkeypatch):
+    monkeypatch.setattr(box_profile, "PROFILES", tmp_path)
+    (tmp_path / "deep.json").write_text("[" * 200000)
+    with pytest.raises(box_profile.ProfileError, match="deep.json: unreadable: "):
+        box_profile.load_profile("deep")

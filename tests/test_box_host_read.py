@@ -328,3 +328,19 @@ def test_paged_honours_its_bounds():
 def test_one_page_bound_for_both_orchestrate_scripts():
     assert "MAX_PAGES" not in vars(selector) and "MAX_PAGES" not in vars(handoff)
     assert selector.gh_read.MAX_PAGES == handoff.gh_read.MAX_PAGES == 10
+
+
+# ----- JSON nested too deeply for the parser -------------------------------------------------
+
+DEEP = "[" * 200000
+
+
+def test_a_deep_answer_from_the_host_is_no_json():
+    assert filing.gh_read.read([sys.executable, "-c", "print('[' * 200000)"]) == (
+        None, "gh returned non-JSON output")
+
+
+def test_a_deep_file_of_issues_is_an_input_error(tmp_path):
+    (tmp_path / "issues.json").write_text(DEEP)
+    with pytest.raises(selector.InputError, match="issues.json: "):
+        selector.read_json(str(tmp_path / "issues.json"))

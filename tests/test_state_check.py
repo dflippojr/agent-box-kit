@@ -67,6 +67,14 @@ def test_not_json_and_missing_file_are_invalid(tmp_path):
     assert py("state_check.py", "validate", str(tmp_path / "missing.json")).returncode == 1
 
 
+def test_json_nested_too_deeply_is_invalid(tmp_path):
+    deep = tmp_path / "deep.json"
+    deep.write_text("[" * 200000)
+    r = py("state_check.py", "validate", str(deep))
+    assert (r.returncode, r.stderr) == (1, ""), r.stderr[-300:]
+    assert r.stdout.startswith("STATE_INVALID\n  - not valid JSON: ")
+
+
 def test_top_level_must_be_an_object(tmp_path):
     f = tmp_path / "list.json"
     f.write_text("[]")

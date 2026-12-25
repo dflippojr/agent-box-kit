@@ -187,7 +187,7 @@ def evidence(repo):
                          "count as not read, and nothing is proven" % (COLLECT_SECONDS, repo))
     try:
         found = json.loads(p.stdout) if p.returncode == 0 else None
-    except ValueError:
+    except (ValueError, RecursionError):
         found = None
     if not isinstance(found, dict):
         raise Failure(3, "box-audit's collect.py failed (exit %d): %s"

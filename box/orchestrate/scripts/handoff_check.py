@@ -128,7 +128,8 @@ def shown_proof_problems(text):
     # HTML block there could show the owner code where this reads a proof.
     out = ["line %d: %s; handoff_check cannot tell what the host shows after it, so move it "
            "below the proof or remove it" % (n, why) for n, why in md.unread(text, end)]
-    lines = [l for l in proof.splitlines()]
+    # A line in fenced code is no row, and ends a table.
+    lines = ["" if fenced else l for _, _, l, fenced, _ in md.lines(proof)]
     start = next((i for i, l in enumerate(lines) if l.strip().startswith("|")), None)
     if start is None:
         out.append("no table under '## Proof'")
@@ -160,6 +161,15 @@ def shown_proof_problems(text):
 
 def closing_refs(body):
     return [m.group(0) for m in CLOSING.finditer(strip_comments(body)[0])]
+
+
+def closing_problems(body, where):
+    """What is wrong with the closing reference, and the line of a comment that may hide it."""
+    if closing_refs(body):
+        return []
+    hidden = strip_comments(body)[1]
+    out = ["no closing reference (Closes #n) in %s" % where]
+    return out + [md.HIDES % hidden] if hidden else out
 
 
 # ----- host mode -----------------------------------------------------------------------------
@@ -318,8 +328,7 @@ def check_pr(slug, number, owner=None, owner_labels=None, accept=DEFAULT_ACCEPT,
               and ((e.get("actor") or {}).get("login") or "").lower() != owner.lower()]
     items.append(("owner-only labels", misuse))
     items.append(("proof", proof_problems(pr.get("body"))))
-    items.append(("closing reference", [] if closing_refs(pr.get("body")) else
-                  ["no closing reference (Closes #n) in the PR body"]))
+    items.append(("closing reference", closing_problems(pr.get("body"), "the PR body")))
     return verdict("%s#%d" % (slug, number), sha, items)
 
 
@@ -475,8 +484,7 @@ def check_local(repo, branch, gate_result, body_file, findings_file=None, owner=
                     len(open_findings), "" if len(open_findings) == 1 else "s", why)]
     items.append(("review", review))
     items.append(("proof", proof_problems(body)))
-    items.append(("closing reference", [] if closing_refs(body) else
-                  ["no closing reference (Closes #n) in the handoff note"]))
+    items.append(("closing reference", closing_problems(body, "the handoff note")))
     return verdict(branch, head, items)
 
 

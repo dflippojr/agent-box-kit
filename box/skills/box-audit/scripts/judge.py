@@ -26,14 +26,15 @@ Usage:
               with the original's file mode, to the path the original resolved to when it was
               copied; if a folder on that path has since become a link, it is not written back, nor
               is an empty copy or a JSON file that is no longer valid JSON. A file in any other
-              format may be half written when the judge was stopped, died of a signal or left a
-              process running: then your file stays, and the new one is kept (mode 600) in
-              ~/.local/state/agent-box-kit/kept-logins, one place for each login, which the next
-              one replaces. Its path is printed on stderr. When the terminal was closed nobody sees
-              that, so the next run that copies this login says once where it is. If it is whole
-              and your login no longer works, put it in place; else delete it. It is not kept when
-              that folder is inside a git checkout or reached through a link; stderr says so. Not
-              noticed: a judge that fails by itself in the middle of a write.
+              format, or that holds only a JSON number, may be half written when the judge was
+              stopped, died of a signal or left a process running: then your file stays, and the
+              new one is kept (mode 600) in ~/.local/state/agent-box-kit/kept-logins, one place for
+              each login, which the next one replaces. Its path is printed on stderr. When the
+              terminal was closed nobody sees that, so the next run that copies this login says
+              once where it is. If it is whole and your login no longer works, put it in place;
+              else delete it. It is not kept when that folder is inside a git checkout or reached
+              through a link; stderr says so. Not noticed: a judge that fails by itself in the
+              middle of a write.
               Linux and macOS only: it needs folder descriptors (openat), so on Windows it is
               refused (exit 2).
   --work-root Where the judge's temporary home and working directory are made (default: the
@@ -68,9 +69,10 @@ read any path it is told about. If the CLI has its own flag that turns off instr
 add it to COMMAND as well.
 
 Exit codes: 0 judge exited 0 and wrote output (probe: PASS); 1 judge failed, timed out, was
-interrupted or wrote nothing (probe: LEAK, the isolated judge quoted FILE); 2 usage error (missing prompt or evidence,
-a probe FILE that is missing or cannot be read, refused --copy-home, unsafe --work-root, command
-not found); 3 probe inconclusive (the baseline did not quote FILE either, or a judge call failed).
+interrupted or wrote nothing (probe: LEAK, the isolated judge quoted FILE); 2 usage error (missing
+prompt or evidence, a probe FILE that is missing or cannot be read, refused --copy-home, unsafe
+--work-root, command not found, or for probe one that cannot be started); 3 probe inconclusive (the
+baseline did not quote FILE either, or a judge call failed).
 """
 import sys
 # Before any other import: box/lib sits in the kit, which may be the audited checkout.
@@ -141,8 +143,12 @@ def probe(instructions, command, keep=(), copy=(), timeout=600, work_root=None):
         print("judge: command not found: %s" % command[0], file=sys.stderr)
         return 2
     live = Live()
-    with live.ended_by_signals():
-        return _probe(marks, exe, command, keep, copy, timeout, work_root, live)
+    try:
+        with live.ended_by_signals():
+            return _probe(marks, exe, command, keep, copy, timeout, work_root, live)
+    except OSError as e:  # not 1: that says the instructions leaked
+        print("judge: cannot run %s: %s" % (command[0], e), file=sys.stderr)
+        return 2
 
 
 def _probe(marks, exe, command, keep, copy, timeout, work_root, live):
